@@ -964,16 +964,19 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
     ) -> _Control:
         """An action whose outcome was not observed: a replay-safe one is retried once per action
         (counted across drives) under a new retry generation the host opens; anything else pauses
-        with ``outcome_unknown`` and stays ``running`` until the host resolves it."""
+        with ``outcome_unknown`` and stays ``running`` until the host resolves it.
+
+        The retry is recorded before the host is asked for it, so the once-per-action rule holds
+        whatever becomes of the call (it may take effect and still fail to answer)."""
         if self._replay_safe(descriptor, arguments) and str(step.id) not in self.retried:
             self.retried.add(str(step.id))
-            self._call("retry", lambda: self.host.retry(run, step))
             self.store.append_event(
                 run.id,
                 contracts.ACTION_RETRIED,
                 step_id=step.id,
                 payload={"type": step.type, "reason_code": "outcome_unknown"},
             )
+            self._call("retry", lambda: self.host.retry(run, step))
             return _Control.CONTINUE
         return self._pause(
             run,

@@ -243,6 +243,15 @@ evaluated again. Visible arguments that do not match the action's descriptor are
 any ask, so an approval never makes them dispatchable. A refused action is skipped with
 `agent.mandate.refused`.
 
+**Indirect writes: the host MUST execute exactly what it admitted.** For an action whose claims
+the host declares (`apply_patch_sandbox`), the engine reads `/steps/{step}/claims` once per
+dispatch and binds the answer into the `action_digest` it sends to `/admit` (or that a member's
+approval carries). The engine cannot see what the handler applies. The host MUST therefore
+freeze the staged content at admission and, when `/invoke` finds content that differs from what
+was admitted, refuse to run it (answer with no observable outcome, or `failed` when nothing was
+applied) — never apply the changed content. A host that skips this can apply files the mandate
+never admitted, protected paths included, under an admission that named other files.
+
 **Handlers.** A handler that cannot know whether its effect happened answers with no observable
 outcome (or, in process, raises `StepOutcomeUnknown`); `failed` means the effect did not happen,
 and the decider sees it as an observation.

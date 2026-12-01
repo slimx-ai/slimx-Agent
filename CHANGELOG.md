@@ -98,7 +98,8 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   through the run's own events.
 - **Recovery by idempotency class.** In objective mode a `replay_safe` action whose outcome was
   not observed is retried once per action (counted across drives), under a new retry generation
-  the host opens, and recorded (`agent.action.retried`). Every other class pauses the run with
+  the host opens, and recorded (`agent.action.retried`, written before the host is asked, so a
+  retry whose answer is lost still counts). Every other class pauses the run with
   `outcome_unknown` and the step stays `running`. The engine itself refuses re-entry: a step a
   drive finds `running` was left by an earlier drive, so it is an unknown outcome too (the same
   one retry for `replay_safe`, otherwise the same pause, drive after drive) and is never
@@ -166,6 +167,10 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   the step to a terminal state, or back to `pending` under a new generation; until then every
   drive pauses again without dispatching it.
 - A `host_error` pause names the failing callback; the host repairs it and executes again.
+- **Indirect writes: the host MUST execute exactly what it admitted.** The engine binds the
+  claims it resolved once per dispatch into the admitted action digest but cannot see what the
+  handler applies; the host freezes the staged content at admission and refuses to run content
+  that differs, or it can apply files the mandate never admitted.
 
 ## 0.21.0 — unreleased (not tagged or published)
 

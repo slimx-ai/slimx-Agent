@@ -40,6 +40,14 @@ These stay with the host by design:
 - the actor-aware root-launch service;
 - the active planner.
 
+**Host obligation for indirect writes.** For an action whose claims the host declares (such as
+`apply_patch_sandbox`), the engine resolves the claims once per dispatch and binds them into the
+action digest it admits. The engine cannot see what the handler then applies, so the host MUST
+execute exactly what it admitted: freeze the staged content at admission, and refuse to run (an
+unknown outcome or a declared failure, never a silent substitute) when it differs from what was
+admitted. Otherwise a host whose staged writes change between admission and the handler can
+apply files the mandate never admitted, including protected ones.
+
 **Planning ownership.** ControlRoom's active planner is host-owned: its schema, prompt,
 readiness-aware shortlisting, repair, and 30-step validation ceiling. `slimx_agent.planning` is
 the portable planning API, with a 12-step default ceiling. Unifying the two needs a shared,

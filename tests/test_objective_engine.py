@@ -805,6 +805,33 @@ def test_the_retry_is_once_per_action_across_drives():
     assert calls["n"] == 2 and store.steps[0].status == "running"
 
 
+def test_a_retry_that_took_effect_but_failed_to_answer_still_counts():
+    calls = {"n": 0}
+
+    def lost(ctx, run, step, profile):
+        calls["n"] += 1
+        raise StepOutcomeUnknown("lost")
+
+    store, host, decider = _setup([("act", [("model_call", {})])])
+    retry = host.retry
+
+    def retry_then_lose_the_answer(run, step):
+        retry(run, step)  # the host opened the new generation (the step is pending again) ...
+        raise RuntimeError("response lost")  # ... and its answer never arrived
+
+    host.retry = retry_then_lose_the_answer
+    _drive(store, host, decider, registry=_registry(model_call=lost))
+    assert _paused_on(store)["reason_code"] == "host_error"
+    assert store.types().count(contracts.ACTION_RETRIED) == 1
+    assert store.steps[0].status == "pending"
+    # The next drive dispatches the new generation once; its unknown outcome is not retried again.
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=_registry(model_call=lost))
+    assert _paused_on(store)["reason_code"] == "outcome_unknown"
+    assert host.retried == ["a1"] and calls["n"] == 2
+    assert store.types().count(contracts.ACTION_RETRIED) == 1
+
+
 @pytest.mark.parametrize(
     "action", [WRITE, ("run_command", {"argv": ["pytest"], "apply": True})], ids=["keyed", "manual"]
 )
