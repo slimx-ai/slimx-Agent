@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
@@ -146,12 +147,40 @@ class ProgressSignature:
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def usage_problem(tokens: object, cost: object) -> str | None:
+    """Why ``tokens``/``cost`` are not a cumulative usage report, or ``None``. The one rule for
+    the in-process :class:`Usage`, the wire parser and the engine: each is ``None`` (not
+    reported) or a non-negative total — ``tokens`` an integer, ``cost`` a finite number. A
+    boolean, a numeric string, NaN, an infinity or a negative total is refused: a negative total
+    would sit below every budget and keep the run going."""
+    if tokens is not None and (
+        isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0
+    ):
+        return "usage tokens must be a non-negative integer or null"
+    if cost is not None and (
+        isinstance(cost, bool)
+        or not isinstance(cost, int | float)
+        or not math.isfinite(cost)
+        or cost < 0
+    ):
+        return "usage cost must be a finite non-negative number or null"
+    return None
+
+
 @dataclass(frozen=True)
 class Usage:
-    """Cumulative usage the host measured for the run (``None``: not reported)."""
+    """Cumulative usage the host measured for the run (``None``: not reported). Validated at
+    construction (:func:`usage_problem`); ``cost`` is held as a float."""
 
     tokens: int | None = None
     cost: float | None = None
+
+    def __post_init__(self) -> None:
+        problem = usage_problem(self.tokens, self.cost)
+        if problem is not None:
+            raise ValueError(problem)
+        if self.cost is not None:
+            object.__setattr__(self, "cost", float(self.cost))
 
 
 @dataclass(frozen=True)

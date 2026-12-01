@@ -187,7 +187,7 @@ service holds no model credentials. Every callback below carries the lease heade
 | `GET /runs/{run}/guidance` | — | Array of `{id, text}` pending member guidance (text clipped to 4,000 characters) |
 | `POST /runs/{run}/guidance/applied` | `{guidance_ids, decision_id}` | Any 2xx; the host marks them applied |
 | `GET /runs/{run}/progress` | — | `{workspace_digest, failing_checks?: [string], phase?: string, evidence?: string}` |
-| `GET /runs/{run}/usage` | — | `{tokens: integer or null, cost: number or null}`; read only when a token or cost budget is set |
+| `GET /runs/{run}/usage` | — | Cumulative totals: `{tokens: non-negative integer or null, cost: finite non-negative number or null}`; read only when a token or cost budget is set. A negative total, a boolean, a numeric string, NaN or an infinity is outside the wire shape: the run pauses with `host_error` |
 | `POST /runs/{run}/finish` | `{decision_id}` | `{accepted: boolean, reason?: string}` |
 | `GET /runs/{run}/steps/{step}/claims` | — | For an indirect write (`apply_patch_sandbox`): `{files?, trees?, writes?, commands?, destinations?}` (arrays of strings), or `null` when the host cannot tell — the action is then asked about. `files` are file claims, `trees` tree claims (below); `writes` does not say which, so its paths are read as trees. Read again before every dispatch; the answer is part of the action digest |
 | `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class, mandate_digest, action_digest}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else pauses the run with `host_error`. The host binds its receipt to both digests and refuses one that no longer matches its current mandate or action |

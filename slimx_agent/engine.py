@@ -105,7 +105,9 @@ from slimx_agent.objective import (
     LeaseLost,
     ObjectiveHost,
     Observation,
+    Usage,
     decision_problem,
+    usage_problem,
 )
 from slimx_agent.store import (
     UNSET,
@@ -923,7 +925,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             )
         if budgets.max_tokens is None and budgets.max_cost is None:
             return None
-        usage = self._call("usage", lambda: self.host.usage(run))
+        usage = self._call("usage", lambda: _checked_usage(self.host.usage(run)))
         if usage is None:
             return None
         if (
@@ -1216,6 +1218,20 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             else "Nothing changed over the last decisions (files, failing checks, phase)."
         )
         return self._pause(run, reason_code, reason)
+
+
+def _checked_usage(report: object) -> Usage | None:
+    """The host's usage report, held to the one rule (:func:`~slimx_agent.objective.usage_problem`)
+    again here, so a duck-typed or altered report cannot slip a negative total under a budget.
+    A violation raises inside the ``usage`` callback: a ``host_error`` pause."""
+    if report is None:
+        return None
+    if not isinstance(report, Usage):
+        raise TypeError("usage must return Usage or None")
+    problem = usage_problem(report.tokens, report.cost)
+    if problem is not None:
+        raise ValueError(problem)
+    return report
 
 
 def _executed(steps: Sequence[StepView]) -> int:
