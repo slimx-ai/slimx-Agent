@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
@@ -28,6 +27,7 @@ from typing import Any, Final, Protocol
 from slimx_agent.actions import (
     ResourceClaims,
     action_digest,  # noqa: F401 - re-exported for hosts
+    finite_number,
 )
 from slimx_agent.mandate import Mandate, Verdict
 from slimx_agent.store import HostId, OutputRefs
@@ -147,23 +147,31 @@ class ProgressSignature:
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+# The largest token total a report may carry: a signed 64-bit counter, which is what hosts store.
+# Beyond it a "total" is a bug, and an integer of thousands of digits could not even be written
+# into a pause reason.
+MAX_USAGE_TOKENS: Final = 2**63 - 1
+
+
 def usage_problem(tokens: object, cost: object) -> str | None:
     """Why ``tokens``/``cost`` are not a cumulative usage report, or ``None``. The one rule for
     the in-process :class:`Usage`, the wire parser and the engine: each is ``None`` (not
-    reported) or a non-negative total — ``tokens`` an integer, ``cost`` a finite number. A
-    boolean, a numeric string, NaN, an infinity or a negative total is refused: a negative total
-    would sit below every budget and keep the run going."""
+    reported) or a non-negative total — ``tokens`` an integer no larger than
+    :data:`MAX_USAGE_TOKENS`, ``cost`` a number that is finite as a float
+    (:func:`~slimx_agent.actions.finite_number`: an integer too large for a float, such as
+    ``10**400``, is refused, never an overflow). A boolean, a numeric string, NaN, an infinity or
+    a negative total is refused: a negative total would sit below every budget and keep the run
+    going. This never raises."""
     if tokens is not None and (
-        isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0
+        isinstance(tokens, bool)
+        or not isinstance(tokens, int)
+        or not 0 <= tokens <= MAX_USAGE_TOKENS
     ):
-        return "usage tokens must be a non-negative integer or null"
-    if cost is not None and (
-        isinstance(cost, bool)
-        or not isinstance(cost, int | float)
-        or not math.isfinite(cost)
-        or cost < 0
-    ):
-        return "usage cost must be a finite non-negative number or null"
+        return "usage tokens must be a non-negative integer (at most 2**63 - 1) or null"
+    if cost is not None:
+        number = finite_number(cost)
+        if number is None or number < 0:
+            return "usage cost must be a finite non-negative number or null"
     return None
 
 
@@ -180,7 +188,8 @@ class Usage:
         if problem is not None:
             raise ValueError(problem)
         if self.cost is not None:
-            object.__setattr__(self, "cost", float(self.cost))
+            # Safe: usage_problem proved the conversion finite.
+            object.__setattr__(self, "cost", finite_number(self.cost))
 
 
 @dataclass(frozen=True)

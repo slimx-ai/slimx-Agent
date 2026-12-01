@@ -618,6 +618,10 @@ BAD_USAGE = [
     {"cost": [1]},
     {"cost": False},
     {"tokens": 3, "cost": -1},
+    # Integers JSON carries exactly but a float cannot hold: refused, never an OverflowError.
+    {"cost": 10**400},
+    {"cost": -(10**400)},
+    {"tokens": 2**63},
 ]
 # NaN and the infinities: Python's JSON decoder accepts them (NaN, Infinity, -Infinity).
 NON_FINITE_USAGE = [{"cost": float("nan")}, {"cost": float("inf")}, {"cost": float("-inf")}]
@@ -660,6 +664,37 @@ def test_a_bad_usage_report_pauses_the_drive_with_a_host_error(answer):
     assert paused["payload_json"]["reason_code"] == "host_error"
     assert paused["payload_json"]["callback"] == "usage"
     assert contracts.DECISION_MADE not in host.event_types("r1")
+
+
+def test_large_but_representable_usage_still_reaches_its_budget():
+    host = _objective_host()
+    host.mandate_wire = Mandate(
+        brief_digest="sha256:brief",
+        actor="member-1",
+        auto_level=EffectLevel.L2,
+        grants=frozenset({"code_write"}),
+        scope=ResourceScope(file_globs=("src/**",)),
+        budgets=Budgets(max_tokens=2**63 - 1, max_cost=1.0),
+    ).to_wire()
+    host.usage_answer = {"tokens": 2**63 - 1, "cost": 10**300}
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.json()["status"] == "paused"
+    paused = [e for e in host.events["r1"] if e["type"] == contracts.RUN_PAUSED][-1]
+    assert paused["payload_json"]["reason_code"] == "budget_exhausted"
+    assert paused["payload_json"]["limit"] == "tokens"
+    remote = RemoteObjectiveHost(_UsageClient({"cost": 10**300}))  # type: ignore[arg-type]
+    usage = remote.usage(RunSnapshot.from_wire(host.runs["r1"]))
+    assert usage is not None and usage.cost == 1e300
+
+
+def test_an_oversized_budget_cost_in_the_mandate_answer_is_a_protocol_error():
+    wire = MANDATE.to_wire()
+    wire["budgets"]["max_cost"] = 10**400
+    host = _objective_host()
+    host.mandate_wire = wire
+    remote, run = _remote(host)
+    with pytest.raises(HostProtocolError, match="max_cost"):
+        remote.mandate(run)
 
 
 def test_finish_admit_retry_observe_and_lease_seams():
