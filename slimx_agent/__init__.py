@@ -45,8 +45,17 @@ from slimx_agent.contracts import (
 )
 from slimx_agent.engine import RunningStepNotPermitted, UnknownStepStatus
 from slimx_agent.mandate import Budgets, Mandate, MandateInvalid, ResourceScope, Verdict
+from slimx_agent.model import (
+    ModelCapabilities,
+    ModelPort,
+    ModelRefused,
+    ModelReply,
+    ModelRequest,
+    ModelUsage,
+)
 from slimx_agent.objective import (
     AdmissionRefused,
+    BaseObjectiveHost,
     Decider,
     Decision,
     DecisionContext,
@@ -59,6 +68,8 @@ from slimx_agent.objective import (
     ObjectiveHost,
     Observation,
     ProgressSignature,
+    Proposal,
+    ProposalSink,
     ProtocolMismatch,
     UntrustedText,
     Usage,
@@ -91,6 +102,7 @@ __all__ = [
     "AgentRunConflict",
     "AgentRunContext",
     "AgentRuntime",
+    "BaseObjectiveHost",
     "Budgets",
     "Decider",
     "Decision",
@@ -106,10 +118,18 @@ __all__ = [
     "LeaseLost",
     "Mandate",
     "MandateInvalid",
+    "ModelCapabilities",
+    "ModelPort",
+    "ModelRefused",
+    "ModelReply",
+    "ModelRequest",
+    "ModelUsage",
     "ObjectiveHost",
     "Observation",
     "ProfileView",
     "ProgressSignature",
+    "Proposal",
+    "ProposalSink",
     "ProtocolMismatch",
     "ResourceClaims",
     "ResourceScope",

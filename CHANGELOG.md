@@ -129,8 +129,8 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   malformed answer, and the engine checks the report again, so either path pauses with
   `host_error` (callback `usage`). One helper (`actions.finite_number`) owns the numeric check,
   so a mandate's `max_cost` and a schema's `minimum`/`maximum` refuse an oversized integer the
-  same way (an invalid mandate; an incomplete descriptor). Two unchanged
-  progress signatures in a row pause with `no_progress`; a decision that only proposes actions
+  same way (an invalid mandate; an incomplete descriptor). Unchanged progress signatures up to
+  the no-progress limit (default 3) pause with `no_progress`; a decision that only proposes actions
   that already ran under the same signature pauses with `repeated_action`; three rejected finishes
   in a row pause with `finish_rejected`; an accepted finish over actions that have not run pauses
   with `open_actions`. A decider exception pauses with `decider_failed`,
@@ -162,6 +162,47 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   carry `drive_mode`; step snapshots may carry `arguments`. A host without the objective
   callbacks makes an objective drive fail closed with `ProtocolMismatch` (409) before any write.
   `/health` reports `protocol`.
+- **Model port** (`slimx_agent.model`, core, no dependency): `ModelPort` with
+  `ModelCapabilities` (native action calls, JSON mode, context and output size),
+  `ModelRequest` (a `purpose`: `decide`, `repair`, `reflect`, `compress`; messages; offered
+  `ActionSpec`s; an optional reply schema), `ModelReply` (text, `ActionCall`s, a stop reason) and
+  `ModelUsage`, whose `None` fields mean "not reported", never zero. A port that refuses a call
+  raises `ModelRefused(reason)`.
+- **Native strategy** (`slimx_agent.native`): `NativeDecider`, a `Decider` that drives an
+  objective with any `ModelPort`. Three output paths — native action calls, JSON mode, a fenced
+  JSON block — chosen from the declared capabilities; one bounded repair turn names the problem
+  with an unusable reply, then the strategy falls back to the next weaker path and keeps it.
+  Strategy-internal L0 actions (`update_notes`, `read_observation`, `describe_action`) are
+  answered without dispatch; `finish` and `ask_member` end the turn. The prompt is rebuilt each
+  turn within a context budget: trusted material (rules, objective, mandate summary, guidance,
+  action cards ranked by relevance, the withheld actions and why) in the system message;
+  working notes, a rolling progress log and new observations in the user message. Observation
+  text is untrusted: it is fenced in labelled blocks with the fence characters neutralized,
+  never placed beside the objective, mandate summary or guidance, and an action it induces is
+  still judged by the mandate. An oversized observation is excerpted with a reference the model
+  reads with `read_observation`. State (output path, notes, log, guidance, seen observations)
+  is checkpointed through `CheckpointStore`, so a fresh process resumes it. A refused model call
+  is a `blocked` decision (`decider_blocked` with the reason as `detail`); a transport failure
+  is never retried (`decider_error`). In-memory `MemoryCheckpoints` and `MemoryObservations`
+  ship for tests and small hosts.
+- **Proposal sink** (`Proposal`, `ProposalSink`): a decider proposes type, exact arguments,
+  title and rationale; the host's sink persists them and returns the step rows, so persisted
+  steps have one owner. The engine pauses with `unpersisted_actions` when a decision carries an
+  action that is not a distinct, newly persisted `pending` step no earlier decision proposed.
+- **Richer decision context**: `observations` (each action settled since the last decision,
+  rebuilt from the log, with its status, reason code, a bounded `detail` and — through the
+  optional host seam `observation_text(run, step)` — `UntrustedText` clipped to 16,000
+  characters), `available_actions` and `unavailable_actions` (with reasons: a missing grant, or
+  the optional host seam `available_actions(run)`), and `mandate_summary`, generated from the
+  mandate by `describe_mandate`. The wire context carries all but the text. `Decision.rationale`
+  is recorded (clipped to 280 characters). `ActionDescriptor` gains `description`, `returns` and
+  `limits`.
+- **Deferred finish**: `FinishVerdict(deferred=True)` (`deferred: true` on the wire) means
+  verification is queued: neither accepted nor rejected, not counted toward the rejected
+  finishes, and the loop continues; three in a row pause with `finish_deferred`.
+- **`BaseObjectiveHost`** with inert defaults for every optional seam. A host
+  `progress_signature` may return `None`; the engine then derives one from the log (the distinct
+  settled actions and their outcomes).
 
 ### Changed
 

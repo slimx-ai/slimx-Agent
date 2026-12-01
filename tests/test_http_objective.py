@@ -708,6 +708,12 @@ def test_finish_admit_retry_observe_and_lease_seams():
     host.finish_answer = {"accepted": "yes"}
     with pytest.raises(HostProtocolError):
         remote.verify_finish(run, decision)
+    host.finish_answer = {"accepted": False, "deferred": True, "reason": "packaging first"}
+    assert remote.verify_finish(run, decision).deferred is True
+    for bad in ({"accepted": True, "deferred": True}, {"accepted": False, "deferred": "yes"}):
+        host.finish_answer = bad
+        with pytest.raises(HostProtocolError, match="deferred"):
+            remote.verify_finish(run, decision)
     step = StepSnapshot.from_wire(host.steps["a1"])
     admitted = Verdict("auto", "admitted", EffectLevel.L0, Idempotency.REPLAY_SAFE)
     host.admit_status = 403
@@ -733,6 +739,49 @@ def test_the_remote_decider_maps_answers_to_decisions():
     host.decisions = [404]
     with pytest.raises(DecisionOutcomeUnknown):
         decider.decide(run, context)
+
+
+def test_the_remote_decider_sends_what_the_engine_saw_and_reads_a_rationale():
+    host = _objective_host()
+    store, client = host.boundary()
+    run = store.get_run("r1")
+    assert run is not None
+    decider = RemoteDecider(client, RunProfile("ollama", "llama3.2"))
+    context = DecisionContext(
+        run_id="r1",
+        iteration=2,
+        mandate_digest="m",
+        observations=(Observation("a1", "model_call", "skipped", reason_code="grant_missing"),),
+        available_actions=("write_file",),
+        unavailable_actions=(("run_command", "not granted"),),
+        mandate_summary="You act under a mandate.",
+    )
+    host.decisions = [{"kind": "finish", "decision_id": "d2", "rationale": "tests pass"}]
+    assert decider.decide(run, context).rationale == "tests pass"
+    sent = host.decide_bodies[-1]["context"]
+    assert sent["observations"] == [
+        {
+            "action_id": "a1",
+            "type": "model_call",
+            "status": "skipped",
+            "reason_code": "grant_missing",
+        }
+    ]
+    assert sent["available_actions"] == ["write_file"]
+    assert sent["unavailable_actions"] == [{"name": "run_command", "reason": "not granted"}]
+    assert sent["mandate_summary"] == "You act under a mandate."
+
+
+def test_step_snapshots_expose_their_output_references_and_error():
+    host = _objective_host()
+    host.add_step("r1", "a1", "model_call", output_refs_json={"observation": "o1"}, error="boom")
+    store = HttpRunStore(HostClient(client=host.transport()))
+    (step,) = store.get_steps("r1")
+    assert step.output_refs == {"observation": "o1"} and step.error == "boom"
+    host.steps["a1"]["output_refs_json"] = "not refs"
+    host.steps["a1"]["error"] = 3
+    (step,) = store.get_steps("r1")
+    assert step.output_refs is None and step.error is None
 
 
 def test_step_snapshots_carry_arguments_and_runs_their_drive_mode_strictly():

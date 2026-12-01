@@ -49,6 +49,8 @@ completion/failure through ``on_run_end``.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -73,6 +75,7 @@ from slimx_agent.mandate import (
     Budgets,
     Mandate,
     Verdict,
+    describe_mandate,
     evaluate,
     reason_text,
 )
@@ -81,6 +84,9 @@ from slimx_agent.objective import (
     BLOCKED,
     DECISION_KINDS,
     FINISH,
+    MAX_DEFERRED_FINISHES,
+    MAX_OBSERVATION_TEXT,
+    MAX_RATIONALE_CHARS,
     MAX_REJECTED_FINISHES,
     PAUSE_BUDGET,
     PAUSE_DECIDER_BLOCKED,
@@ -88,6 +94,7 @@ from slimx_agent.objective import (
     PAUSE_DECIDER_FAILED,
     PAUSE_DECISION_UNOBSERVED,
     PAUSE_ENGINE_CEILING,
+    PAUSE_FINISH_DEFERRED,
     PAUSE_FINISH_REJECTED,
     PAUSE_HOST_ERROR,
     PAUSE_NO_ACTION,
@@ -95,16 +102,20 @@ from slimx_agent.objective import (
     PAUSE_OPEN_ACTIONS,
     PAUSE_OUTCOME_UNKNOWN,
     PAUSE_REPEATED_ACTION,
+    PAUSE_UNPERSISTED_ACTIONS,
     AdmissionRefused,
     Decider,
     DecisionContext,
     DecisionFailed,
     DecisionOutcomeUnknown,
     DriveConfigurationError,
+    FinishVerdict,
     Guidance,
     LeaseLost,
     ObjectiveHost,
     Observation,
+    ProgressSignature,
+    UntrustedText,
     Usage,
     decision_problem,
     usage_problem,
@@ -137,6 +148,14 @@ ENGINE_MAX_ACTIONS_PER_DRIVE: Final = 250
 
 # Step statuses an objective drive treats as settled (a failure is an observation there).
 _SETTLED_OBJECTIVE: Final = ("completed", "skipped", "failed")
+# The events that settle a step, and the status each reports to the decider.
+_SETTLED_EVENTS: Final[dict[str, str]] = {
+    contracts.STEP_COMPLETED: "completed",
+    contracts.STEP_FAILED: "failed",
+    contracts.STEP_SKIPPED: "skipped",
+}
+# The longest failure or skip detail an observation carries.
+_MAX_DETAIL_CHARS: Final = 2_000
 # Statuses of an action that has not started: guidance supersedes every one of them.
 _NOT_STARTED: Final = ("pending", "awaiting_approval", "approved")
 # ``reason_code`` of the skip that closes an action guidance superseded.
@@ -623,6 +642,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.last_signature: str | None = None
         self.unchanged = 0
         self.rejected_finishes = 0
+        self.deferred_finishes = 0
         self.ran: set[str] = set()
         self.proposed: dict[str, tuple[str, str]] = {}
         self.retried: set[str] = set()
@@ -636,6 +656,9 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # or ``unknown`` (its outcome was left unknown, so whatever the host resolved it to, the
         # log cannot tell whether it prepared anything). A retry or a settled outcome clears it.
         self.generation: dict[str, str] = {}
+        # The sequence of the last recorded decision: what settled after it is reported to the
+        # decider as its observations.
+        self.decided_through = 0
 
     # --- setup --------------------------------------------------------------------------
 
@@ -654,6 +677,9 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             step_id = event.get("agent_step_id")
             if kind == contracts.DECISION_MADE:
                 self._restore_decision(payload, status)
+                sequence = event.get("sequence")
+                if isinstance(sequence, int) and not isinstance(sequence, bool):
+                    self.decided_through = sequence
             elif kind == contracts.RUN_PAUSED and payload.get("reason_code") == (
                 PAUSE_OUTCOME_UNKNOWN
             ):
@@ -701,10 +727,13 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.unchanged = unchanged if isinstance(unchanged, int) else 0
         if payload.get("guidance_applied") is True:
             self.ran = set()
-        if payload.get("kind") == FINISH and payload.get("accepted") is False:
+        if payload.get("kind") == FINISH and payload.get("deferred") is True:
+            self.deferred_finishes += 1
+        elif payload.get("kind") == FINISH and payload.get("accepted") is False:
             self.rejected_finishes += 1
+            self.deferred_finishes = 0
         else:
-            self.rejected_finishes = 0
+            self.rejected_finishes = self.deferred_finishes = 0
 
     def _effective(self, run: RunT) -> Mandate:
         """The host's mandate capped by the run's stored approval policy (read fresh)."""
@@ -744,6 +773,105 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
 
         return self._call("resolve_claims", call)
 
+    def _newly_persisted(self, run: RunT, actions: Sequence[StepT]) -> bool:
+        """Whether every action is a distinct step the store now holds as ``pending`` and no
+        earlier decision proposed."""
+        held = {str(step.id): step.status for step in self.reader.get_steps(run.id)}
+        ids = [str(action.id) for action in actions]
+        return len(set(ids)) == len(ids) and all(
+            held.get(key) == "pending" and key not in self.proposed for key in ids
+        )
+
+    def _signature(self, run: RunT, steps: Sequence[StepT]) -> str:
+        """The host's progress signature, or — when it reports none — one derived from the log:
+        the distinct actions that settled, with their outcomes, so new observations count as
+        progress and an identical repeat does not."""
+        reported = self.host.progress_signature(run)
+        if reported is None:
+            return _derived_signature(steps)
+        if not isinstance(reported, ProgressSignature):
+            raise TypeError("progress_signature must return ProgressSignature or None")
+        return reported.digest()
+
+    def _observations(self, run: RunT, steps: Sequence[StepT]) -> tuple[Observation, ...]:
+        """What every action settled since the last recorded decision produced, in the order the
+        log settled them, rebuilt from the log so a resumed drive loses none."""
+        settled: dict[str, dict[str, str]] = {}
+        for event in self.reader.drained_events(run.id, self.decided_through):
+            step_id = event.get("agent_step_id")
+            kind = event.get("type")
+            if step_id is None:
+                continue
+            payload = event.get("payload_json") or event.get("payload") or {}
+            if not isinstance(payload, dict):
+                payload = {}
+            key = str(step_id)
+            if kind in _SETTLED_EVENTS:
+                entry = settled.pop(key, {})
+                entry["status"] = _SETTLED_EVENTS[kind]
+                detail = payload.get("error") if kind == contracts.STEP_FAILED else None
+                if kind == contracts.STEP_SKIPPED:
+                    detail = payload.get("reason")
+                    code = payload.get("reason_code")
+                    if isinstance(code, str):
+                        entry["reason_code"] = code
+                if isinstance(detail, str):
+                    entry["detail"] = detail
+                settled[key] = entry
+            elif kind == contracts.MANDATE_REFUSED and key in settled:
+                code = payload.get("reason_code")
+                if isinstance(code, str):
+                    settled[key]["reason_code"] = code
+        by_id = {str(step.id): step for step in steps}
+        source = getattr(self.host, "observation_text", None)
+        found: list[Observation] = []
+        for key, entry in settled.items():
+            step = by_id.get(key)
+            if step is None:
+                continue
+            refs = getattr(step, "output_refs", None)
+            text = None
+            if source is not None:
+                text = self._call("observation_text", _bound(_checked_text, source, run, step))
+            found.append(
+                Observation(
+                    step.id,
+                    step.type,
+                    entry["status"],
+                    refs if isinstance(refs, dict) else None,
+                    text=UntrustedText(text[:MAX_OBSERVATION_TEXT]) if text else None,
+                    detail=entry.get("detail", "")[:_MAX_DETAIL_CHARS],
+                    reason_code=entry.get("reason_code", ""),
+                )
+            )
+        return tuple(found)
+
+    def _availability(
+        self, run: RunT, mandate: Mandate
+    ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+        """The actions the decider may propose now, and the others with their reasons: a
+        registered action is unavailable when the run or the mandate lacks its grant, or when the
+        host's optional ``available_actions`` seam withholds it."""
+        withheld: Mapping[str, str | None] = {}
+        seam = getattr(self.host, "available_actions", None)
+        if seam is not None:
+            withheld = self._call("available_actions", lambda: _checked_availability(seam(run)))
+        run_grants = policies.granted_tools(run)
+        available: list[str] = []
+        unavailable: list[tuple[str, str]] = []
+        for descriptor in self.catalog.descriptors:
+            if self.registry.resolve(descriptor.name) is None:
+                continue
+            grant = descriptor.grant
+            reason = withheld.get(descriptor.name)
+            if grant is not None and (grant not in run_grants or grant not in mandate.grants):
+                unavailable.append((descriptor.name, policies.grant_missing_reason(grant)))
+            elif reason:
+                unavailable.append((descriptor.name, reason))
+            else:
+                available.append(descriptor.name)
+        return tuple(available), tuple(unavailable)
+
     def _host_error(self, run: RunT, failed: _HostCallbackFailed) -> _Control:
         return self._pause(
             run,
@@ -766,7 +894,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         limit = self._decision_limit(run, mandate.budgets, drive_started)
         if limit is not None:
             return self._budget_pause(run, *limit)
-        signature = self._call("progress", lambda: self.host.progress_signature(run).digest())
+        signature = self._call("progress", lambda: self._signature(run, steps))
         guidance = self._guidance(run)
         if guidance:
             # Guidance is new input: it resets the stall state, so it can clear a no-progress
@@ -780,6 +908,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             )
             if unchanged >= mandate.budgets.no_progress_limit:
                 return self._no_progress_pause(run, PAUSE_NO_PROGRESS, unchanged)
+        available, unavailable = self._availability(run, mandate)
         context = DecisionContext(
             run_id=run.id,
             iteration=self.decisions + 1,
@@ -789,6 +918,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             unchanged_signatures=unchanged,
             executed_actions=_executed(steps),
             superseded_action_ids=tuple(self.superseded),
+            observations=self._observations(run, steps),
+            available_actions=available,
+            unavailable_actions=unavailable,
+            mandate_summary=describe_mandate(mandate),
         )
         self.host.check_lease()
         try:
@@ -820,6 +953,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._pause(
                 run, PAUSE_DECIDER_FAILED, "A finish or blocked decision carried actions; paused."
             )
+        if decision.actions and not self._newly_persisted(run, decision.actions):
+            # Every proposed action must be a new pending row the host persisted (a proposal
+            # sink's work), never an existing step or one the store does not hold.
+            return self._pause(
+                run,
+                PAUSE_UNPERSISTED_ACTIONS,
+                "The decision carried actions the host did not persist as new pending steps.",
+            )
         self.superseded = []
         digests = [action_digest(a.type, policies.step_arguments(a)) for a in decision.actions]
         keys = {f"{signature}|{digest}" for digest in digests}
@@ -836,13 +977,20 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             "independent": decision.independent,
             "guidance_applied": bool(guidance),
         }
-        accepted = False
+        rationale = getattr(decision, "rationale", "")
+        if isinstance(rationale, str) and rationale.strip():
+            payload["rationale"] = rationale.strip()[:MAX_RATIONALE_CHARS]
+        accepted = deferred = False
         if decision.kind == FINISH:
-            accepted = self._call(
-                "finish", lambda: self.host.verify_finish(run, decision).accepted is True
+            verdict = self._call(
+                "finish", lambda: _checked_finish(self.host.verify_finish(run, decision))
             )
+            accepted, deferred = verdict.accepted, verdict.deferred
             payload["accepted"] = accepted
+            if deferred:
+                payload["deferred"] = True
         self.store.append_event(run.id, contracts.DECISION_MADE, payload=payload)
+        self.decided_through = self.reader.next_sequence(run.id) - 1
         if guidance:
             ids = [item.id for item in guidance]
             self._call(
@@ -865,7 +1013,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         for action, digest in zip(decision.actions, digests, strict=False):
             self.proposed[str(action.id)] = (signature, digest)
         if decision.kind == ACT:
-            self.rejected_finishes = 0
+            self.rejected_finishes = self.deferred_finishes = 0
             if not decision.actions:
                 return self._pause(
                     run, PAUSE_NO_ACTION, "The decider proposed no action and did not finish."
@@ -891,7 +1039,19 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                         {"action_ids": open_ids[:_MAX_PAYLOAD_IDS]},
                     )
                 return _Control.COMPLETE
+            if deferred:
+                # Verification is queued (the host added the actions it needs): neither accepted
+                # nor rejected, but a host cannot defer forever.
+                self.deferred_finishes += 1
+                if self.deferred_finishes >= MAX_DEFERRED_FINISHES:
+                    return self._pause(
+                        run,
+                        PAUSE_FINISH_DEFERRED,
+                        "The host deferred verifying the finish repeatedly; the run is paused.",
+                    )
+                return _Control.CONTINUE
             self.rejected_finishes += 1
+            self.deferred_finishes = 0
             if self.rejected_finishes >= MAX_REJECTED_FINISHES:
                 return self._pause(
                     run,
@@ -900,9 +1060,15 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 )
             return _Control.CONTINUE
         assert decision.kind == BLOCKED
-        self.rejected_finishes = 0
+        self.rejected_finishes = self.deferred_finishes = 0
+        extra: dict[str, object] | None = (
+            {"detail": decision.reason.strip()[:500]} if decision.reason.strip() else None
+        )
         return self._pause(
-            run, PAUSE_DECIDER_BLOCKED, "The decider needs a member before it can continue."
+            run,
+            PAUSE_DECIDER_BLOCKED,
+            "The decider needs a member before it can continue.",
+            extra,
         )
 
     def _decision_limit(
@@ -1218,6 +1384,61 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             else "Nothing changed over the last decisions (files, failing checks, phase)."
         )
         return self._pause(run, reason_code, reason)
+
+
+def _derived_signature(steps: Sequence[StepView]) -> str:
+    """A progress signature from the log alone: the set of distinct settled actions (type,
+    arguments, outcome, output references). A new observation changes it; repeating an action
+    with the same outcome does not."""
+    seen = sorted(
+        {
+            json.dumps(
+                [
+                    step.type,
+                    action_digest(step.type, policies.step_arguments(step)),
+                    step.status,
+                    getattr(step, "output_refs", None),
+                ],
+                sort_keys=True,
+                default=str,
+            )
+            for step in steps
+            if step.status in _SETTLED_OBJECTIVE
+        }
+    )
+    canonical = json.dumps(seen, separators=(",", ":"))
+    return "log:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _bound[T](
+    check: Callable[[object], T], seam: Callable[..., object], *arguments: object
+) -> Callable[[], T]:
+    """A zero-argument call of a host seam whose answer ``check`` validates."""
+    return lambda: check(seam(*arguments))
+
+
+def _checked_text(answer: object) -> str | None:
+    """The host's ``observation_text`` answer: text or ``None``."""
+    if answer is not None and not isinstance(answer, str):
+        raise TypeError("observation_text must return text or None")
+    return answer
+
+
+def _checked_finish(answer: object) -> FinishVerdict:
+    """The host's ``verify_finish`` answer, as a verdict."""
+    if not isinstance(answer, FinishVerdict):
+        raise TypeError("verify_finish must return a FinishVerdict")
+    return answer
+
+
+def _checked_availability(answer: object) -> Mapping[str, str | None]:
+    """The host's ``available_actions`` answer: action names to a reason or ``None``."""
+    if not isinstance(answer, Mapping) or not all(
+        isinstance(name, str) and (reason is None or isinstance(reason, str))
+        for name, reason in answer.items()
+    ):
+        raise TypeError("available_actions must map action names to a reason or None")
+    return answer
 
 
 def _checked_usage(report: object) -> Usage | None:

@@ -25,6 +25,12 @@ MODULE_FLOORS: dict[str, float] = {
     "slimx_agent/mandate.py": 98.0,
     "slimx_agent/objective.py": 98.0,
     "slimx_agent/http_objective.py": 98.0,
+    # 0.22.0: the model port and the native strategy that turns model output into proposals.
+    "slimx_agent/model.py": 98.0,
+    "slimx_agent/native/decider.py": 98.0,
+    "slimx_agent/native/parse.py": 98.0,
+    "slimx_agent/native/render.py": 98.0,
+    "slimx_agent/native/ports.py": 98.0,
     "slimx_agent/http_tools.py": 100.0,
     "slimx_agent/http_store.py": 98.0,
     "slimx_agent/host_client.py": 95.0,

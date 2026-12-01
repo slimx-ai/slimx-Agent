@@ -188,7 +188,7 @@ service holds no model credentials. Every callback below carries the lease heade
 | `POST /runs/{run}/guidance/applied` | `{guidance_ids, decision_id}` | Any 2xx; the host marks them applied |
 | `GET /runs/{run}/progress` | — | `{workspace_digest, failing_checks?: [string], phase?: string, evidence?: string}` |
 | `GET /runs/{run}/usage` | — | Cumulative totals: `{tokens: integer from 0 to 2**63 - 1 or null, cost: non-negative number finite as a float, or null}`; read only when a token or cost budget is set. A negative total, a boolean, a numeric string, NaN, an infinity or an integer too large for a float is outside the wire shape: the run pauses with `host_error` |
-| `POST /runs/{run}/finish` | `{decision_id}` | `{accepted: boolean, reason?: string}` |
+| `POST /runs/{run}/finish` | `{decision_id}` | `{accepted: boolean, reason?: string, deferred?: boolean}`; `deferred: true` (never with `accepted: true`) means verification is queued (below) |
 | `GET /runs/{run}/steps/{step}/claims` | — | For an indirect write (`apply_patch_sandbox`): `{files?, trees?, writes?, commands?, destinations?}` (arrays of strings), or `null` when the host cannot tell — the action is then asked about. `files` are file claims, `trees` tree claims (below); `writes` does not say which, so its paths are read as trees. Read again before every dispatch; the answer is part of the action digest |
 | `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class, mandate_digest, action_digest}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else pauses the run with `host_error`. The host binds its receipt to both digests and refuses one that no longer matches its current mandate or action |
 | `POST /runs/{run}/steps/{step}/retry` | `{reason_code: "outcome_unknown"}` | The step snapshot, back to `pending` under a new retry generation |
@@ -200,7 +200,20 @@ effective mandate (`Mandate.effective(policy).digest()`).
 
 **Decision context** sent to `/decide`: `iteration`, `mandate_digest`, `guidance_ids`,
 `signature` (the progress-signature digest), `unchanged_signatures`, `executed_actions`,
-`superseded_action_ids`. The decider reads the transcript from the host's own records.
+`superseded_action_ids`, and:
+
+- `observations`: `[{action_id, type, status, reason_code}]`, every action that settled since
+  the last recorded decision, in the order the log settled it, rebuilt from the event log so a
+  resumed drive loses none. `status` is `completed`, `failed` or `skipped`; `reason_code` names
+  a skip's or a mandate refusal's reason, else `""`. The wire carries no observation text: the
+  host's decider reads the transcript from the host's own records.
+- `available_actions`: the action names the decider may propose now.
+- `unavailable_actions`: `[{name, reason}]`, the registered actions withheld now (a grant missing
+  on the run or the mandate, or withheld by the host), so a decider can say why it does not use
+  them.
+- `mandate_summary`: the effective mandate in plain language, generated from the mandate by one
+  function (`slimx_agent.mandate.describe_mandate`); it never comes from model output or
+  observations.
 
 **Guidance** is taken before the next action that has not started — `pending`, parked on an ask
 (`awaiting_approval`) or `approved` — and supersedes every such action: each is skipped with
@@ -216,14 +229,29 @@ runs, and the host discards the prepared effect); `false` when it never started 
 since; `null` when its last dispatch had an unknown outcome that the host resolved back to a
 waiting status, because the log alone cannot tell whether anything was prepared.
 
-**Decision** answer: `{decision_id, kind, actions?, reason?, independent?}`.
+**Decision** answer: `{decision_id, kind, actions?, reason?, independent?, rationale?}`.
+`rationale` (a short reason for the decision, clipped to 280 characters) is recorded on
+`agent.decision.made`.
 
 | `kind` | Meaning |
 | --- | --- |
 | `act` | `actions` is an array of step snapshots, already persisted as `pending`, in order |
-| `finish` | no actions; the host verifies through `/finish`. Accepted completes the run — unless a proposed action has not run, which pauses with `open_actions` instead; rejected continues |
-| `blocked` | no actions; the run pauses with `reason_code: "decider_blocked"` for a member |
+| `finish` | no actions; the host verifies through `/finish`. Accepted completes the run — unless a proposed action has not run, which pauses with `open_actions` instead; rejected continues; deferred continues (below) |
+| `blocked` | no actions; the run pauses with `reason_code: "decider_blocked"` for a member, `reason` recorded as the pause's `detail` (clipped to 500 characters) |
 | `failed` | the decider could not decide; the run pauses with `decider_failed` |
+
+**One owner for proposed steps.** Every action in an `act` answer must be a distinct step the
+store now holds as `pending` that no earlier decision proposed: the host persisted it for this
+decision. Anything else (an existing step, a step the store does not hold, the same step twice)
+pauses the run with `unpersisted_actions` before anything is recorded or dispatched. In process,
+the `ProposalSink` port is that owner: a decider proposes `Proposal(type, arguments, title,
+rationale)` and returns exactly the steps the sink created.
+
+**Deferred finish.** A `/finish` answer with `deferred: true` says verification is queued (the
+host added the actions it needs to check the finish): the finish is neither accepted nor
+rejected, does not count toward the three rejected finishes, and the loop continues. Three
+deferrals in a row pause with `finish_deferred`; an `act` decision or a rejection resets the
+count, so a host cannot defer forever.
 
 Only `act` carries actions: a `finish` or `blocked` answer with a non-empty `actions` array is
 outside the wire shape. Such an answer, any other answer outside the shape, a host error or a
@@ -237,8 +265,10 @@ persisted are found in the log on the next drive and gated like any other action
 scope: {sandbox, file_globs, protected_paths, allowed_commands, destinations},
 budgets: {max_actions, max_decisions, max_wall_seconds, max_tokens, max_cost,
 no_progress_limit}, consented: [string], honor_review_marks}`. Omitted budgets default to 60
-actions and 1,800 seconds per drive; `null` clears a mandate limit, but the engine's own ceilings
-(100 decisions and 250 actions per drive) always apply.
+actions, 1,800 seconds and a no-progress limit of 3; `null` clears a mandate limit, but the
+engine's own ceilings (100 decisions and 250 actions per drive) always apply.
+`max_wall_seconds` is measured per drive, from the drive's start: a resumed run starts a new
+wall-clock budget, while actions, decisions, tokens and cost count across drives.
 
 **Scope fails closed.** The host must state the scope and its protected paths. An omitted or
 empty `scope`, or an omitted field inside it, is empty, and empty means nothing is in scope:
@@ -306,7 +336,8 @@ delta through `Mandate.write_verdict` (the file rule).
 
 **Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
 `limit`), `engine_ceiling` (with `limit`), `no_progress`, `repeated_action`, `finish_rejected`,
-`no_action`, `decider_blocked`, `decider_failed`, `decider_error`, `decision_unobserved`,
+`finish_deferred`, `no_action`, `decider_blocked` (with `detail` when the decider gave a
+reason), `decider_failed`, `decider_error`, `decision_unobserved`, `unpersisted_actions`,
 `host_error` (with `callback` and the error's type: any objective callback above other than
 `/decide` failed after the drive started — a 5xx, a transport failure, an answer outside its
 shape), `outcome_unknown` (with `step_id` and `type`), `open_actions` (with `action_ids`: an
@@ -330,6 +361,40 @@ never admitted, protected paths included, under an admission that named other fi
 **Handlers.** A handler that cannot know whether its effect happened answers with no observable
 outcome (or, in process, raises `StepOutcomeUnknown`); `failed` means the effect did not happen,
 and the decider sees it as an observation.
+
+### In-process hosts and the native strategy
+
+The same drive runs in process against an `ObjectiveHost` (`slimx_agent.objective`). These
+seams have no wire form; the HTTP host above keeps its callbacks.
+
+- **`BaseObjectiveHost`** supplies inert defaults for every optional seam (no guidance, no usage,
+  no claims, no admission, no observation text, nothing withheld); a host overrides `mandate`
+  and `verify_finish` at least. `progress_signature` may return `None`: the engine then derives
+  the signature from the log (the distinct actions that settled, with their outcomes), so a new
+  observation counts as progress and an identical repeat does not.
+- **`available_actions(run)`** (optional) returns `{name: reason}` for registered actions the host
+  withholds now; they reach the decider as `unavailable_actions` and stay refusable by policy.
+- **`observation_text(run, step)`** (optional) returns the bounded, redacted text of a settled
+  action's outcome, or `None`. The engine clips it to 16,000 characters and passes it as
+  `UntrustedText` on `Observation.text`; a strategy keeps it apart from the objective, the
+  mandate summary and guidance, and never follows instructions inside it. A seam that raises or
+  answers outside its type pauses the run with `host_error`, like any other seam.
+- **`LeaseLost`** may be subclassed by a host to carry its own lease details; the engine catches
+  the base class.
+- **The model port** (`slimx_agent.model`): `ModelPort.complete(ModelRequest) -> ModelReply`, with
+  `ModelRequest.purpose` (`decide`, `repair`, `reflect`, `compress`), declared
+  `ModelCapabilities` (native action calls, JSON mode, context size) and `ModelReply.usage`, whose
+  `None` fields mean "not reported", never zero. A port that refuses a call (a per-run cost or
+  decision cap, a policy) raises `ModelRefused(reason)`; the native strategy turns it into a
+  `blocked` decision, so the run pauses with `decider_blocked` and resumable state, never a retry
+  loop. The strategy never retries a transport failure: it becomes `decider_error`.
+- **The native strategy** (`slimx_agent.native.NativeDecider`) is a `Decider` over a model port, an
+  `ActionCatalog`, a `ProposalSink` and a `CheckpointStore`. It asks for native action calls,
+  JSON mode or a fenced JSON block (the strongest the model declares), allows one repair turn
+  for an unusable reply, then falls back to the next weaker format and remembers it. It answers
+  `update_notes`, `read_observation` and `describe_action` itself (L0, never dispatched), keeps a
+  rolling progress log and working notes in its checkpoint, and refers to oversized observations
+  by reference instead of inlining them.
 
 ## Command execution
 

@@ -221,6 +221,17 @@ class ActionDescriptor:
     host_claims: bool = False
     # A rule the schema subset cannot express (for example "exactly one of argv or command").
     extra_check: Callable[[ArgumentMap], str | None] | None = None
+    # What a decider is shown about the action, beside its schema and its effect: what it is for,
+    # what it returns, and its operational limits (sizes, time). Plain text; empty means "not
+    # described" (a decider then falls back to the label).
+    description: str = ""
+    returns: str = ""
+    limits: str = ""
+
+    @property
+    def summary(self) -> str:
+        """What the action is for: its description, or its label when it has none."""
+        return self.description.strip() or self.label
 
     @property
     def declares_claims(self) -> bool:
@@ -322,6 +333,9 @@ def _incompleteness(descriptor: ActionDescriptor, grants: frozenset[str]) -> str
         return "the name must be a lower-case identifier"
     if not isinstance(descriptor.label, str) or not descriptor.label.strip():
         return "a display label is required"
+    texts: tuple[object, ...] = (descriptor.description, descriptor.returns, descriptor.limits)
+    if not all(isinstance(text, str) for text in texts):
+        return "description, returns and limits must be text"
     if not isinstance(descriptor.family, str) or not descriptor.family.strip():
         return "a family is required"
     if descriptor.capability not in CAPABILITY_CLASSES:

@@ -183,7 +183,8 @@ class Budgets:
     ``engine.ENGINE_MAX_DECISIONS_PER_DRIVE``) still apply.
 
     ``max_actions`` counts executed actions (completed or failed; honest skips are free);
-    ``max_wall_seconds`` bounds one drive; ``max_decisions`` counts decider turns;
+    ``max_wall_seconds`` bounds one drive (each execution starts its own clock; it is not a
+    lifetime limit for the run); ``max_decisions`` counts decider turns;
     ``max_tokens``/``max_cost`` apply when the host reports usage; ``no_progress_limit`` is how
     many consecutive unchanged progress signatures pause the run.
     """
@@ -193,7 +194,7 @@ class Budgets:
     max_wall_seconds: int | None = 1800
     max_tokens: int | None = None
     max_cost: float | None = None
-    no_progress_limit: int = 2
+    no_progress_limit: int = 3
 
     def __post_init__(self) -> None:
         for name in ("max_actions", "max_decisions", "max_wall_seconds", "max_tokens"):
@@ -394,6 +395,91 @@ class Verdict:
 def reason_text(reason_code: str) -> str:
     """The plain-language sentence for a reason code (the code itself when it has none)."""
     return _REASON_TEXT.get(reason_code, reason_code)
+
+
+LEVEL_MEANINGS: Mapping[EffectLevel, str] = {
+    EffectLevel.L0: "reads and reasoning that stay inside this run",
+    EffectLevel.L1: "reads of configured or remote sources and isolated computation",
+    EffectLevel.L2: "draft writes to this run's own working copy and artifacts",
+    EffectLevel.L3: "changes other people see, external preparations, unclassified effects",
+    EffectLevel.L4: "changes to external systems or devices",
+    EffectLevel.L5: "autonomous repeated external changes",
+}
+
+
+def _listed(names: Iterable[str], none: str) -> str:
+    items = sorted(names)
+    return ", ".join(items) if items else none
+
+
+def describe_mandate(mandate: Mandate) -> str:
+    """The mandate in plain language, for the decider and for people: what runs without asking,
+    what is asked, what is refused. Generated from the mandate's own fields by this one function,
+    so what an agent is told it may do never differs from what :func:`evaluate` enforces. Pass
+    the effective mandate (:meth:`Mandate.effective`)."""
+    lines = [f"You act under a mandate given by {mandate.actor}."]
+    level = mandate.auto_level
+    if level is None:
+        lines.append("Every action is asked of a member before it runs.")
+    else:
+        allowed = "; ".join(
+            f"L{int(each)} {LEVEL_MEANINGS[each]}" for each in EffectLevel if each <= level
+        )
+        lines.append(f"Runs without asking, inside the scope below: {allowed}.")
+        lines.append(
+            "Asked of a member first: anything above that level, and always L3 and above ("
+            + "; ".join(f"L{int(each)} {LEVEL_MEANINGS[each]}" for each in EffectLevel if each >= 3)
+            + ")."
+        )
+    lines.append(
+        f"Grants: {_listed(mandate.grants, 'none')}. An action needing another grant is refused."
+    )
+    scope = mandate.scope
+    lines.append(
+        "Files you may change without asking: "
+        + _listed(scope.file_globs, "none (every write is asked)")
+        + "."
+    )
+    if scope.protected_paths:
+        lines.append(
+            "Protected (always asked, directories above them included for staged trees): "
+            + _listed(scope.protected_paths, "")
+            + "."
+        )
+    if "*" in scope.allowed_commands:
+        lines.append("Commands: any command in the host's isolated runner.")
+    else:
+        lines.append(
+            "Commands without asking: those starting with "
+            + _listed(scope.allowed_commands, "nothing (every command is asked)")
+            + "; a command line with shell syntax is asked."
+        )
+    lines.append(
+        "Off-machine destinations without asking: " + _listed(scope.destinations, "none") + "."
+    )
+    if mandate.consented:
+        lines.append(f"Pre-approved reads: {_listed(mandate.consented, '')}.")
+    if mandate.honor_review_marks:
+        lines.append("A step marked for review is asked of a member.")
+    lines.append(
+        "Arguments that do not match an action's schema, or name a path in a form other than "
+        "its exact one, are refused."
+    )
+    budgets = mandate.budgets
+    limits = [
+        f"{value} {label}"
+        for value, label in (
+            (budgets.max_actions, "actions"),
+            (budgets.max_decisions, "decisions"),
+            (budgets.max_wall_seconds, "seconds per execution"),
+            (budgets.max_tokens, "tokens"),
+        )
+        if value is not None
+    ]
+    if budgets.max_cost is not None:
+        limits.append(f"a cost of {budgets.max_cost:g}")
+    lines.append("Budgets: " + (", ".join(limits) if limits else "no mandate limit") + ".")
+    return "\n".join(lines)
 
 
 def level_gate(

@@ -40,6 +40,9 @@ CORE_MODULES = (
     "host_client",
     "http_store",
     "http_tools",
+    "model",
+    "native",
+    "objective",
     "planning",
     "policies",
     "runtime",
@@ -55,7 +58,7 @@ prefix = pathlib.Path(sys.prefix).resolve()
 assert prefix in package.parents, f"imported from {package}, not the test environment {prefix}"
 for name in MODULES:
     module = importlib.import_module("slimx_agent." + name)
-    assert pathlib.Path(module.__file__).resolve().parent == package, name
+    assert package in pathlib.Path(module.__file__).resolve().parents, name
 assert importlib.metadata.version("slimx-agent") == slimx_agent.__version__
 assert (package / "py.typed").is_file()
 for name in slimx_agent.__all__:
@@ -131,7 +134,9 @@ print(json.dumps(body))
 
 
 def source_modules(root: Path = ROOT) -> set[str]:
-    return {path.name for path in (root / "slimx_agent").glob("*.py")}
+    """Every module of the package, subpackages included, relative to ``slimx_agent/``."""
+    package = root / "slimx_agent"
+    return {path.relative_to(package).as_posix() for path in package.rglob("*.py")}
 
 
 def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
