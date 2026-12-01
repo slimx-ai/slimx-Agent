@@ -2,33 +2,67 @@
 
 This package owns:
 
-- the dependency-light **contracts** every agent surface shares — step types, tool grants,
-  run modes, approval policies, and the durable event vocabulary (``contracts``);
-- the deterministic **policies** behind the permission and approval gates (``policies``);
+- the dependency-light **contracts** every agent surface shares — the built-in action
+  descriptors (and the step-type names derived from them), tool grants, run and drive modes,
+  approval policies, and the durable event vocabulary (``contracts``, ``actions``);
+- **mandates** and the effect-level policy that answers auto / ask / refuse for every action
+  (``mandate``), and the plan-mode views of it behind the permission and approval gates
+  (``policies``);
 - the typed engine boundary — the ``RunStore`` protocol with its run/step views (``store``),
-  the ``ToolRegistry`` dispatch boundary and step-outcome vocabulary (``tools``) — and the
-  **execution engine** itself (``engine``);
+  the ``ToolRegistry`` dispatch boundary and step-outcome vocabulary (``tools``), the objective
+  ``Decider`` and ``ObjectiveHost`` seams (``objective``) — and the **execution engine** itself
+  (``engine``): one drive loop for plan runs and objective runs;
 - the host-facing ``AgentRuntime`` protocol and ``RunProfile`` (``runtime``);
 - portable **planning** schemas, repair, and validation (``planning``; needs pydantic);
 - the optional **standalone service** (``service``): the engine loop in its own container,
   driving a host's callback API (install the ``service`` extra).
 
-It deliberately does NOT own persistence, model transport, credentials, authorization, or any
-host capability (evidence, synthesis, RAG, MCP, sandboxes): hosts keep those behind tool
-handlers and the callback API. ControlRoom consumes the contracts, policies, and engine
-directly; its active planner remains host-owned. No agent framework (LangChain/LangGraph/
-CrewAI/AutoGen/OpenAI-Agents-SDK) is, or may ever become, a dependency of this package.
+It deliberately does NOT own persistence, model transport, credentials, authorization, command
+execution, or any host capability (evidence, synthesis, RAG, MCP, sandboxes, runners): hosts keep
+those behind tool handlers, the decider and the callback API. ControlRoom consumes the contracts,
+policies, and engine directly; its active planner remains host-owned. No agent framework
+(LangChain/LangGraph/CrewAI/AutoGen/OpenAI-Agents-SDK) is, or may ever become, a dependency of
+this package.
 """
 
+from slimx_agent.actions import (
+    ActionCatalog,
+    ActionDescriptor,
+    EffectLevel,
+    Idempotency,
+    IncompleteDescriptor,
+    ResourceClaims,
+)
 from slimx_agent.contracts import (
     AGENT_MODES,
     ALLOWED_STEP_TYPES,
     APPROVAL_POLICIES,
+    BUILTIN_ACTIONS,
+    DRIVE_MODES,
     EVENT_TYPES,
     GRANTABLE_TOOLS,
     STEP_STATUSES,
 )
 from slimx_agent.engine import RunningStepNotPermitted, UnknownStepStatus
+from slimx_agent.mandate import Budgets, Mandate, MandateInvalid, ResourceScope, Verdict
+from slimx_agent.objective import (
+    AdmissionRefused,
+    Decider,
+    Decision,
+    DecisionContext,
+    DecisionFailed,
+    DecisionOutcomeUnknown,
+    DriveConfigurationError,
+    FinishVerdict,
+    Guidance,
+    LeaseLost,
+    ObjectiveHost,
+    Observation,
+    ProgressSignature,
+    ProtocolMismatch,
+    UntrustedText,
+    Usage,
+)
 from slimx_agent.runtime import AgentRunConflict, AgentRuntime, ProfileView, RunProfile
 from slimx_agent.store import UNSET, RunStore, RunView, StepView
 from slimx_agent.tools import (
@@ -45,14 +79,40 @@ __all__ = [
     "AGENT_MODES",
     "ALLOWED_STEP_TYPES",
     "APPROVAL_POLICIES",
+    "BUILTIN_ACTIONS",
+    "DRIVE_MODES",
     "EVENT_TYPES",
     "GRANTABLE_TOOLS",
     "STEP_STATUSES",
     "UNSET",
+    "ActionCatalog",
+    "ActionDescriptor",
+    "AdmissionRefused",
     "AgentRunConflict",
     "AgentRunContext",
     "AgentRuntime",
+    "Budgets",
+    "Decider",
+    "Decision",
+    "DecisionContext",
+    "DecisionFailed",
+    "DecisionOutcomeUnknown",
+    "DriveConfigurationError",
+    "EffectLevel",
+    "FinishVerdict",
+    "Guidance",
+    "Idempotency",
+    "IncompleteDescriptor",
+    "LeaseLost",
+    "Mandate",
+    "MandateInvalid",
+    "ObjectiveHost",
+    "Observation",
     "ProfileView",
+    "ProgressSignature",
+    "ProtocolMismatch",
+    "ResourceClaims",
+    "ResourceScope",
     "RunProfile",
     "RunStore",
     "RunView",
@@ -65,9 +125,12 @@ __all__ = [
     "ToolHandler",
     "ToolRegistry",
     "UnknownStepStatus",
+    "UntrustedText",
+    "Usage",
+    "Verdict",
     "__version__",
 ]
 
 # The single maintained version source: pyproject reads it at build time
 # (``[tool.setuptools.dynamic]``), and the health endpoint reports it.
-__version__ = "0.21.0"
+__version__ = "0.22.0"

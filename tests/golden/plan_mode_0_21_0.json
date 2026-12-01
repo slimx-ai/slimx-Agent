@@ -1,0 +1,3520 @@
+{
+ "an_unreported_failed_step_fails_the_run": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.failed",
+    "s1",
+    null,
+    false
+   ],
+   [
+    "set_run_status",
+    "r",
+    "failed"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "failed"
+    ],
+    "run_status": "failed",
+    "steps": [
+     [
+      "s1",
+      "failed",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1
+    ]
+   }
+  ]
+ },
+ "auto_complete_ignores_the_flag_and_clears_an_awaiting_step": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "approved",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.granted",
+    "s1",
+    {
+     "auto": true,
+     "classification": "auto_safe",
+     "policy": "auto_complete"
+    },
+    true
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "approved",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.granted",
+    "s2",
+    {
+     "auto": true,
+     "classification": "review_recommended",
+     "policy": "auto_complete"
+    },
+    true
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s2",
+    {
+     "type": "write_file"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "completed",
+    null,
+    {
+     "ref": "s2"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s2",
+    {
+     "ref": "s2",
+     "type": "write_file"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    6
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "completed",
+      null,
+      {
+       "ref": "s2"
+      }
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7
+    ]
+   }
+  ]
+ },
+ "cancel_during_the_last_step_is_honored": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ok": true
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ok": true,
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "cancelled",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ok": true
+      }
+     ]
+    ],
+    "yielded": [
+     1,
+     2
+    ]
+   }
+  ]
+ },
+ "connector_call_always_asks": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "awaiting_approval",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.required",
+    "s1",
+    {
+     "reason": "Calls a connector tool that may write to an external system \u2014 always requires approval, even in Auto-complete.",
+     "title": "step"
+    },
+    true
+   ],
+   [
+    "set_run_status",
+    "r",
+    "awaiting_approval"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "awaiting_approval",
+    "steps": [
+     [
+      "s1",
+      "awaiting_approval",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1
+    ]
+   }
+  ]
+ },
+ "failure_fails_the_run_once": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "failed",
+    "model exploded",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.failed",
+    "s1",
+    {
+     "error": "model exploded",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.failed",
+    "s1",
+    null,
+    false
+   ],
+   [
+    "set_run_status",
+    "r",
+    "failed"
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ],
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "set_run_status",
+    "r",
+    "failed"
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "failed"
+    ],
+    "run_status": "failed",
+    "steps": [
+     [
+      "s1",
+      "failed",
+      "model exploded",
+      null
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3
+    ]
+   },
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "failed",
+    "steps": [
+     [
+      "s1",
+      "failed",
+      "model exploded",
+      null
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": []
+   }
+  ]
+ },
+ "happy_path": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s2",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "completed",
+    null,
+    {
+     "ref": "s2"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s2",
+    {
+     "ref": "s2",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    4
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "completed",
+      null,
+      {
+       "ref": "s2"
+      }
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  ]
+ },
+ "hard_gate_parks_in_auto_complete": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "awaiting_approval",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.required",
+    "s1",
+    {
+     "reason": "Sends your query to an external web-search service \u2014 always asks first, even in Auto-complete.",
+     "title": "step"
+    },
+    true
+   ],
+   [
+    "set_run_status",
+    "r",
+    "awaiting_approval"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "approved",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "planned"
+   ],
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    1
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "web_search"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "web_search"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    1
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s2",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "completed",
+    null,
+    {
+     "ref": "s2"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s2",
+    {
+     "ref": "s2",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    5
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "awaiting_approval",
+    "steps": [
+     [
+      "s1",
+      "awaiting_approval",
+      null,
+      null
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1
+    ]
+   },
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "completed",
+      null,
+      {
+       "ref": "s2"
+      }
+     ]
+    ],
+    "yielded": [
+     2,
+     3,
+     4,
+     5,
+     6
+    ]
+   }
+  ]
+ },
+ "legacy_policy_flag_parks_then_auto_approve_clears": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "awaiting_approval",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.required",
+    "s1",
+    {
+     "title": "step"
+    },
+    true
+   ],
+   [
+    "set_run_status",
+    "r",
+    "awaiting_approval"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    1
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "approved",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.granted",
+    "s1",
+    {
+     "auto": true
+    },
+    true
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    1
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "skipped",
+    null,
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.skipped",
+    "s2",
+    {
+     "reason": "'Web search' was not enabled for this run \u2014 skipping (turn it on in the run's Tools to use it).",
+     "type": "web_search"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    4
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    5
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "awaiting_approval",
+    "steps": [
+     [
+      "s1",
+      "awaiting_approval",
+      null,
+      null
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1
+    ]
+   },
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "skipped",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     2,
+     3,
+     4,
+     5,
+     6
+    ]
+   }
+  ]
+ },
+ "manual_parks_review_step_then_runs_after_approval": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "awaiting_approval",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.required",
+    "s2",
+    {
+     "reason": "Writes a file into this run's sandboxed workspace \u2014 review what it writes.",
+     "title": "step"
+    },
+    true
+   ],
+   [
+    "set_run_status",
+    "r",
+    "awaiting_approval"
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "approved",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "planned"
+   ],
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s2",
+    {
+     "type": "write_file"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "completed",
+    null,
+    {
+     "ref": "s2"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s2",
+    {
+     "ref": "s2",
+     "type": "write_file"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s3",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s3",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s3",
+    "completed",
+    null,
+    {
+     "ref": "s3"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s3",
+    {
+     "ref": "s3",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    5
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    7
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "awaiting_approval",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "awaiting_approval",
+      null,
+      null
+     ],
+     [
+      "s3",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3
+    ]
+   },
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "completed",
+      null,
+      {
+       "ref": "s2"
+      }
+     ],
+     [
+      "s3",
+      "completed",
+      null,
+      {
+       "ref": "s3"
+      }
+     ]
+    ],
+    "yielded": [
+     4,
+     5,
+     6,
+     7,
+     8
+    ]
+   }
+  ]
+ },
+ "pause_during_a_step_is_honored": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ok": true
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ok": true,
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "paused",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ok": true
+      }
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1,
+     2
+    ]
+   }
+  ]
+ },
+ "preapproved_read_runs_in_auto_complete": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "approved",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.granted",
+    "s1",
+    {
+     "auto": true,
+     "classification": "hard_gated",
+     "policy": "auto_complete",
+     "preapproved": true
+    },
+    true
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "web_fetch"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "web_fetch"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "awaiting_approval",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.required",
+    "s2",
+    {
+     "reason": "Sends your query to an external web-search service \u2014 always asks first, even in Auto-complete.",
+     "title": "step"
+    },
+    true
+   ],
+   [
+    "set_run_status",
+    "r",
+    "awaiting_approval"
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "awaiting_approval",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "awaiting_approval",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3,
+     4
+    ]
+   }
+  ]
+ },
+ "prepared_action_parks_for_review": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "write_file"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "get_step",
+    "s1"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "running",
+    "steps": [
+     [
+      "s1",
+      "awaiting_approval",
+      null,
+      null
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1
+    ]
+   }
+  ]
+ },
+ "prepared_action_reenters_the_gates": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "write_file"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "get_step",
+    "s1"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "write_file"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "written": true
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "type": "write_file",
+     "written": true
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    1
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s2",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "completed",
+    null,
+    {
+     "ref": "s2"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s2",
+    {
+     "ref": "s2",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    5
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "written": true
+      }
+     ],
+     [
+      "s2",
+      "completed",
+      null,
+      {
+       "ref": "s2"
+      }
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ]
+   }
+  ]
+ },
+ "review_checkpoints_stops_on_a_planner_flag": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "awaiting_approval",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.approval.required",
+    "s1",
+    {
+     "reason": "Additive, reversible step \u2014 runs automatically in Auto-complete.",
+     "title": "step"
+    },
+    true
+   ],
+   [
+    "set_run_status",
+    "r",
+    "awaiting_approval"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "approved",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "planned"
+   ],
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    1
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    1
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s2",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "completed",
+    null,
+    {
+     "ref": "s2"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s2",
+    {
+     "ref": "s2",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    5
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "awaiting_approval",
+    "steps": [
+     [
+      "s1",
+      "awaiting_approval",
+      null,
+      null
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1
+    ]
+   },
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "completed",
+      null,
+      {
+       "ref": "s2"
+      }
+     ]
+    ],
+    "yielded": [
+     2,
+     3,
+     4,
+     5,
+     6
+    ]
+   }
+  ]
+ },
+ "running_step_with_its_grant_is_reentered": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "run_check"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "run_check"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3
+    ]
+   }
+  ]
+ },
+ "running_step_without_its_grant_is_refused": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "RunningStepNotPermitted",
+    "run_end": [],
+    "run_status": "running",
+    "steps": [
+     [
+      "s1",
+      "running",
+      null,
+      null
+     ]
+    ],
+    "yielded": []
+   }
+  ]
+ },
+ "skip_and_crash": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "create_note"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "skipped",
+    null,
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.skipped",
+    "s1",
+    {
+     "reason": "nothing to save",
+     "type": "create_note"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s2",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "rollback"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "failed",
+    "RuntimeError: bug",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.failed",
+    "s2",
+    {
+     "error": "RuntimeError: bug",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.failed",
+    "s2",
+    null,
+    false
+   ],
+   [
+    "set_run_status",
+    "r",
+    "failed"
+   ],
+   [
+    "drained_events",
+    "r",
+    4
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "failed"
+    ],
+    "run_status": "failed",
+    "steps": [
+     [
+      "s1",
+      "skipped",
+      null,
+      null
+     ],
+     [
+      "s2",
+      "failed",
+      "RuntimeError: bug",
+      null
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  ]
+ },
+ "step_budget_pauses": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.budget_exhausted",
+    null,
+    {
+     "reason": "step budget reached (1/1 steps executed)"
+    },
+    true
+   ],
+   [
+    "set_run_status",
+    "r",
+    "paused"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.paused",
+    null,
+    {
+     "reason": "step budget reached (1/1 steps executed)"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "paused",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ],
+     [
+      "s3",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3,
+     4
+    ]
+   }
+  ]
+ },
+ "terminal_run_does_nothing": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": []
+   }
+  ]
+ },
+ "ungranted_tool_skips_before_the_gate": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "skipped",
+    null,
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.skipped",
+    "s1",
+    {
+     "reason": "'Web search' was not enabled for this run \u2014 skipping (turn it on in the run's Tools to use it).",
+     "type": "web_search"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s2",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s2",
+    "completed",
+    null,
+    {
+     "ref": "s2"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s2",
+    {
+     "ref": "s2",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    1
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "completed"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.completed",
+    null,
+    null,
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    3
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "completed"
+    ],
+    "run_status": "completed",
+    "steps": [
+     [
+      "s1",
+      "skipped",
+      null,
+      null
+     ],
+     [
+      "s2",
+      "completed",
+      null,
+      {
+       "ref": "s2"
+      }
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3,
+     4
+    ]
+   }
+  ]
+ },
+ "unknown_outcome_ends_the_drive_untouched": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "StepOutcomeUnknown",
+    "run_end": [],
+    "run_status": "running",
+    "steps": [
+     [
+      "s1",
+      "running",
+      null,
+      null
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": []
+   }
+  ]
+ },
+ "unknown_type_fails_honestly": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "rm_rf"
+    },
+    true
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "failed",
+    "Unsupported step type 'rm_rf'",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.failed",
+    "s1",
+    {
+     "error": "Unsupported step type 'rm_rf'",
+     "type": "rm_rf"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.failed",
+    "s1",
+    null,
+    false
+   ],
+   [
+    "set_run_status",
+    "r",
+    "failed"
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [
+     "failed"
+    ],
+    "run_status": "failed",
+    "steps": [
+     [
+      "s1",
+      "failed",
+      "Unsupported step type 'rm_rf'",
+      null
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3
+    ]
+   }
+  ]
+ },
+ "wall_budget_pauses": {
+  "calls": [
+   [
+    "next_sequence",
+    "r"
+   ],
+   [
+    "set_run_status",
+    "r",
+    "running"
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "running",
+    "<UNSET>",
+    "<UNSET>"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.started",
+    "s1",
+    {
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "handler_context"
+   ],
+   [
+    "set_step_state",
+    "s1",
+    "completed",
+    null,
+    {
+     "ref": "s1"
+    }
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.step.completed",
+    "s1",
+    {
+     "ref": "s1",
+     "type": "model_call"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    0
+   ],
+   [
+    "get_run",
+    "r"
+   ],
+   [
+    "get_steps",
+    "r"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.budget_exhausted",
+    null,
+    {
+     "reason": "time budget reached (100s of 50s for this execution)"
+    },
+    true
+   ],
+   [
+    "set_run_status",
+    "r",
+    "paused"
+   ],
+   [
+    "append_event",
+    "r",
+    "agent.run.paused",
+    null,
+    {
+     "reason": "time budget reached (100s of 50s for this execution)"
+    },
+    true
+   ],
+   [
+    "drained_events",
+    "r",
+    2
+   ]
+  ],
+  "drives": [
+   {
+    "ended": "returned",
+    "run_end": [],
+    "run_status": "paused",
+    "steps": [
+     [
+      "s1",
+      "completed",
+      null,
+      {
+       "ref": "s1"
+      }
+     ],
+     [
+      "s2",
+      "pending",
+      null,
+      null
+     ]
+    ],
+    "yielded": [
+     1,
+     2,
+     3,
+     4
+    ]
+   }
+  ]
+ }
+}

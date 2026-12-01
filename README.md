@@ -2,9 +2,11 @@
 
 The portable agent core of the SlimX platform:
 
-- the step, grant, policy, and event **contracts**;
-- the deterministic **permission and approval policies**;
-- a typed **execution engine** that drives runs through a host-supplied store and tool registry;
+- the **action descriptors**, grant, policy, and event **contracts**;
+- **mandates** and the effect-level policy (auto / ask / refuse) behind the permission and
+  approval gates;
+- a typed **execution engine** with one drive loop for **plan runs** (the next planned step) and
+  **objective runs** (a host-supplied decider proposes actions under a mandate);
 - portable **planning** primitives;
 - an optional **standalone service** that runs the same engine in its own container.
 
@@ -38,6 +40,14 @@ These stay with the host by design:
 - the actor-aware root-launch service;
 - the active planner.
 
+**Host obligation for indirect writes.** For an action whose claims the host declares (such as
+`apply_patch_sandbox`), the engine resolves the claims once per dispatch and binds them into the
+action digest it admits. The engine cannot see what the handler then applies, so the host MUST
+execute exactly what it admitted: freeze the staged content at admission, and refuse to run (an
+unknown outcome or a declared failure, never a silent substitute) when it differs from what was
+admitted. Otherwise a host whose staged writes change between admission and the handler can
+apply files the mandate never admitted, including protected ones.
+
 **Planning ownership.** ControlRoom's active planner is host-owned: its schema, prompt,
 readiness-aware shortlisting, repair, and 30-step validation ceiling. `slimx_agent.planning` is
 the portable planning API, with a 12-step default ceiling. Unifying the two needs a shared,
@@ -61,19 +71,68 @@ ceiling to match the other.
   - The permission gate precedes the budget gate because an honest skip does no work. An
     exhausted budget pauses the run before the next step that would work, never before one that
     would only be skipped.
-  - A step that an interrupted drive left `running` is re-checked too. If its grant is gone, the
-    engine raises `RunningStepNotPermitted` and writes nothing for the step. It does not skip it,
-    because the earlier attempt may already have run. The standalone service answers 409.
-  - Whether a still-permitted `running` step may be re-entered stays the store's decision, at
+  - Plan mode: a step that an interrupted drive left `running` is re-checked too. If its grant is
+    gone, the engine raises `RunningStepNotPermitted` and writes nothing for the step. It does not
+    skip it, because the earlier attempt may already have run. The standalone service answers
+    409. Whether a still-permitted `running` step may be re-entered stays the store's decision, at
     the `running` transition.
-- **Risk tiers × policies.** The table lives in `policies.py` and is written out as finite
-  tests in `tests/test_policy_matrix.py`.
-  - `manual` and `review_checkpoints` currently share one predicate.
-  - Legacy runs with `approval_policy` null consult only the planner flag; hosts must hard-gate
-    them at their own dispatch boundary.
-  - A strictly distinct approve-every-step policy would be a new, versioned contract.
-- **Pre-approval.** Only `web_search` and `web_fetch` can be pre-approved, only under
-  `auto_complete`, and only from a real list; a junk stored value pre-approves nothing.
+  - Objective mode: the engine refuses re-entry itself. A step a drive finds `running` has an
+    unknown outcome (see **Outcomes**) and is never dispatched again on the engine's own account.
+- **Descriptors, two separate answers.** Every action objective mode may dispatch is a complete
+  `ActionDescriptor` in `contracts.BUILTIN_ACTIONS` or a host catalog extended from it: its real
+  effect level (fixed, or derived from its arguments and never above the declared level), grant,
+  idempotency class, resource claims, required claim kinds and argument schema. The 0.21.0 plan
+  vocabulary additionally carries its legacy plan tier and plan-gate reason, which plan mode
+  reads instead of the effect level. An incomplete descriptor, or a schema keyword the subset does
+  not enforce, cannot be registered; an objective run dispatches only actions with a descriptor
+  and a handler; a plan step of a type outside the plan vocabulary (including the objective-only
+  `run_command`) fails as unsupported, as in 0.21.0.
+- **One effect-level predicate.** `mandate.level_gate` decides every stop: L3 and above always
+  stop, a per-use read stops without consent, and above the automatic level stops.
+  - Plan mode: each stored policy is an automatic level — `manual` and `review_checkpoints` L0
+    with planner review marks honored (they share one predicate, as before), `auto_complete`
+    L2, `every_action` none — applied to the step's legacy tier. The answers are written out as
+    finite tests in `tests/test_policy_matrix.py`.
+  - Objective mode: `mandate.evaluate` applies the run's mandate capped by its stored policy,
+    adds grants (a missing one is refused, never asked) and the resource scope (writable globs,
+    protected paths, allowed commands, destinations). Visible arguments that do not match the
+    descriptor are refused before any ask, so no approval can make them dispatchable, and so is
+    a file path (in the arguments or in the host's claims) that is not in its one exact,
+    canonical form: scope is checked against the very string the handler receives, never a
+    rewritten one (`actions.path_problem`). It asks whenever an action's claims cannot be
+    established — arguments not visible, a required claim kind missing, or an indirect write the
+    host cannot resolve — and whenever a write is out of scope or protected by the rule of its
+    kind: a **file** claim (`write_file`) only when a protected pattern matches it or a directory
+    above it (`actions.file_protected`), a **tree** claim that may be a directory (`stage_files`)
+    whenever a protected pattern could match anything beneath it, and in scope only under `**`
+    or a literal `dir/**` (`actions.tree_protected`, `actions.tree_in_scope`). Scope fails
+    closed: the host states it, and an omitted or empty scope puts nothing in scope, so every
+    write and command asks. The limits hosts must honour (literal, case-sensitive matching among them) are
+    listed in [`docs/service-contract.md`](docs/service-contract.md).
+  - Legacy runs with `approval_policy` null consult only the planner flag in plan mode; hosts
+    must hard-gate them at their own dispatch boundary. In objective mode a null policy caps the
+    mandate like `manual`.
+- **Pre-approval.** Only `web_search` and `web_fetch` (the fixed L1 per-use reads) can be
+  pre-approved, only under `auto_complete`, and only from a real list; a junk stored value
+  pre-approves nothing.
+- **Objective runs.** Before any write the drive checks the lease, reads the mandate and restores
+  its loop state from the run's events. The loop checks its stop conditions (typed budgets and
+  engine ceilings; the host's progress signature — two unchanged in a row pause, as does
+  re-proposing actions that already ran under the same signature; three rejected finishes),
+  takes pending member guidance (which resets the stall state), asks the decider, records the
+  decision, then evaluates, admits (the host binds its receipt to the verdict's mandate and
+  action digests), invokes and observes each proposed action, one at a time. The lease is
+  checked before every store write and host call, so `LeaseLost` means no further write. An
+  approved or admitted action whose recorded digests no longer match — the mandate, its
+  arguments, or for an indirect write the claims the host resolves again before every dispatch —
+  is evaluated again. Every stop is a pause with a typed `reason_code`, a failing host seam
+  included (`host_error`, naming the callback). Only `act` decisions carry actions; `finish` is
+  a request the host verifies, and an accepted one never completes a run while a proposed action
+  has not run (`open_actions`). Guidance is advisory and never changes the mandate; it supersedes
+  every action that has not started — pending, parked on an ask, or approved — and never one
+  already dispatched. A superseded action stays closed whatever a host writes on it later
+  (`superseded`), its skip says whether a two-stage action had prepared its effect, and an
+  approval never carries over to a re-proposal.
 - **Outcomes.**
   - `completed`, `skipped`, and `failed` are the only terminal step states the engine writes.
   - What a handler raises decides which. This is the whole contract, and
@@ -81,11 +140,11 @@ ceiling to match the other.
 
     | A handler raises | The engine | Meaning |
     | --- | --- | --- |
-    | `StepExecutionError` | writes `failed`, fails the run, calls the hook | a genuine failure |
+    | `StepExecutionError` | writes `failed`, fails the run, calls the hook (objective mode: an observation) | a genuine failure; the effect did not happen |
     | `StepNotApplicable` | writes `skipped`, continues | required inputs were absent |
     | `StepActionPrepared` | re-reads the step, re-enters the gates | the host prepared a new action generation |
-    | `StepOutcomeUnknown` | writes no terminal state or event, ends the drive, re-raises | the outcome was not observed |
-    | any other `Exception` | rolls back, writes `failed`, fails the run | a bug in the handler |
+    | `StepOutcomeUnknown` | writes no terminal state or event; plan mode ends the drive and re-raises, objective mode retries or pauses (below) | the outcome was not observed, or the handler cannot know it |
+    | any other `Exception` | rolls back, writes `failed`, fails the run (objective mode: an unknown outcome, as for `StepOutcomeUnknown`) | a bug in the handler |
     | a `BaseException` that is not an `Exception` | writes nothing further, propagates | a host control signal |
 
   - A host that means "I cannot tell whether this ran" (an admission ledger conflict, a lost
@@ -94,8 +153,14 @@ ceiling to match the other.
     and a guarantee that depends on the store refusing is not one the engine makes.
   - A prepared action generation re-enters the gates, and an earlier approval never carries
     over.
-  - An unknown outcome (`StepOutcomeUnknown`) ends the drive with no terminal write and no
-    retry; the host's durable invocation record decides what happened.
+  - An unknown outcome (`StepOutcomeUnknown`) gets no terminal write; the host's durable
+    invocation record decides what happened. Plan mode ends the drive with no retry. Objective
+    mode retries an action whose descriptor is `replay_safe` (a read, model reasoning, offline
+    execution on a snapshot) once per action, counted across drives, under a new retry
+    generation the host opens, recorded as `agent.action.retried`; any other action pauses the
+    run with `outcome_unknown`, and every later drive that finds the step still `running` pauses
+    again without dispatching it, until the host moves it to a terminal state or back to
+    `pending` under a new generation.
 - **Run completion.** A drive writes a terminal run status exactly when it appends that
   status's terminal event (`agent.run.completed` or `agent.run.failed`) and calls `on_run_end`
   once. Pause, cancel, an approval stop, a budget pause and an unknown outcome write none of the
@@ -110,12 +175,12 @@ ceiling to match the other.
   `completed` or `skipped` without a stop. It is not a verified deliverable. Criterion-level
   acceptance, checked artifacts, and exact-snapshot executable checks are host
   responsibilities.
-- **The check runner is not an isolation boundary.** `/internal/run-check` is absent unless
-  explicitly enabled. It runs a host-allowlisted command in a run's mutable workspace, bounded
-  by timeout, output cap, and process-group kill. It does not contain the filesystem, network,
-  CPU, or memory, and it cannot back an exact-snapshot check receipt: ControlRoom refuses
-  service-mode checks for exactly that reason. An isolated exact-snapshot runner is a separate,
-  future deliverable.
+- **This package executes no command.** Execution is an action (`run_check`, `run_command`)
+  whose effect class the mandate governs (`run_command`: `sandbox_compute`,
+  `working_copy_write` or `egress`, derived from its parameters) and whose handler the host
+  supplies through an isolated runner it must attest. The former `/internal/run-check`
+  endpoint, which ran commands in a mutable shared workspace, was retired in 0.22.0; the service
+  refuses to start while `SLIMX_AGENT_ENABLE_RUN_CHECK` is set to any value.
 
 ## Static contracts
 

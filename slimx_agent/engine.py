@@ -1,30 +1,122 @@
-"""The agent run engine: the deliberately boring dispatch loop.
+"""The agent run engine: one drive loop for plan and objective runs.
 
-For each runnable step it applies the tool-permission gate (ungranted tools skip honestly),
-the deterministic approval gate (hard gates stop even in Auto-complete), dispatches through
-the :class:`~slimx_agent.tools.ToolRegistry` (the ONLY path to a tool implementation),
-persists transitions through a :class:`~slimx_agent.store.RunStore`, and emits the durable
-event vocabulary from :mod:`slimx_agent.contracts`. Invariants hosts rely on: gate ordering
-(permission, then budget, then approval), fresh run re-reads so mid-run pause/cancel/policy changes are
-honored (including during the LAST step), legacy ``approval_policy IS NULL`` behavior, event
-payload shapes, and no terminal step state without an authoritative outcome — a prepared
-action generation re-enters the gates, an unknown outcome ends the drive untouched, a step in
-an unrecognized status is refused rather than dispatched ungated, and a step left ``running``
-whose grant is gone is refused rather than re-entered or skipped.
+Every pass re-reads the run and its action log (steps), then:
 
-The engine holds no model transport, no persistence, and no host capabilities — hosts
-provide those via the registry's handlers (which receive ``store.handler_context``), and may
-observe run completion/failure through ``on_run_end`` (e.g. ControlRoom's bounded
-auto-iterate epilogue). It never retries a step on its own.
+1. honors a pause or cancel;
+2. takes the next unfinished action from the log, or — when none is left — asks the run's
+   **decider** for more. In plan mode the decider is fixed: the next planned row, and
+   completion when none remains (the 0.21.0 loop, proven call-for-call by
+   ``tests/test_plan_equivalence.py``). In objective mode it is host-supplied
+   (:class:`~slimx_agent.objective.Decider`): the engine first checks its stop conditions
+   (budgets, engine ceilings, the progress signature), takes pending member guidance, asks the
+   decider and records the decision;
+3. evaluates that action: permission first (a missing grant is an honest skip and is free),
+   then the budget, then approval — plan mode through the stored policy and the legacy plan
+   tiers, objective mode through the mandate's effect-level policy (auto / ask / refuse) capped
+   by the stored policy;
+4. admits it (objective mode: the host binds the automatic verdict to the mandate and action
+   digests) and invokes it through the :class:`~slimx_agent.tools.ToolRegistry` (the ONLY path to
+   a tool implementation);
+5. observes the outcome and continues.
+
+Invariants hosts rely on: gate ordering; fresh run re-reads so mid-run pause/cancel/policy
+changes are honored (including during the LAST action); legacy ``approval_policy IS NULL``
+behavior in plan mode; event payload shapes; no terminal step state without an authoritative
+outcome (a prepared action generation re-enters the gates; in plan mode an unknown outcome ends
+the drive untouched); an unrecognized status is refused rather than dispatched ungated; in plan
+mode a step left ``running`` whose grant is gone is refused rather than re-entered or skipped.
+
+Objective mode adds: the lease is checked before every store write and host call, and after the
+decider returns, so a lost lease means no further write; an approved or admitted action whose
+recorded mandate or action digest (for an indirect write, over the claims the host resolves
+again before every dispatch) no longer matches is evaluated again; visible arguments that do not
+match the descriptor are refused, whatever was approved; one action is in flight at a time; an
+unexpected exception from an action handler is an unknown outcome, not a failure. An unknown
+outcome retries a replay-safe action once per action (under a new retry generation, recorded)
+and otherwise pauses with ``outcome_unknown``; a step a drive finds ``running`` was left by an
+earlier drive and is treated the same way, so the engine itself never dispatches it again. An
+objective-host seam that raises after the drive started pauses the run with ``host_error``
+(naming the callback) instead of leaving it ``running`` without a recorded reason. Guidance
+supersedes every action that has not started (pending, parked on an ask, or approved), never
+one already dispatched; a superseded action stays closed whatever status a host writes on it
+later. Only an ``act`` decision carries actions, and an accepted finish never
+completes a run while a proposed action has not run.
+
+The engine holds no model transport, persistence or host capability — hosts provide those via
+the store, the registry's handlers, the decider and the objective host — and may observe run
+completion/failure through ``on_run_end``.
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
+from enum import Enum
+from typing import Any, Final
 
 from slimx_agent import contracts, policies
-from slimx_agent.store import EventPayload, HostId, RunStore, RunView, StepView
+from slimx_agent.actions import (
+    ActionCatalog,
+    ActionDescriptor,
+    Idempotency,
+    ResourceClaims,
+    action_digest,
+)
+from slimx_agent.mandate import (
+    ASK,
+    REASON_GRANT_MISSING,
+    REASON_HOST_REFUSED,
+    REASON_SUPERSEDED,
+    REASON_UNREGISTERED,
+    REFUSE,
+    Budgets,
+    Mandate,
+    Verdict,
+    evaluate,
+    reason_text,
+)
+from slimx_agent.objective import (
+    ACT,
+    BLOCKED,
+    DECISION_KINDS,
+    FINISH,
+    MAX_REJECTED_FINISHES,
+    PAUSE_BUDGET,
+    PAUSE_DECIDER_BLOCKED,
+    PAUSE_DECIDER_ERROR,
+    PAUSE_DECIDER_FAILED,
+    PAUSE_DECISION_UNOBSERVED,
+    PAUSE_ENGINE_CEILING,
+    PAUSE_FINISH_REJECTED,
+    PAUSE_HOST_ERROR,
+    PAUSE_NO_ACTION,
+    PAUSE_NO_PROGRESS,
+    PAUSE_OPEN_ACTIONS,
+    PAUSE_OUTCOME_UNKNOWN,
+    PAUSE_REPEATED_ACTION,
+    AdmissionRefused,
+    Decider,
+    DecisionContext,
+    DecisionFailed,
+    DecisionOutcomeUnknown,
+    DriveConfigurationError,
+    Guidance,
+    LeaseLost,
+    ObjectiveHost,
+    Observation,
+    decision_problem,
+)
+from slimx_agent.store import (
+    UNSET,
+    EventPayload,
+    HostId,
+    OutputRefs,
+    RunStore,
+    RunView,
+    StepView,
+    UnsetType,
+)
 from slimx_agent.tools import (
     StepActionPrepared,
     StepExecutionError,
@@ -35,6 +127,27 @@ from slimx_agent.tools import (
 
 # Run statuses a run cannot transition out of.
 TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+
+# Engine ceilings for one objective drive, whatever the mandate says: a mandate can clear its
+# own limits but never every bound. Reaching one pauses with ``engine_ceiling``.
+ENGINE_MAX_DECISIONS_PER_DRIVE: Final = 100
+ENGINE_MAX_ACTIONS_PER_DRIVE: Final = 250
+
+# Step statuses an objective drive treats as settled (a failure is an observation there).
+_SETTLED_OBJECTIVE: Final = ("completed", "skipped", "failed")
+# Statuses of an action that has not started: guidance supersedes every one of them.
+_NOT_STARTED: Final = ("pending", "awaiting_approval", "approved")
+# ``reason_code`` of the skip that closes an action guidance superseded.
+SUPERSEDED_BY_GUIDANCE: Final = "superseded_by_guidance"
+_GENERATION_STARTED: Final = "started"
+_GENERATION_UNKNOWN: Final = "unknown"
+_SUPERSEDED_REASON: Final[dict[bool | None, str]] = {
+    False: "Superseded: member guidance arrived before this action started.",
+    True: "Superseded: member guidance arrived after this action prepared its effect and before "
+    "it was committed; the host discards the prepared generation.",
+    None: "Superseded: member guidance arrived after this action's outcome was left unknown and "
+    "the host resolved it; whether it had prepared an effect is not in the log.",
+}
 
 
 class UnknownStepStatus(RuntimeError):
@@ -83,6 +196,19 @@ type RunEndHook[RunT] = Callable[[RunT, str], None]
 # What a drive yields: ``("event", payload)`` for each newly persisted durable event.
 type EngineEvent = tuple[str, EventPayload]
 
+# Bounds on the small strings an objective drive copies into event payloads.
+_MAX_PAYLOAD_IDS = 64
+
+
+def drive_mode(run: object) -> str:
+    """The run's drive mode (``plan`` when the host declares none); refuses an unknown one."""
+    mode = getattr(run, "drive_mode", None)
+    if mode is None:
+        return contracts.DRIVE_PLAN
+    if mode not in contracts.DRIVE_MODES:
+        raise DriveConfigurationError(f"unknown drive mode {str(mode)[:64]!r}")
+    return str(mode)
+
 
 def execute_run[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     store: RunStore[RunT, StepT, ContextT],
@@ -91,13 +217,25 @@ def execute_run[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     *,
     profile: ProfileT,
     on_run_end: RunEndHook[RunT] | None = None,
+    decider: Decider[RunT, StepT] | None = None,
+    host: ObjectiveHost[RunT, StepT] | None = None,
+    catalog: ActionCatalog | None = None,
 ) -> RunT:
     """Drive a run to its next stop (approval gate / pause / cancel / failure / completion).
 
     Thin drain of :func:`execute_run_events` so streaming and non-streaming execution share
     ONE path. Raises :class:`~slimx_agent.tools.StepOutcomeUnknown` when a step's outcome could
     not be observed."""
-    for _ in execute_run_events(store, registry, run, profile=profile, on_run_end=on_run_end):
+    for _ in execute_run_events(
+        store,
+        registry,
+        run,
+        profile=profile,
+        on_run_end=on_run_end,
+        decider=decider,
+        host=host,
+        catalog=catalog,
+    ):
         pass
     refreshed = store.get_run(run.id)
     return refreshed if refreshed is not None else run
@@ -110,11 +248,30 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     *,
     profile: ProfileT,
     on_run_end: RunEndHook[RunT] | None = None,
+    decider: Decider[RunT, StepT] | None = None,
+    host: ObjectiveHost[RunT, StepT] | None = None,
+    catalog: ActionCatalog | None = None,
 ) -> Iterator[EngineEvent]:
     """Generator form of :func:`execute_run`: identical side effects, but yields each newly
     persisted progress event as ``("event", payload)`` so an SSE endpoint can stream live
     step progress. Events are tailed from a per-run sequence cursor, so the live stream and
-    a polled timeline stay consistent."""
+    a polled timeline stay consistent.
+
+    An objective run (``drive_mode == "objective"``) needs ``decider`` and ``host``; ``catalog``
+    defaults to :data:`~slimx_agent.contracts.BUILTIN_ACTIONS`. A plan run ignores all three, and
+    an objective-only action type in it is an unsupported type, as in 0.21.0."""
+    objective: _ObjectiveDrive[RunT, StepT, ContextT, ProfileT] | None = None
+    writer: RunStore[RunT, StepT, ContextT] = store
+    if drive_mode(run) == contracts.DRIVE_OBJECTIVE:
+        if decider is None or host is None:
+            raise DriveConfigurationError("an objective run needs a decider and an objective host")
+        objective = _ObjectiveDrive(
+            store, registry, decider, host, catalog or contracts.BUILTIN_ACTIONS, profile
+        )
+        writer = objective.store
+    else:
+        registry = _plan_registry(registry)
+    settled = ("completed", "skipped") if objective is None else _SETTLED_OBJECTIVE
     cursor = store.next_sequence(run.id) - 1
 
     def drain() -> Iterator[EngineEvent]:
@@ -125,28 +282,45 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
 
     if run.status in TERMINAL_RUN_STATUSES:
         return
-    store.set_run_status(run, "running")
+    if objective is not None:
+        # Before any write: the lease, the host's protocol (its mandate) and the loop state.
+        objective.preflight(run)
+    writer.set_run_status(run, "running")
     yield from drain()
     drive_started = _now()
 
-    # A re-fetching loop (not a snapshot iteration) so steps a handler APPENDS mid-run — a
-    # research_iterate plan extension — join this same drive: each pass re-reads the step list
-    # and takes the first step that is not yet completed/skipped, exactly the order the old
-    # snapshot loop executed. Termination is structural: run_step always leaves its step in a
-    # terminal state, re-parked at a gate, or raises — so every pass makes progress or exits.
+    # A re-fetching loop (not a snapshot iteration) so actions appended mid-run — a decider's
+    # proposals, a research_iterate plan extension — join this same drive: each pass re-reads
+    # the action log and takes the first action that is not yet settled. Termination is
+    # structural: every pass settles or re-parks an action, asks the decider (bounded by the
+    # stop conditions and the engine ceilings), or exits.
     while True:
         current = store.get_run(run.id)
         if current is not None and current.status in ("paused", "cancelled"):
             yield from drain()
             return
         steps = store.get_steps(run.id)
-        step = next((s for s in steps if s.status not in ("completed", "skipped")), None)
+        step = next((s for s in steps if s.status not in settled), None)
         if step is None:
-            break  # every step is done — fall through to the completion block
+            if objective is None:
+                break  # the fixed plan decider: every planned row is done — complete the run
+            decided = objective.decide(current or run, steps, drive_started)
+            yield from drain()
+            if decided is _Control.CONTINUE:
+                continue
+            if decided is _Control.COMPLETE:
+                break
+            return
         if step.status not in contracts.STEP_STATUSES:
             # Fail closed: every gate below keys on exact statuses, so an unrecognized one would
             # otherwise reach dispatch with neither the permission nor the approval gate applied.
             raise UnknownStepStatus(step.id, step.status)
+        if objective is not None:
+            acted = objective.act(current or run, step, steps, drive_started)
+            yield from drain()
+            if acted is _Control.CONTINUE:
+                continue
+            return
         if step.status == "failed":
             # The step was already failed when this pass read it: an earlier drive's failure on
             # a run the host re-opened, or a failure the host wrote itself. The run fails either
@@ -194,8 +368,8 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
         # Approval gate — deterministic, host-enforced policy. Read the run fresh so a
         # mid-run policy/auto_approve toggle is honored. ``approval_policy is None`` keeps
         # the exact legacy behavior (gate only planner-flagged steps; ``auto_approve``
-        # clears them); a set policy uses the classifier + policy matrix, so hard gates stop
-        # even in Auto-complete while additive steps run without a manual click.
+        # clears them); a set policy uses the effect-level predicate over the step's legacy plan
+        # tier, so hard gates stop even in Auto-complete while additive steps run.
         policy = current.approval_policy if current is not None else run.approval_policy
         auto_approve = current.auto_approve if current is not None else run.auto_approve
         # Scoped pre-approval (0.14): duck-typed run attribute, read fresh so a mid-run
@@ -252,11 +426,27 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     if final is not None and final.status in ("paused", "cancelled"):
         yield from drain()
         return
-    store.set_run_status(run, "completed")
-    store.append_event(run.id, contracts.RUN_COMPLETED)
+    writer.set_run_status(run, "completed")
+    writer.append_event(run.id, contracts.RUN_COMPLETED)
     if on_run_end is not None:
         on_run_end(run, "completed")
     yield from drain()
+
+
+def _plan_registry[ContextT, RunT, StepT, ProfileT](
+    registry: ToolRegistry[ContextT, RunT, StepT, ProfileT],
+) -> ToolRegistry[ContextT, RunT, StepT, ProfileT]:
+    """The registry a plan run dispatches through: the host's own, minus objective-only action
+    types (a plan step of such a type fails as unsupported, exactly as in 0.21.0)."""
+    hidden = set(contracts.OBJECTIVE_ONLY_ACTION_TYPES) & set(registry.step_types)
+    if not hidden:
+        return registry
+    filtered: ToolRegistry[ContextT, RunT, StepT, ProfileT] = ToolRegistry()
+    for step_type in registry.step_types:
+        handler = registry.resolve(step_type)
+        if step_type not in hidden and handler is not None:
+            filtered.register(step_type, handler)
+    return filtered
 
 
 def run_step[RunT: RunView, StepT: StepView, ContextT, ProfileT](
@@ -266,9 +456,14 @@ def run_step[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     step: StepT,
     *,
     profile: ProfileT,
+    unexpected_is_unknown: bool = False,
 ) -> StepT:
     """Execute one step. Returns the step as ``completed``/``failed``/``skipped``, or re-read
-    at a gate after a prepared action; raises :class:`StepOutcomeUnknown` untouched."""
+    at a gate after a prepared action; raises :class:`StepOutcomeUnknown` untouched.
+
+    ``unexpected_is_unknown`` (objective mode): an exception the handler did not declare is an
+    unknown outcome — nothing terminal is written and :class:`StepOutcomeUnknown` is raised —
+    instead of a failure the decider could observe and propose again."""
     step_id = step.id
     store.set_step_state(step_id, "running")
     store.append_event(run.id, contracts.STEP_STARTED, step_id=step_id, payload={"type": step.type})
@@ -293,8 +488,15 @@ def run_step[RunT: RunView, StepT: StepView, ContextT, ProfileT](
         return _skip_step(store, run, step_id, step.type, str(exc))
     except StepExecutionError as exc:
         return _fail_step(store, run, step_id, step.type, str(exc))
-    except Exception as exc:  # noqa: BLE001 — service bugs fail the step, not the request
+    except Exception as exc:
         store.rollback()
+        if unexpected_is_unknown:
+            if isinstance(exc, LeaseLost):
+                raise
+            raise StepOutcomeUnknown(
+                f"step {step_id!r} raised an undeclared exception; its outcome is unknown "
+                f"({_short_error(exc)})"
+            ) from exc
         return _fail_step(store, run, step_id, step.type, _short_error(exc))
 
     fresh_step = store.set_step_state(
@@ -307,6 +509,750 @@ def run_step[RunT: RunView, StepT: StepView, ContextT, ProfileT](
         payload={"type": fresh_step.type, **(output_refs or {})},
     )
     return fresh_step
+
+
+class _Control(Enum):
+    """What the main loop does after an objective-mode decision or action."""
+
+    CONTINUE = "continue"
+    COMPLETE = "complete"
+    STOP = "stop"
+
+
+class _HostCallbackFailed(Exception):
+    """An objective-host seam raised after the drive started: the drive pauses with
+    ``host_error`` naming the callback."""
+
+    def __init__(self, callback: str, error: Exception) -> None:
+        super().__init__(f"the host's {callback} callback failed ({_short_error(error)})")
+        self.callback = callback
+        self.error = error
+
+
+class _FencedStore[RunT: RunView, StepT: StepView, ContextT]:
+    """The store an objective drive writes through: every write is preceded by a lease check,
+    so a lost lease means no further write. Reads pass straight through."""
+
+    def __init__(self, store: RunStore[RunT, StepT, ContextT], check: Callable[[], None]) -> None:
+        self._store = store
+        self._check = check
+
+    @property
+    def handler_context(self) -> ContextT:
+        return self._store.handler_context
+
+    def get_run(self, run_id: HostId) -> RunT | None:
+        return self._store.get_run(run_id)
+
+    def get_steps(self, run_id: HostId) -> list[StepT]:
+        return self._store.get_steps(run_id)
+
+    def get_step(self, step_id: HostId) -> StepT | None:
+        return self._store.get_step(step_id)
+
+    def set_run_status(self, run: RunT, status: str) -> RunT:
+        self._check()
+        return self._store.set_run_status(run, status)
+
+    def set_step_state(
+        self,
+        step_id: HostId,
+        status: str,
+        *,
+        error: str | None | UnsetType = UNSET,
+        output_refs: OutputRefs | None | UnsetType = UNSET,
+    ) -> StepT:
+        self._check()
+        return self._store.set_step_state(step_id, status, error=error, output_refs=output_refs)
+
+    def rollback(self) -> None:
+        self._store.rollback()
+
+    def append_event(
+        self,
+        run_id: HostId,
+        type: str,
+        *,
+        step_id: HostId | None = None,
+        payload: dict[str, Any] | None = None,
+        commit: bool = True,
+    ) -> object:
+        self._check()
+        return self._store.append_event(
+            run_id, type, step_id=step_id, payload=payload, commit=commit
+        )
+
+    def next_sequence(self, run_id: HostId) -> int:
+        return self._store.next_sequence(run_id)
+
+    def drained_events(self, run_id: HostId, after_sequence: int) -> list[EventPayload]:
+        return self._store.drained_events(run_id, after_sequence)
+
+
+class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
+    """The objective-mode halves of the loop: deciding and acting under a mandate.
+
+    Loop state that must survive a resume — decision count, last progress signature, how many
+    signatures in a row were unchanged, consecutive rejected finishes, which actions already ran
+    under which signature, which actions were retried, and the digests each ask or admission was
+    bound to — is restored once per drive from the run's own events and step log. The decider is
+    always asked afresh.
+    """
+
+    def __init__(
+        self,
+        store: RunStore[RunT, StepT, ContextT],
+        registry: ToolRegistry[ContextT, RunT, StepT, ProfileT],
+        decider: Decider[RunT, StepT],
+        host: ObjectiveHost[RunT, StepT],
+        catalog: ActionCatalog,
+        profile: ProfileT,
+    ) -> None:
+        self.reader = store
+        self.store: _FencedStore[RunT, StepT, ContextT] = _FencedStore(store, host.check_lease)
+        self.registry = registry
+        self.decider = decider
+        self.host = host
+        self.catalog = catalog
+        self.profile = profile
+        self.decisions = 0
+        self.drive_decisions = 0
+        self.drive_actions = 0
+        self.last_signature: str | None = None
+        self.unchanged = 0
+        self.rejected_finishes = 0
+        self.ran: set[str] = set()
+        self.proposed: dict[str, tuple[str, str]] = {}
+        self.retried: set[str] = set()
+        self.bindings: dict[str, tuple[str, str]] = {}
+        self.superseded: list[HostId] = []
+        # Steps guidance superseded: never evaluated or dispatched again, whatever status a host
+        # later writes on them.
+        self.closed: set[str] = set()
+        # What the log says about each step's current generation: ``started`` (dispatched and
+        # neither settled nor reset since: re-parked after a prepare, it holds a prepared effect)
+        # or ``unknown`` (its outcome was left unknown, so whatever the host resolved it to, the
+        # log cannot tell whether it prepared anything). A retry or a settled outcome clears it.
+        self.generation: dict[str, str] = {}
+
+    # --- setup --------------------------------------------------------------------------
+
+    def preflight(self, run: RunT) -> None:
+        """Before the drive writes anything: the lease, the host's mandate (which also proves the
+        host speaks the objective protocol) and the loop state from the run's own records."""
+        self.host.check_lease()
+        self._effective(run)
+        steps = self.reader.get_steps(run.id)
+        status = {str(s.id): s.status for s in steps}
+        for event in self.reader.drained_events(run.id, 0):
+            payload = event.get("payload_json") or event.get("payload") or {}
+            if not isinstance(payload, dict):
+                continue
+            kind = event.get("type")
+            step_id = event.get("agent_step_id")
+            if kind == contracts.DECISION_MADE:
+                self._restore_decision(payload, status)
+            elif kind == contracts.RUN_PAUSED and payload.get("reason_code") == (
+                PAUSE_OUTCOME_UNKNOWN
+            ):
+                paused_step = payload.get("step_id")
+                if isinstance(paused_step, str):
+                    self.generation[paused_step] = _GENERATION_UNKNOWN
+            elif step_id is None:
+                continue
+            elif kind == contracts.ACTION_RETRIED:
+                self.retried.add(str(step_id))
+                self.generation.pop(str(step_id), None)
+            elif kind == contracts.STEP_STARTED:
+                self.generation[str(step_id)] = _GENERATION_STARTED
+            elif kind in (contracts.STEP_COMPLETED, contracts.STEP_FAILED):
+                self.generation.pop(str(step_id), None)
+            elif (
+                kind == contracts.STEP_SKIPPED
+                and payload.get("reason_code") == SUPERSEDED_BY_GUIDANCE
+            ):
+                # A superseded step keeps no binding: an approval written on it later is stale.
+                self.closed.add(str(step_id))
+                self.bindings.pop(str(step_id), None)
+            elif str(step_id) not in self.closed and (
+                kind == contracts.MANDATE_ASKED
+                or (kind == contracts.APPROVAL_GRANTED and payload.get("policy") == "mandate")
+            ):
+                bound = (payload.get("mandate_digest"), payload.get("action_digest"))
+                if all(isinstance(part, str) for part in bound):
+                    self.bindings[str(step_id)] = (str(bound[0]), str(bound[1]))
+
+    def _restore_decision(self, payload: dict[str, Any], status: dict[str, str]) -> None:
+        self.decisions += 1
+        signature = payload.get("signature")
+        if isinstance(signature, str):
+            self.last_signature = signature
+            ids, digests = payload.get("action_ids"), payload.get("action_digests")
+            if isinstance(ids, list) and isinstance(digests, list):
+                for action_id, digest in zip(ids, digests, strict=False):
+                    if not isinstance(digest, str):
+                        continue
+                    self.proposed[str(action_id)] = (signature, digest)
+                    if status.get(str(action_id)) in ("completed", "failed"):
+                        self.ran.add(f"{signature}|{digest}")
+        unchanged = payload.get("unchanged")
+        self.unchanged = unchanged if isinstance(unchanged, int) else 0
+        if payload.get("guidance_applied") is True:
+            self.ran = set()
+        if payload.get("kind") == FINISH and payload.get("accepted") is False:
+            self.rejected_finishes += 1
+        else:
+            self.rejected_finishes = 0
+
+    def _effective(self, run: RunT) -> Mandate:
+        """The host's mandate capped by the run's stored approval policy (read fresh)."""
+        return self.host.mandate(run).effective(getattr(run, "approval_policy", None))
+
+    # --- host seams ---------------------------------------------------------------------
+
+    def _call[T](self, callback: str, call: Callable[[], T]) -> T:
+        """One objective-host seam call: the lease first; a lost lease and a refused admission
+        pass through; any other exception pauses the drive with ``host_error``."""
+        self.host.check_lease()
+        try:
+            return call()
+        except (LeaseLost, AdmissionRefused):
+            raise
+        except Exception as exc:
+            raise _HostCallbackFailed(callback, exc) from exc
+
+    def _mandate(self, run: RunT) -> Mandate:
+        return self._call("mandate", lambda: self._effective(run))
+
+    def _guidance(self, run: RunT) -> tuple[Guidance, ...]:
+        return self._call("guidance", lambda: tuple(self.host.pending_guidance(run)))
+
+    def _resolve_claims(self, run: RunT, step: StepT) -> ResourceClaims | None:
+        """The host's claims for an indirect write, resolved afresh before every dispatch. A host
+        without the seam cannot establish them, so the action asks."""
+        resolver = getattr(self.host, "resolve_claims", None)
+        if resolver is None:
+            return None
+
+        def call() -> ResourceClaims | None:
+            claims = resolver(run, step)
+            if claims is not None and not isinstance(claims, ResourceClaims):
+                raise TypeError("resolve_claims must return ResourceClaims or None")
+            return claims
+
+        return self._call("resolve_claims", call)
+
+    def _host_error(self, run: RunT, failed: _HostCallbackFailed) -> _Control:
+        return self._pause(
+            run,
+            PAUSE_HOST_ERROR,
+            f"The host's {failed.callback} callback failed; the run is paused.",
+            {"callback": failed.callback, "error": type(failed.error).__name__},
+        )
+
+    # --- deciding -----------------------------------------------------------------------
+
+    def decide(self, run: RunT, steps: Sequence[StepT], drive_started: float) -> _Control:
+        """Stop conditions → pending guidance → one decider turn, recorded."""
+        try:
+            return self._decide(run, steps, drive_started)
+        except _HostCallbackFailed as failed:
+            return self._host_error(run, failed)
+
+    def _decide(self, run: RunT, steps: Sequence[StepT], drive_started: float) -> _Control:
+        mandate = self._mandate(run)
+        limit = self._decision_limit(run, mandate.budgets, drive_started)
+        if limit is not None:
+            return self._budget_pause(run, *limit)
+        signature = self._call("progress", lambda: self.host.progress_signature(run).digest())
+        guidance = self._guidance(run)
+        if guidance:
+            # Guidance is new input: it resets the stall state, so it can clear a no-progress
+            # pause and lets the decider repeat an action on the member's word.
+            unchanged = 0
+        else:
+            unchanged = (
+                self.unchanged + 1
+                if self.last_signature is not None and signature == self.last_signature
+                else 0
+            )
+            if unchanged >= mandate.budgets.no_progress_limit:
+                return self._no_progress_pause(run, PAUSE_NO_PROGRESS, unchanged)
+        context = DecisionContext(
+            run_id=run.id,
+            iteration=self.decisions + 1,
+            mandate_digest=mandate.digest(),
+            guidance=guidance,
+            signature=signature,
+            unchanged_signatures=unchanged,
+            executed_actions=_executed(steps),
+            superseded_action_ids=tuple(self.superseded),
+        )
+        self.host.check_lease()
+        try:
+            decision = self.decider.decide(run, context)
+        except LeaseLost:
+            raise
+        except DecisionFailed:
+            return self._pause(
+                run, PAUSE_DECIDER_FAILED, "The decider could not decide; the run is paused."
+            )
+        except DecisionOutcomeUnknown:
+            return self._pause(
+                run,
+                PAUSE_DECISION_UNOBSERVED,
+                "The decider's answer was not observed; proposed actions found later are gated.",
+            )
+        except Exception:  # noqa: BLE001 - a decider bug pauses the run, it never hangs it
+            return self._pause(
+                run, PAUSE_DECIDER_ERROR, "The decider raised an unexpected error; paused."
+            )
+        self.host.check_lease()
+        if decision.kind not in DECISION_KINDS:
+            return self._pause(
+                run, PAUSE_DECIDER_FAILED, "The decider returned an unrecognized decision."
+            )
+        if decision_problem(decision.kind, decision.actions) is not None:
+            # The same rule as the Decision type and the wire parser, for a decider that
+            # bypassed both: only ``act`` carries actions.
+            return self._pause(
+                run, PAUSE_DECIDER_FAILED, "A finish or blocked decision carried actions; paused."
+            )
+        self.superseded = []
+        digests = [action_digest(a.type, policies.step_arguments(a)) for a in decision.actions]
+        keys = {f"{signature}|{digest}" for digest in digests}
+        repeated = not guidance and bool(keys) and keys <= self.ran
+        payload: dict[str, object] = {
+            "decision_id": decision.decision_id,
+            "iteration": self.decisions + 1,
+            "kind": decision.kind,
+            "action_ids": [str(a.id) for a in decision.actions][:_MAX_PAYLOAD_IDS],
+            "action_types": [a.type for a in decision.actions][:_MAX_PAYLOAD_IDS],
+            "action_digests": digests[:_MAX_PAYLOAD_IDS],
+            "signature": signature,
+            "unchanged": unchanged,
+            "independent": decision.independent,
+            "guidance_applied": bool(guidance),
+        }
+        accepted = False
+        if decision.kind == FINISH:
+            accepted = self._call(
+                "finish", lambda: self.host.verify_finish(run, decision).accepted is True
+            )
+            payload["accepted"] = accepted
+        self.store.append_event(run.id, contracts.DECISION_MADE, payload=payload)
+        if guidance:
+            ids = [item.id for item in guidance]
+            self._call(
+                "guidance_applied",
+                lambda: self.host.guidance_applied(run, ids, decision.decision_id),
+            )
+            self.store.append_event(
+                run.id,
+                contracts.GUIDANCE_APPLIED,
+                payload={
+                    "guidance_ids": ids[:_MAX_PAYLOAD_IDS],
+                    "decision_id": decision.decision_id,
+                },
+            )
+            self.ran = set()
+        self.decisions += 1
+        self.drive_decisions += 1
+        self.last_signature = signature
+        self.unchanged = unchanged
+        for action, digest in zip(decision.actions, digests, strict=False):
+            self.proposed[str(action.id)] = (signature, digest)
+        if decision.kind == ACT:
+            self.rejected_finishes = 0
+            if not decision.actions:
+                return self._pause(
+                    run, PAUSE_NO_ACTION, "The decider proposed no action and did not finish."
+                )
+            if repeated:
+                return self._no_progress_pause(run, PAUSE_REPEATED_ACTION, unchanged)
+            return _Control.CONTINUE
+        if decision.kind == FINISH:
+            if accepted:
+                # Never complete over proposed actions that have not run (for example rows the
+                # host persisted with this decision): a member decides what happens to them.
+                open_ids = [
+                    str(s.id)
+                    for s in self.reader.get_steps(run.id)
+                    if s.status not in _SETTLED_OBJECTIVE
+                ]
+                if open_ids:
+                    return self._pause(
+                        run,
+                        PAUSE_OPEN_ACTIONS,
+                        "The finish was accepted while proposed actions had not run; the run is "
+                        "not completed.",
+                        {"action_ids": open_ids[:_MAX_PAYLOAD_IDS]},
+                    )
+                return _Control.COMPLETE
+            self.rejected_finishes += 1
+            if self.rejected_finishes >= MAX_REJECTED_FINISHES:
+                return self._pause(
+                    run,
+                    PAUSE_FINISH_REJECTED,
+                    "The decider asked to finish and the host rejected it repeatedly.",
+                )
+            return _Control.CONTINUE
+        assert decision.kind == BLOCKED
+        self.rejected_finishes = 0
+        return self._pause(
+            run, PAUSE_DECIDER_BLOCKED, "The decider needs a member before it can continue."
+        )
+
+    def _decision_limit(
+        self, run: RunT, budgets: Budgets, drive_started: float
+    ) -> tuple[str, str, str] | None:
+        if self.drive_decisions >= ENGINE_MAX_DECISIONS_PER_DRIVE:
+            return (
+                PAUSE_ENGINE_CEILING,
+                "engine_decisions",
+                f"engine ceiling reached ({self.drive_decisions} decisions in this execution)",
+            )
+        wall = _wall_limit(budgets, drive_started)
+        if wall is not None:
+            return wall
+        if budgets.max_decisions is not None and self.decisions >= budgets.max_decisions:
+            return (
+                PAUSE_BUDGET,
+                "decisions",
+                f"decision budget reached ({self.decisions}/{budgets.max_decisions} decisions)",
+            )
+        if budgets.max_tokens is None and budgets.max_cost is None:
+            return None
+        usage = self._call("usage", lambda: self.host.usage(run))
+        if usage is None:
+            return None
+        if (
+            budgets.max_tokens is not None
+            and usage.tokens is not None
+            and usage.tokens >= budgets.max_tokens
+        ):
+            return (
+                PAUSE_BUDGET,
+                "tokens",
+                f"token budget reached ({usage.tokens}/{budgets.max_tokens} tokens)",
+            )
+        if (
+            budgets.max_cost is not None
+            and usage.cost is not None
+            and usage.cost >= budgets.max_cost
+        ):
+            return (
+                PAUSE_BUDGET,
+                "cost",
+                f"cost budget reached ({usage.cost:.4f}/{budgets.max_cost:.4f})",
+            )
+        return None
+
+    # --- acting -------------------------------------------------------------------------
+
+    def act(self, run: RunT, step: StepT, steps: Sequence[StepT], drive_started: float) -> _Control:
+        """Unknown outcome → guidance boundary → effect-level policy (permission first) → budget
+        → admit → invoke → observe, for the next unfinished action in the log."""
+        try:
+            return self._act(run, step, steps, drive_started)
+        except _HostCallbackFailed as failed:
+            return self._host_error(run, failed)
+
+    def _act(
+        self, run: RunT, step: StepT, steps: Sequence[StepT], drive_started: float
+    ) -> _Control:
+        descriptor = self.catalog.get(step.type)
+        arguments = getattr(step, "arguments", None)
+        if step.status == "running":
+            # Every action this drive starts is settled, retried or paused before the drive moves
+            # on, so a ``running`` step was left by an earlier drive: its outcome is unknown, and
+            # the engine never dispatches it again on its own.
+            return self._unknown_outcome(run, step, descriptor, arguments)
+        if str(step.id) in self.closed:
+            # Guidance superseded this action. Whatever status a host has written on it since (a
+            # stale approval, say), it is never evaluated or dispatched again: the decider
+            # proposes a new action if it is still wanted.
+            return self._refuse(run, step, REASON_SUPERSEDED)
+        if step.status in _NOT_STARTED and self._guidance(run):
+            # Guidance is taken at the next action boundary, never mid-action: every action that
+            # has not started — pending, parked on an ask, or approved — is superseded and the
+            # decider is asked again with it. An approval never carries over to a re-proposal:
+            # that is a new step, bound to nothing.
+            self._supersede(run, steps)
+            return _Control.CONTINUE
+        mandate = self._mandate(run)
+        if descriptor is None or self.registry.resolve(step.type) is None:
+            return self._refuse(run, step, REASON_UNREGISTERED)
+        # Evaluated afresh at every dispatch, an approved action included: visible arguments that
+        # do not match the descriptor are refused whatever was approved, and an indirect write's
+        # claims are resolved again (they are part of the action digest).
+        verdict = evaluate(
+            descriptor,
+            arguments,
+            mandate,
+            run_grants=policies.granted_tools(run),
+            review_mark=step.requires_approval,
+            resolved_claims=self._resolve_claims(run, step) if descriptor.host_claims else None,
+        )
+        if verdict.decision == REFUSE:
+            return self._refuse(run, step, verdict.reason_code)
+        limit = _action_limit(mandate.budgets, steps, drive_started, self.drive_actions)
+        if limit is not None:
+            return self._budget_pause(run, *limit)
+        if step.status in ("pending", "awaiting_approval"):
+            if verdict.decision == ASK:
+                return self._ask(run, step, verdict)
+            if not self._admit(run, step, verdict):
+                return _Control.STOP
+        elif self.bindings.get(str(step.id)) != (verdict.mandate_digest, verdict.action_digest):
+            # ``approved`` under another mandate or another action (changed arguments, or changed
+            # host-resolved claims): evaluate it again, and ask again when it is not automatic.
+            if verdict.decision == ASK:
+                return self._ask(run, step, verdict)
+            if not self._admit(run, step, verdict, record_state=False):
+                return _Control.STOP
+        self.host.check_lease()
+        self.drive_actions += 1
+        self.generation[str(step.id)] = _GENERATION_STARTED
+        try:
+            ran = run_step(
+                self.store,
+                self.registry,
+                run,
+                step,
+                profile=self.profile,
+                unexpected_is_unknown=True,
+            )
+        except StepOutcomeUnknown:
+            return self._unknown_outcome(run, step, descriptor, arguments)
+        if ran.status == "awaiting_approval":
+            return _Control.STOP
+        if ran.status in ("completed", "failed"):
+            proposed = self.proposed.get(str(ran.id))
+            if proposed is not None:
+                self.ran.add(f"{proposed[0]}|{proposed[1]}")
+        if ran.status in ("completed", "failed", "skipped"):
+            self.generation.pop(str(ran.id), None)
+            refs = getattr(ran, "output_refs", None)
+            observation = Observation(
+                ran.id, ran.type, ran.status, refs if isinstance(refs, dict) else None
+            )
+            self._call("observe", lambda: self.host.observe(run, ran, observation))
+        return _Control.CONTINUE
+
+    def _unknown_outcome(
+        self, run: RunT, step: StepT, descriptor: ActionDescriptor | None, arguments: object
+    ) -> _Control:
+        """An action whose outcome was not observed: a replay-safe one is retried once per action
+        (counted across drives) under a new retry generation the host opens; anything else pauses
+        with ``outcome_unknown`` and stays ``running`` until the host resolves it.
+
+        The retry is recorded before the host is asked for it, so the once-per-action rule holds
+        whatever becomes of the call (it may take effect and still fail to answer)."""
+        if self._replay_safe(descriptor, arguments) and str(step.id) not in self.retried:
+            self.retried.add(str(step.id))
+            self.generation.pop(str(step.id), None)  # the retry generation has not started
+            self.store.append_event(
+                run.id,
+                contracts.ACTION_RETRIED,
+                step_id=step.id,
+                payload={"type": step.type, "reason_code": "outcome_unknown"},
+            )
+            self._call("retry", lambda: self.host.retry(run, step))
+            return _Control.CONTINUE
+        self.generation[str(step.id)] = _GENERATION_UNKNOWN
+        return self._pause(
+            run,
+            PAUSE_OUTCOME_UNKNOWN,
+            "An action's outcome was not observed; the host must resolve it before the run "
+            "continues.",
+            {"step_id": str(step.id), "type": step.type},
+        )
+
+    def _admit(
+        self, run: RunT, step: StepT, verdict: Verdict, *, record_state: bool = True
+    ) -> bool:
+        """Bind an automatic verdict on the host, then record it. ``False``: parked instead."""
+        try:
+            self._call("admit", lambda: self.host.admit(run, step, verdict))
+        except AdmissionRefused:
+            self._ask(run, step, replace(verdict, decision=ASK, reason_code=REASON_HOST_REFUSED))
+            return False
+        if record_state:
+            self.store.set_step_state(step.id, "approved")
+        self.store.append_event(
+            run.id,
+            contracts.APPROVAL_GRANTED,
+            step_id=step.id,
+            payload={
+                "auto": True,
+                "policy": "mandate",
+                "level": int(verdict.level),
+                "reason_code": verdict.reason_code,
+                "mandate_digest": verdict.mandate_digest,
+                "action_digest": verdict.action_digest,
+            },
+        )
+        self.bindings[str(step.id)] = (verdict.mandate_digest, verdict.action_digest)
+        return True
+
+    def _replay_safe(self, descriptor: ActionDescriptor | None, arguments: object) -> bool:
+        if descriptor is None or not isinstance(arguments, Mapping):
+            return False
+        try:
+            if descriptor.check_arguments(dict(arguments)) is not None:
+                return False
+            return descriptor.profile(arguments).idempotency == Idempotency.REPLAY_SAFE
+        except Exception:  # noqa: BLE001 - a faulty descriptor is never replay-safe
+            return False
+
+    def _supersede(self, run: RunT, steps: Sequence[StepT]) -> None:
+        """Close every action that has not started; a parked ask or an approval closes with it
+        (the event records the status it was superseded from) and its binding is dropped, so the
+        step is never dispatched again. A running action is untouched.
+
+        ``prepared`` says what the log shows about the step's current generation: ``true`` when it
+        was dispatched and then re-parked by a two-stage handler, so it holds a prepared effect
+        the commit stage will now never apply and the host discards it; ``false`` when it never
+        started (or was retried, which opens a fresh generation); ``null`` when its last dispatch
+        had an unknown outcome the host then resolved back here, because the log alone cannot
+        tell whether anything was prepared."""
+        for waiting in steps:
+            status = waiting.status
+            if status not in _NOT_STARTED:
+                continue
+            step_id = str(waiting.id)
+            generation = self.generation.get(step_id)
+            prepared: bool | None = (
+                True
+                if generation == _GENERATION_STARTED
+                else None
+                if generation == _GENERATION_UNKNOWN
+                else False
+            )
+            self.store.set_step_state(waiting.id, "skipped", error=None)
+            self.store.append_event(
+                run.id,
+                contracts.STEP_SKIPPED,
+                step_id=waiting.id,
+                payload={
+                    "type": waiting.type,
+                    "reason": _SUPERSEDED_REASON[prepared],
+                    "reason_code": SUPERSEDED_BY_GUIDANCE,
+                    "superseded_status": status,
+                    "prepared": prepared,
+                },
+            )
+            self.closed.add(step_id)
+            self.bindings.pop(step_id, None)
+            self.superseded.append(waiting.id)
+
+    def _refuse(self, run: RunT, step: StepT, reason_code: str) -> _Control:
+        descriptor = self.catalog.get(step.type)
+        if reason_code == REASON_GRANT_MISSING and descriptor is not None and descriptor.grant:
+            text = policies.grant_missing_reason(descriptor.grant)
+        else:
+            text = reason_text(reason_code)
+        _skip_step(self.store, run, step.id, step.type, text)
+        self.store.append_event(
+            run.id,
+            contracts.MANDATE_REFUSED,
+            step_id=step.id,
+            payload={"type": step.type, "reason_code": reason_code},
+        )
+        return _Control.CONTINUE
+
+    def _ask(self, run: RunT, step: StepT, verdict: Verdict) -> _Control:
+        """Park the action for a member, bound to the mandate and action digests it was asked
+        under. An action already parked under the same digests writes nothing new."""
+        bound = (verdict.mandate_digest, verdict.action_digest)
+        if step.status != "awaiting_approval":
+            gate_for_approval(self.store, run, step, reason=verdict.reason)
+        if step.status != "awaiting_approval" or self.bindings.get(str(step.id)) != bound:
+            self.store.append_event(
+                run.id,
+                contracts.MANDATE_ASKED,
+                step_id=step.id,
+                payload={
+                    "type": step.type,
+                    "reason_code": verdict.reason_code,
+                    "level": int(verdict.level),
+                    "mandate_digest": verdict.mandate_digest,
+                    "action_digest": verdict.action_digest,
+                },
+            )
+            self.bindings[str(step.id)] = bound
+        self.store.set_run_status(run, "awaiting_approval")
+        return _Control.STOP
+
+    # --- pausing ------------------------------------------------------------------------
+
+    def _pause(
+        self, run: RunT, reason_code: str, reason: str, extra: dict[str, object] | None = None
+    ) -> _Control:
+        self.store.set_run_status(run, "paused")
+        self.store.append_event(
+            run.id,
+            contracts.RUN_PAUSED,
+            payload={"reason": reason, "reason_code": reason_code, **(extra or {})},
+        )
+        return _Control.STOP
+
+    def _budget_pause(self, run: RunT, reason_code: str, limit: str, reason: str) -> _Control:
+        self.store.append_event(
+            run.id, contracts.BUDGET_EXHAUSTED, payload={"reason": reason, "limit": limit}
+        )
+        return self._pause(run, reason_code, reason, {"limit": limit})
+
+    def _no_progress_pause(self, run: RunT, reason_code: str, unchanged: int) -> _Control:
+        self.store.append_event(
+            run.id,
+            contracts.NO_PROGRESS,
+            payload={"reason_code": reason_code, "unchanged": unchanged},
+        )
+        reason = (
+            "The decider proposed actions that already ran without anything changing."
+            if reason_code == PAUSE_REPEATED_ACTION
+            else "Nothing changed over the last decisions (files, failing checks, phase)."
+        )
+        return self._pause(run, reason_code, reason)
+
+
+def _executed(steps: Sequence[StepView]) -> int:
+    return sum(1 for s in steps if s.status in ("completed", "failed"))
+
+
+def _wall_limit(budgets: Budgets, drive_started: float) -> tuple[str, str, str] | None:
+    if budgets.max_wall_seconds is None:
+        return None
+    elapsed = _now() - drive_started
+    if elapsed >= budgets.max_wall_seconds:
+        reason = (
+            f"time budget reached ({int(elapsed)}s of {budgets.max_wall_seconds}s for this "
+            "execution)"
+        )
+        return PAUSE_BUDGET, "wall_seconds", reason
+    return None
+
+
+def _action_limit(
+    budgets: Budgets, steps: Sequence[StepView], drive_started: float, drive_actions: int
+) -> tuple[str, str, str] | None:
+    if drive_actions >= ENGINE_MAX_ACTIONS_PER_DRIVE:
+        return (
+            PAUSE_ENGINE_CEILING,
+            "engine_actions",
+            f"engine ceiling reached ({drive_actions} actions in this execution)",
+        )
+    if budgets.max_actions is not None:
+        executed = _executed(steps)
+        if executed >= budgets.max_actions:
+            return (
+                PAUSE_BUDGET,
+                "actions",
+                f"action budget reached ({executed}/{budgets.max_actions} actions executed)",
+            )
+    return _wall_limit(budgets, drive_started)
 
 
 def _fail_run[RunT: RunView, StepT: StepView](
@@ -368,12 +1314,12 @@ def resolve_gate(
     """Decide whether execution stops at ``step``. Returns ``(classification, reason, stop)``.
 
     Legacy path (``policy is None``): only planner-flagged steps gate, and ``auto_approve``
-    clears them — byte-for-byte the old behavior. Otherwise the deterministic classifier +
-    policy matrix in :mod:`slimx_agent.policies` decide. ``preapproved_tools`` (the run's
-    duck-typed scoped pre-authorization, 0.14) downgrades an allowlisted read-only hard gate
-    — :func:`policies.normalize_preapproved` enforces membership in
-    ``policies.PREAPPROVABLE_STEP_TYPES``, so a stored value outside the allowlist (or a junk
-    non-list value) can never clear a gate."""
+    clears them — byte-for-byte the old behavior. Otherwise the step's legacy plan tier and the
+    stored policy's automatic effect level decide, through the one predicate in
+    :mod:`slimx_agent.mandate`. ``preapproved_tools`` (the run's duck-typed scoped
+    pre-authorization) can clear only an allowlisted L1 read —
+    :func:`policies.normalize_preapproved` enforces membership, so a stored value outside the
+    allowlist (or a junk non-list value) can never clear a gate."""
     if policy is None:
         return None, "", bool(step.requires_approval) and not auto_approve
     classification, reason = policies.classify_step(step)

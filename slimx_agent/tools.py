@@ -28,7 +28,14 @@ from slimx_agent.store import OutputRefs
 
 
 class StepExecutionError(Exception):
-    """A genuine failure: the model or an underlying service errored. Stops the run."""
+    """A genuine failure the handler knows about: the model or an underlying service errored and
+    the action's effect did not happen. Plan mode fails the run; objective mode records it as an
+    observation the decider sees (and may answer with another action).
+
+    Raise it only when the handler KNOWS the effect did not happen. When it cannot know (a
+    timeout after the request was sent, a lost response, a crash mid-commit), raise
+    :class:`StepOutcomeUnknown` instead: a declared failure is an observation, and an unknown
+    outcome reported as a failure could be repeated on top of an effect that already happened."""
 
 
 class StepNotApplicable(Exception):
@@ -53,10 +60,16 @@ class StepOutcomeUnknown(Exception):
 
     Raised when a step may already have crossed the host's entry boundary but its outcome
     never reached the engine — for example the standalone service lost the invocation
-    response, the host refused the callback, or the answer was not a recognizable outcome.
-    It is neither a failure nor a skip: the engine writes no terminal step state or event, never
-    retries the step, and re-raises this exception to end the drive. The host's durable
-    invocation record, not the engine, decides what happened.
+    response, the host refused the callback, or the answer was not a recognizable outcome. It is
+    also how a handler declares that it cannot know whether its effect happened (see
+    :class:`StepExecutionError`).
+
+    It is neither a failure nor a skip: the engine writes no terminal step state or event, and the
+    host's durable invocation record, not the engine, decides what happened. Plan mode re-raises
+    it to end the drive. Objective mode retries a ``replay_safe`` action once per action (through
+    the host's ``retry``) and otherwise pauses the run with ``outcome_unknown``; a step left
+    ``running`` is never dispatched again by a later drive on its own — the drive pauses again
+    until the host resolves the step.
     """
 
 

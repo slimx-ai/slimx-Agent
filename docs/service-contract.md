@@ -1,10 +1,22 @@
-# SlimX-Agent service contract (v1)
+# SlimX-Agent service contract (protocol 2)
 
 This is the HTTP surface of the standalone agent service, and the host callback API that service
 drives. The service owns the engine loop only. It has no database or provider credentials, and it
-drives the host's `/internal/agent-host/*` callback API for persistence and tool execution.
-Version 0.20.0 tightens validation and failure semantics without changing any successful wire
-shape.
+drives the host's `/internal/agent-host/*` callback API for persistence, tool execution and, for
+objective runs, decisions.
+
+**Protocol versions.** Protocol 1 is the plan-mode callback set below. Protocol 2 (0.22.0) adds
+the [objective-mode callbacks](#objective-mode-protocol-2) and two optional snapshot fields
+(`drive_mode`, `arguments`). From 0.22.0 **every** callback, plan-mode ones included, carries
+`X-SlimX-Agent-Protocol: 2`, and `/health` reports the service's `protocol`.
+
+- A host that implements only protocol 1 keeps working for plan runs: the service makes no
+  protocol-2 call unless a run snapshot says `drive_mode: "objective"`. Given an objective run,
+  the service's first protocol-2 callback (`/mandate`) answers 404, 405 or 501 and the drive fails
+  closed with `ProtocolMismatch` (409) before anything is written or dispatched.
+- **A host must serve an objective run only to callbacks that carry protocol 2.** An engine older
+  than 0.22.0 ignores `drive_mode` and would drive the run as a plan, without its mandate; a host
+  answers such a callback with a refusal (for example 409) instead of the run snapshot.
 
 ## Auth
 
@@ -16,7 +28,6 @@ shape.
   a non-ASCII token can never match; it fails closed with 401.
 - **No token.** Leaving it empty turns execute auth off. This is the documented local-first
   compatibility mode.
-- **Run-check.** `/internal/run-check` has no tokenless mode.
 - **Health.** `GET /health` is open and reports `auth_enabled`, so the host's deep health can
   flag one-sided configuration. It never returns the token.
 
@@ -28,10 +39,11 @@ ambient proxy environment variables and honor a CA bundle configured through `SS
 
 | Endpoint | Body | Semantics |
 | --- | --- | --- |
-| `GET /health` | — | `{status: "ok", service: "slimx-agent", version, mode: "standalone", auth_enabled}`; `version` equals the installed distribution version |
+| `GET /health` | — | `{status: "ok", service: "slimx-agent", version, mode: "standalone", protocol, auth_enabled}`; `version` equals the installed distribution version |
 | `POST /agent/runs/{id}/execute` | execute body (below) | Drive an **already-claimed** run to its next stop; `200 {run_id, status}` |
 | `POST /agent/runs/{id}/execute/stream` | same | Same drive, streamed as server-sent events (below) |
-| `POST /internal/run-check` | run-check body (below) | Absent (404) unless `SLIMX_AGENT_ENABLE_RUN_CHECK` is set; see [Run-check](#run-check) |
+
+The former `POST /internal/run-check` was retired in 0.22.0 (see [Command execution](#command-execution)).
 
 `{id}` must be a plain identifier: `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`.
 
@@ -58,9 +70,10 @@ with its own authoritative routing and re-resolves everything else from its reco
 | 401 | Missing or invalid bearer token |
 | 404 | The host has no such run |
 | 409, other 4xx | The host refused a callback (for example a stale execution lease); its status and bounded detail are relayed |
-| 409 | From 0.21.0, also: a step an interrupted drive left `running` no longer holds its tool grant. The step is neither re-entered nor skipped, and no callback writes anything for it |
+| 409 | From 0.21.0, also: in a plan run, a step an interrupted drive left `running` no longer holds its tool grant. The step is neither re-entered nor skipped, and no callback writes anything for it. An objective run never re-enters such a step: it pauses (200) with `outcome_unknown` |
+| 409 | From 0.22.0, also: the run snapshot names an unknown `drive_mode`, or the host serves an objective run without the objective callbacks (`ProtocolMismatch`); nothing is written |
 | 422 | Invalid body or run id, or missing/incomplete execution lease; no callback was made |
-| 502 | The host returned 5xx, a transport failure left no observed response, the host answered outside the wire shape, or a step outcome was not observed |
+| 502 | The host returned 5xx, a transport failure left no observed response, the host answered outside the wire shape, or a step outcome was not observed. In an objective run, a failing objective callback or an unobserved action outcome is a typed pause instead (200 with `host_error` or `outcome_unknown`); a failing store callback still answers here |
 | 503 | `SLIMX_AGENT_HOST_URL` is not configured |
 
 Error details are bounded to 500 characters.
@@ -107,7 +120,8 @@ A **run snapshot** has these fields:
 - `approval_policy`: a string or null;
 - `auto_approve`: a boolean or null (null means false);
 - `allowed_tools_json` and `preapproved_tools`: arrays of strings, or null;
-- `budget_max_steps` and `budget_max_wall_seconds`: integers or null.
+- `budget_max_steps` and `budget_max_wall_seconds`: integers or null;
+- `drive_mode` (protocol 2): `"plan"`, `"objective"`, or null/absent (a plan run).
 
 A **step snapshot** has these fields:
 
@@ -115,7 +129,11 @@ A **step snapshot** has these fields:
 - `status`: one of `pending`, `awaiting_approval`, `approved`, `running`, `completed`, `failed`,
   or `skipped`. Anything else is a protocol error, and the step is never dispatched;
 - `title`: a string or null;
-- `requires_approval`: a boolean or null.
+- `requires_approval`: a boolean or null;
+- `arguments` (protocol 2): an object or null — the action's arguments as the decider proposed
+  them, never a host's private step markers. The effect-level policy evaluates them. An action
+  that reaches scoped resources and has no visible or valid arguments cannot establish its claims,
+  so it is asked about, never admitted automatically.
 
 An **event** is an object with an integer `sequence`.
 
@@ -140,13 +158,190 @@ from "clear" (`true` with `null`).
 - a host 4xx or 5xx;
 - a transport failure after which the host may already have run the tool.
 
-In every one of these cases the engine writes no terminal step state or event, does not retry,
-and ends the drive. The host's durable invocation record owns resolution.
+In every one of these cases the engine writes no terminal step state or event. A plan drive does
+not retry and ends; an objective drive retries a `replay_safe` action once (below) and otherwise
+pauses with `outcome_unknown`, leaving the step `running`. The host's durable invocation record
+owns resolution: it moves the step to a terminal state, or back to `pending` under a new
+generation. In objective mode the engine never re-enters a `running` step on its own: every
+drive that finds one pauses again (or spends the one replay-safe retry).
 
 ### No automatic retries
 
 The service never replays a callback. A lost response to a mutating callback may or may not have
 been applied, and only the host can tell. A failed read ends the drive without side effects.
+The one engine-level retry is in objective mode: an action whose descriptor is `replay_safe` and
+whose outcome was not observed is put back to `pending` through the `retry` callback (the host
+opens a new retry generation) and dispatched once more — once per action, counted across drives
+through `agent.action.retried`.
+
+## Objective mode (protocol 2)
+
+A run whose snapshot says `drive_mode: "objective"` is driven by the host's own decider: the
+service holds no model credentials. Every callback below carries the lease headers and
+`X-SlimX-Agent-Protocol: 2`. A drive reads `/mandate` before it writes anything.
+
+| Callback | Request | Response |
+| --- | --- | --- |
+| `GET /runs/{run}/mandate` | — | The run's mandate (below), read before the drive writes and at every decision and action boundary; 404/405/501 means the host lacks protocol 2 |
+| `POST /runs/{run}/decide` | `{context, profile}` | A decision (below). The host persists proposed actions as `pending` steps before answering |
+| `GET /runs/{run}/guidance` | — | Array of `{id, text}` pending member guidance (text clipped to 4,000 characters) |
+| `POST /runs/{run}/guidance/applied` | `{guidance_ids, decision_id}` | Any 2xx; the host marks them applied |
+| `GET /runs/{run}/progress` | — | `{workspace_digest, failing_checks?: [string], phase?: string, evidence?: string}` |
+| `GET /runs/{run}/usage` | — | `{tokens: integer or null, cost: number or null}`; read only when a token or cost budget is set |
+| `POST /runs/{run}/finish` | `{decision_id}` | `{accepted: boolean, reason?: string}` |
+| `GET /runs/{run}/steps/{step}/claims` | — | For an indirect write (`apply_patch_sandbox`): `{files?, trees?, writes?, commands?, destinations?}` (arrays of strings), or `null` when the host cannot tell — the action is then asked about. `files` are file claims, `trees` tree claims (below); `writes` does not say which, so its paths are read as trees. Read again before every dispatch; the answer is part of the action digest |
+| `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class, mandate_digest, action_digest}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else pauses the run with `host_error`. The host binds its receipt to both digests and refuses one that no longer matches its current mandate or action |
+| `POST /runs/{run}/steps/{step}/retry` | `{reason_code: "outcome_unknown"}` | The step snapshot, back to `pending` under a new retry generation |
+
+**Effective mandate.** The engine caps the host's mandate with the run's stored
+`approval_policy` (the lower automatic level; a null or unknown policy caps like `manual`).
+`mandate_digest` in the decision context, in asks and in admissions is the digest of that
+effective mandate (`Mandate.effective(policy).digest()`).
+
+**Decision context** sent to `/decide`: `iteration`, `mandate_digest`, `guidance_ids`,
+`signature` (the progress-signature digest), `unchanged_signatures`, `executed_actions`,
+`superseded_action_ids`. The decider reads the transcript from the host's own records.
+
+**Guidance** is taken before the next action that has not started — `pending`, parked on an ask
+(`awaiting_approval`) or `approved` — and supersedes every such action: each is skipped with
+`agent.step.skipped` (`reason_code: "superseded_by_guidance"`, `superseded_status`, `prepared`)
+and listed in `superseded_action_ids` for the decider's next turn. A superseded step is closed:
+its ask or admission binding is dropped, and whatever status a host writes on it later (a stale
+approval, say) it is never dispatched again — it is skipped once more with
+`agent.mandate.refused` (`reason_code: "superseded"`). An approval never carries over to a
+re-proposed action, which is a new step. An action already dispatched (`running`) is never
+superseded. `prepared` reports what the log shows about the step's current generation: `true`
+for a two-stage action dispatched, prepared and re-parked before its commit (the commit never
+runs, and the host discards the prepared effect); `false` when it never started or was retried
+since; `null` when its last dispatch had an unknown outcome that the host resolved back to a
+waiting status, because the log alone cannot tell whether anything was prepared.
+
+**Decision** answer: `{decision_id, kind, actions?, reason?, independent?}`.
+
+| `kind` | Meaning |
+| --- | --- |
+| `act` | `actions` is an array of step snapshots, already persisted as `pending`, in order |
+| `finish` | no actions; the host verifies through `/finish`. Accepted completes the run — unless a proposed action has not run, which pauses with `open_actions` instead; rejected continues |
+| `blocked` | no actions; the run pauses with `reason_code: "decider_blocked"` for a member |
+| `failed` | the decider could not decide; the run pauses with `decider_failed` |
+
+Only `act` carries actions: a `finish` or `blocked` answer with a non-empty `actions` array is
+outside the wire shape. Such an answer, any other answer outside the shape, a host error or a
+transport failure is an **unobserved decision**: no decision is recorded and the run pauses with
+`decision_unobserved` (when the host still accepts the pause). Proposed actions the host already
+persisted are found in the log on the next drive and gated like any other action.
+`independent: true` is recorded; batches still run one action at a time.
+
+**Mandate** shape (unknown fields at any level are a protocol error):
+`{brief_digest, actor, auto_level: 0|1|2|null, grants: [string],
+scope: {sandbox, file_globs, protected_paths, allowed_commands, destinations},
+budgets: {max_actions, max_decisions, max_wall_seconds, max_tokens, max_cost,
+no_progress_limit}, consented: [string], honor_review_marks}`. Omitted budgets default to 60
+actions and 1,800 seconds per drive; `null` clears a mandate limit, but the engine's own ceilings
+(100 decisions and 250 actions per drive) always apply.
+
+**Scope fails closed.** The host must state the scope and its protected paths. An omitted or
+empty `scope`, or an omitted field inside it, is empty, and empty means nothing is in scope:
+every write, claimed command and destination asks. There is no implicit `"**"`; a host that
+wants the whole working copy sends `file_globs: ["**"]` with its `protected_paths`.
+
+**Exact paths.** Scope is checked against the exact string the handler or host receives; the
+engine rewrites nothing. A file path in an action's arguments (a claimed write, a `run_command`
+`cwd` other than `.`) must be canonical — no whitespace at either end, no backslash, not
+absolute, no empty, `.` or `..` segment, no trailing `/`, no NUL or control character — or the
+action is refused (`invalid_arguments`). A `/claims` answer naming such a path is refused
+(`invalid_claims`). `file_globs` and `protected_paths` must be canonical patterns by the same
+rule, or the mandate is malformed. Unicode look-alikes of `/` and `.` are ordinary characters to
+the matcher, as they are to POSIX. A path that `path`, `paths` or `new_files` names in any
+other shape (a non-string entry, say) refuses the action; nothing is dropped. A descriptor that
+claims from its arguments must close its schema at every depth (every position typed, every
+object `additionalProperties: false` or a schema for a map's values, every array with `items`),
+and its extractor must claim every property that names a path, nested ones and map keys
+included.
+
+**Two kinds of write claim.** The descriptor (or, for an indirect write, the host) says which
+kind each written path is, and each kind has one rule, used by the policy and by
+`Mandate.write_verdict` alike.
+
+- A **file** claim names the path that changes: what `write_file` names (`path`, `new_files`),
+  `files` in a `/claims` answer, and the observed file delta a host passes to
+  `Mandate.write_verdict`. It is protected (`protected_path`) when the path itself, or any
+  directory above it (each `/`-prefix), matches a protected pattern: `.git/hooks/pre-commit`
+  under `**/.git`, `src/secrets/key` under `src/**/secrets`, `keys.d/id` under `*.d`,
+  `src/checks.py/x` under `src/checks.py`. Nothing else: `src/main.py` is not protected by
+  `**/.env*`, `*.lock`, `src/*.lock` or `tests/**`. It is in scope when it matches a
+  `file_globs` pattern.
+- A **tree** claim names a path that may be a directory whose contents change: what
+  `stage_files` stages, `trees` (and the kind-less `writes`) in a `/claims` answer. It is
+  protected when a protected pattern could match it or anything beneath it: it matches the
+  pattern, or its segments agree with the pattern's **literal prefix** (the segments before the
+  first one holding `*`, `?` or `[`) as far as both go and either a glob follows the prefix or
+  the lengths differ (`tests` under `tests/**`, `src` under `src/*.lock`). A pattern with a glob
+  in its first segment (`**/.env*`, `*.lock`) may match something beneath any directory, so it
+  protects every tree claim (`stage_files ["src/main.py"]` asks under `**/.env*`: the path may
+  be a directory holding `.env`). A tree is in scope only when a `file_globs` pattern provably
+  covers everything beneath it: `**` (only `*`s), or a literal directory followed by `/` and
+  only `*`s (`src/**`, `src/*`) when the tree is that directory or lies below it. Any other tree
+  claim asks `out_of_scope`.
+
+In protected patterns a segment made only of `*` (`**`, `***` …) followed by `/` may also match
+no directory (`**/.env*` protects `.env`, `a/**/b` protects `a/b/x`); a pattern with more than
+eight such segments protects every path. `file_globs` keep plain matching, so neither rule ever
+widens scope. A `run_command` `cwd` is
+where the command runs, not a claim: the command's writes are judged by the host's observed file
+delta through `Mandate.write_verdict` (the file rule).
+
+**Limits hosts must honour.**
+
+- Matching is case-sensitive and exact to the code point. A host on a case-insensitive or
+  Unicode-normalizing filesystem must canonicalize (case, NFC/NFD) before it claims a path.
+- `*`, `?`, `[`, `~`, a leading `-` and `:(...)` are legal in a canonical path, so handlers
+  treat paths literally: no shell, no git pathspec magic, `--` before paths.
+- Reads are not path-checked; scope governs effects.
+- Bidirectional-control and zero-width characters are not refused.
+- Tree scope admits the directory path itself under `dir/**` (staging `src` under `src/**`).
+- A replay-safe step guidance closed, which a host then rewrites to `running`, reaches the
+  host's `retry` once (an unknown outcome) before the engine refuses it; it is never
+  dispatched.
+
+**Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
+`limit`), `engine_ceiling` (with `limit`), `no_progress`, `repeated_action`, `finish_rejected`,
+`no_action`, `decider_blocked`, `decider_failed`, `decider_error`, `decision_unobserved`,
+`host_error` (with `callback` and the error's type: any objective callback above other than
+`/decide` failed after the drive started — a 5xx, a transport failure, an answer outside its
+shape), `outcome_unknown` (with `step_id` and `type`), `open_actions` (with `action_ids`: an
+accepted finish while proposed actions had not run). An action the mandate asks about parks at
+`awaiting_approval` with `agent.mandate.asked`, which records the mandate and action digests; a
+member's approval binds to them, and an approval or admission whose digests no longer match —
+the mandate changed, the arguments changed, or an indirect write's resolved claims changed — is
+evaluated again. Visible arguments that do not match the action's descriptor are refused before
+any ask, so an approval never makes them dispatchable. A refused action is skipped with
+`agent.mandate.refused`.
+
+**Indirect writes: the host MUST execute exactly what it admitted.** For an action whose claims
+the host declares (`apply_patch_sandbox`), the engine reads `/steps/{step}/claims` once per
+dispatch and binds the answer into the `action_digest` it sends to `/admit` (or that a member's
+approval carries). The engine cannot see what the handler applies. The host MUST therefore
+freeze the staged content at admission and, when `/invoke` finds content that differs from what
+was admitted, refuse to run it (answer with no observable outcome, or `failed` when nothing was
+applied) — never apply the changed content. A host that skips this can apply files the mandate
+never admitted, protected paths included, under an admission that named other files.
+
+**Handlers.** A handler that cannot know whether its effect happened answers with no observable
+outcome (or, in process, raises `StepOutcomeUnknown`); `failed` means the effect did not happen,
+and the decider sees it as an observation.
+
+## Command execution
+
+This service executes no command. `run_check` and `run_command` are ordinary actions: the host
+supplies their handlers through an isolated runner it attests, and the mandate governs their
+effect class. For `run_command` the engine derives the effect class from the arguments and checks
+their shape (an `env` of string names and values); the host owns what an environment may carry,
+and its runner contract refuses credential and loader names such as `LD_PRELOAD`. The engine
+keeps no environment denylist. The former `/internal/run-check` endpoint ran commands in a
+mutable directory on a shared workspace mount, beside the service's token, and could never bind
+a result to an exact snapshot; it was retired in 0.22.0. Starting the service while `SLIMX_AGENT_ENABLE_RUN_CHECK` is
+set to any value now fails with that explanation. Remove the variable and the workspace mount.
 
 ## Streaming
 
@@ -166,38 +361,6 @@ The stream observes; it does not own the run:
 - **Process exit.** Stopping the service process stops a running drive. The host's
   execution-lease reclaim path owns that case.
 
-## Run-check
-
-`POST /internal/run-check` runs one command that the host has already allowlisted, in the run's
-workspace directory under `AGENT_WORKSPACE_ROOT`.
-
-- **Enabling it.** The endpoint is registered only when `SLIMX_AGENT_ENABLE_RUN_CHECK` is `1`,
-  `true`, `yes`, or `on`. Even then it returns 503 without a configured token and 401 without
-  the right one.
-- **Body.** Unknown fields are refused.
-
-  | Field | Rule |
-  | --- | --- |
-  | `argv` | 1–64 non-empty strings, each ≤4096 characters, no NUL bytes |
-  | `run_id` | Plain identifier; the resolved directory must be a direct child of the resolved workspace root |
-  | `timeout_seconds` | Optional JSON number (not a string or boolean); finite, >0 and ≤600; default 120 |
-  | `output_cap` | Optional; JSON integer from 1 to 100000; default 20000 |
-
-- **Enforced.**
-  - no shell;
-  - an environment of only `PATH` and `HOME`;
-  - closed stdin;
-  - output bounded while it is read (the excess is drained and discarded);
-  - a wall-clock timeout;
-  - SIGKILL of the whole process group on every exit path.
-- **Response.** `{ok, exit_code, timed_out, output, output_truncated}`. A command that cannot
-  start returns `ok: false` with a short reason.
-- **Not enforced.** Filesystem, network, CPU, and memory containment. A descendant that starts
-  its own session escapes the group kill. The workspace is mutable, so a result is **not bound
-  to an exact snapshot**, and hosts must not treat it as digest-bound check evidence. ControlRoom
-  refuses service-mode checks for that reason. An isolated exact-snapshot runner is separate
-  future work.
-
 ## Boundary rules
 
 - **Egress.** The host resolves provider profiles and enforces cloud egress before any request
@@ -206,5 +369,6 @@ workspace directory under `AGENT_WORKSPACE_ROOT`.
   mutations.
 - **Events.** Events are append-only with a per-run monotonic `sequence`. Payloads carry small
   references, never content (see `slimx_agent.contracts.EVENT_TYPES`).
-- **Host-side work.** Planning and system-map extraction remain host-side because they require
-  host-shaped context. This service only executes already-planned runs.
+- **Host-side work.** Planning, decisions and system-map extraction remain host-side because
+  they require host-shaped context and model credentials. This service drives plan runs and,
+  through the decider callback, objective runs.

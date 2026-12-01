@@ -1,212 +1,65 @@
-"""SlimX-Agent contracts: the stable constants shared by every agent surface.
+"""SlimX-Agent contracts: the stable vocabulary shared by every agent surface.
 
-The single source of truth for step types, run modes, approval policies, tool grants, step
-statuses and the durable event vocabulary. Hosts import them from here. A host may keep thin
-re-export modules for its older import paths (ControlRoom does), but it owns no second copy of
-the vocabulary.
+The single source of truth for the built-in action descriptors (and the step-type names derived
+from them), run modes, drive modes, approval policies, tool grants, step statuses and the durable
+event vocabulary. Hosts import them from here. A host may keep thin re-export modules for its
+older import paths (ControlRoom does), but it owns no second copy of the vocabulary.
 
-**Dependency rule:** this module imports nothing beyond the standard library — no ORM, no web
-framework, no host modules — so every surface, including a host's models and UI-facing code, can
-depend on it. A guard test enforces this.
+**Descriptors, not a maintained list.** From 0.22.0 every dispatchable tool is a complete
+:class:`~slimx_agent.actions.ActionDescriptor` in :data:`BUILTIN_ACTIONS` (or in a host catalog
+extended from it). Each states two things separately:
+
+- its **effect level** — what it really does, which governs objective mode;
+- for the 0.21.0 plan vocabulary, its **legacy plan tier** and plan-gate reason, which govern
+  plan mode exactly as before.
+
+The step-type tuples below are views derived from the catalog. :data:`ALLOWED_STEP_TYPES` is the
+plan vocabulary, identical to 0.21.0: an objective-only action such as ``run_command`` is not
+part of it, so a model plan cannot contain one and a plan step of that type fails as an
+unsupported type.
+
+**Execution is an action.** ``run_check`` (one host-allowlisted check) and the objective-only
+``run_command`` are actions whose effect class the mandate governs. The host supplies their
+handlers and must attest the isolation of the runner that executes them; this package runs no
+command itself.
+
+**Dependency rule:** this module imports only the standard library and this package — no ORM, no
+web framework, no host modules — so every surface, including a host's models and UI-facing code,
+can depend on it. A guard test enforces this.
 """
 
 from __future__ import annotations
 
-# --------------------------------------------------------------------------- step types
-# Step-type allowlist. The executor dispatches ONLY these types; the planner rejects anything
-# else at validation time (structural safety, not prompt safety). The first six are the
-# always-on assisted-workflow set. The build types are additive but GATED: only usable when the
-# run is mode="build_agent" AND ENABLE_AGENT_BUILD_MODE is on, and they only ever touch the
-# per-run sandbox workspace — never arbitrary host paths, shells, or generic tool calls.
-ASSISTED_STEP_TYPES: tuple[str, ...] = (
-    "model_call",
-    "compare_models",
-    "rag_retrieve",
-    "knowledge_retrieve",
-    "attach_context",
-    "create_synthesis",
-    # ``compose_report`` (0.15) — the long-form deliverable pipeline: one structured OUTLINE
-    # call, then one model call PER SECTION, assembled into a single multi-section report that
-    # persists as both a synthesis and a downloadable report artifact. Model-only work (same
-    # egress surface as create_synthesis); auto-safe.
-    "compose_report",
-    "save_evidence",
-)
-# External tools reach the network via the one bounded MCP boundary (services/mcp_runtime).
-# They are GATED twice over: usable only when the run's ``allowed_tools_json`` grants them
-# (else the executor skips the step), and classified ``hard_gated`` for approval so each
-# external call still stops for the user even in Auto-complete. ``web_search`` was the first;
-# ``mcp_call`` is the generic (write-capable) connector invocation — TRIPLE-gated: run grant
-# (``mcp_tools``) + per-call hard-gate approval + the connector's own ``allowedTools``
-# allowlist (connectors permit nothing by default). Not advertised to the planner (structured
-# params required); it enters plans via templates or the API.
-# ``web_fetch`` (0.15) reads ONE public web page (host-guarded http/https GET, size/type
-# capped, HTML reduced to text) and saves it as a context source — the "actually read the
-# source" companion to web_search's result snippets. Read-only external egress: same grant as
-# web_search, hard-gated per call, and pre-approvable ("approve all web research").
-EXTERNAL_STEP_TYPES: tuple[str, ...] = ("web_search", "web_fetch", "mcp_call")
-# Read-only codebase tools, confined to ``AGENT_CODE_SCAN_ROOT`` (never executes code, never
-# edits; code EDIT/RUN are deliberately NOT provided — they would be arbitrary code execution,
-# which the product forbids). Gated by the ``code_read`` grant; self-skip without a scan root.
-CODE_STEP_TYPES: tuple[str, ...] = ("code_search", "code_read")
-# Project-evidence tools: always-on, read-only views over the ACTIVE PROJECT's own material
-# (documents, tags, highlights, comments). Local queries only — no egress, and no write beyond
-# the visible context source each saves — so they need no grant, like rag_retrieve.
-# ``project_inventory`` maps the project (documents/tags/evidence counts); ``evidence_query``
-# retrieves highlights/comments by tag/kind/keyword as a cited evidence pack; ``document_read``
-# reads one project document's extracted text (bounded). All three self-skip honestly when the
-# run has no project scope or the project has no matching material.
-EVIDENCE_STEP_TYPES: tuple[str, ...] = (
-    "project_inventory",
-    "evidence_query",
-    "document_read",
-    # ``conversation_search`` searches the active project's conversations by keyword and saves a
-    # bounded, cited excerpt pack as a context source — same read discipline as evidence_query
-    # (project-scoped, local-only, no grant, honest skip when nothing matches).
-    "conversation_search",
-)
-# Project-evidence WRITES: additive, reversible, in-scope-to-the-user's-own-project mutations —
-# ``create_note`` saves a comment (Note) anchored in the active project; ``add_tag`` attaches a
-# label to an existing project highlight/comment. GATED by the ``evidence_write`` grant (off by
-# default, like every write path) so the agent never mutates a user's evidence unless they opt in,
-# and classified ``review_recommended`` so they still stop for review under manual/review policies.
-# Never destructive: no deletes, no cross-project writes, no external egress.
-EVIDENCE_WRITE_STEP_TYPES: tuple[str, ...] = ("create_note", "add_tag")
-# Task WRITES: additive, reversible, in-project task mutations — ``create_work_item`` turns a run
-# finding into a durable Work Item (task); ``link_work_item`` attaches an existing task to a
-# document/conversation so the task carries its evidence trail. GATED by the ``evidence_write``
-# grant (reused: it is the same "save additive project state" opt-in as create_note/add_tag) and
-# classified ``review_recommended``. Never destructive: no deletes, no cross-workspace/project
-# writes, no egress.
-TASK_STEP_TYPES: tuple[str, ...] = ("create_work_item", "link_work_item")
-# Task READ: ``work_items_read`` lists/reads the active project's own Work Items (tasks),
-# including the tasks dispatched to the current run — so a run asked to "address my tasks" can
-# see them. Local query only, no egress, no write beyond the visible context source it saves —
-# so it needs no grant and is auto-safe, exactly like the project-evidence reads above. It
-# self-skips honestly when the run has no project scope or no tasks match.
-TASK_READ_STEP_TYPES: tuple[str, ...] = ("work_items_read",)
-# Knowledge WRITES: ``promote_to_knowledge`` promotes a synthesis this run produced into the
-# project Knowledge Base (curated trust; optionally as a decision). Additive and reversible in the
-# knowledge UI, GATED by the same ``evidence_write`` opt-in, classified ``review_recommended``.
-KNOWLEDGE_WRITE_STEP_TYPES: tuple[str, ...] = ("promote_to_knowledge",)
-BUILD_STEP_TYPES: tuple[str, ...] = (
-    "write_file",
-    "package_artifact",
-)
-# Code Builder patch loop (Stage 4c): a professional propose→apply→check→package cycle over the
-# per-run sandbox, so "code this" produces a reviewable patch instead of a blind file dump.
-# ``propose_patch`` generates a unified diff over named sandbox files (model text only — no
-# mutation, so classified AUTO_SAFE and gated by ``code_read``); ``apply_patch_sandbox`` applies
-# that diff inside the sandbox (WRITE, review_recommended); ``run_check`` runs one ALLOWLISTED
-# check command (pytest/ruff/npm test …) in the sandbox (host-fenced behind its own flag; a
-# non-allowlisted command is refused, never gated); ``package_patch`` bundles the diff as a
-# ``code_patch`` artifact. The three mutating/executing steps are gated by the ``code_write`` grant.
-CODE_BUILD_STEP_TYPES: tuple[str, ...] = (
-    "propose_patch",
-    "apply_patch_sandbox",
-    "run_check",
-    "package_patch",
-    # Sandbox hydration (0.11): copy ALLOWLISTED files from the read-only code-scan root into
-    # the run's sandbox, so the discovery loop (code_search -> code_read -> stage_files ->
-    # propose_patch) works without the user staging files by hand. Read-only against the real
-    # repo, write-only into the per-run sandbox; gated by code_read + build mode.
-    "stage_files",
-    # Patch review (0.12, production roadmap): a structured model verdict over the run's
-    # proposed diff — correctness, risk, tests needed, backwards compatibility, rollback notes
-    # — so "code this" hands the user a REVIEWED patch, not just a diff. Model text only
-    # (no mutation, no execution); gated by code_read + build mode.
-    "review_patch",
-)
-# Master-agent orchestration: ``spawn_run`` creates AND plans a child run (a "sub-agent") for
-# one focused sub-goal; ``join_runs`` executes the spawned children and collects their outcomes
-# as context for later steps. Gated by the ``spawn_agents`` grant and bounded by depth/width
-# caps; children never inherit the grant, so a run cannot fan out recursively.
-ORCHESTRATION_STEP_TYPES: tuple[str, ...] = ("spawn_run", "join_runs")
-# NetOps vertical pack (SlimX-NetOps): ``netops_collect`` runs a structured bundle of READ-ONLY
-# network telemetry reads (SSH show / SNMP / Prometheus / Alertmanager / logs) through the one
-# bounded MCP boundary against the NetOps bridge connector, and saves the result as a visible
-# context source later steps reason over. GATED by the ``netops_read`` grant (external egress to
-# infra, opt-in per run) but classified ``review_recommended`` — NOT hard-gated — so a whole
-# read-only investigation runs to completion under Auto-complete after one plan approval, rather
-# than stopping on every device read. It never mutates a device; the bridge enforces read-only.
-NETOPS_STEP_TYPES: tuple[str, ...] = ("netops_collect",)
-# NetOps WRITE path (Stage 4/5) — device-changing, so OFF by default at every layer: gated by the
-# ``netops_write`` grant, the bridge's own ``NETOPS_ENABLE_WRITE`` + writelist, and the connector's
-# allowedTools. Never advertised to the planner (a change enters via a template/API with structured
-# params). ``netops_apply`` is HARD-GATED (every change stops for explicit human approval — Mode 4);
-# ``netops_auto_apply`` is ``review_recommended`` for bounded auto-remediation (Mode 5), which the
-# host additionally fences behind a flag + a low-risk change-type allowlist. Every change is
-# dry-run-planned, rollback-carrying, validated after, and recorded — never a blind mutation.
-NETOPS_WRITE_STEP_TYPES: tuple[str, ...] = ("netops_apply", "netops_auto_apply")
-# Trusted Tool Plugins (admin-installed, reviewed, code-bearing host plugins — the mcp_call
-# design applied to local plugin code): ONE generic step type executes many plugin-declared
-# tools; the step's params name the plugin + tool. GATED by the ``plugin_tools`` grant AND
-# HARD-GATED (every invocation stops for explicit human approval, even in Auto-complete) because
-# a plugin runs beyond-contract code the host cannot classify. The host additionally fences the
-# whole path behind its own feature flag and loads plugins only from an explicit configured
-# directory — never from the browser. Never advertised to the planner (structured params only).
-PLUGIN_STEP_TYPES: tuple[str, ...] = ("plugin_tool",)
-# Structured-data reads (0.10, the SlimX-Data bridge): ``data_catalog`` maps the ALLOWED data
-# universe (sources, allowlisted tables + columns, curated metrics) as a visible context source;
-# ``data_query`` runs ONE read-only SELECT against one source (the executor writes the SQL from
-# the step instruction against the real schema; the bridge enforces SELECT-only + the table
-# allowlist + row/byte/time caps); ``analyze_data`` aggregates/joins ALREADY-FETCHED result sets
-# in the bridge's sandboxed DuckDB (engine math, never model arithmetic; no source access). All
-# three are GATED by the ``data_read`` grant (reaching a warehouse is opt-in per run) and
-# classified ``review_recommended``/``auto_safe`` below so a granted investigation runs to
-# completion under Auto-complete. Never a write path: the bridge has no write tools at all.
-DATA_STEP_TYPES: tuple[str, ...] = ("data_catalog", "data_query", "analyze_data")
-# Deep-research loop (0.9): ``research_iterate`` is the governed investigation checkpoint — it
-# reviews everything the run has gathered, records findings/open questions on the run's research
-# ledger, and (when the goal is not yet satisfied) EXTENDS the live plan with follow-up steps.
-# The extension is structural, never a bypass: appended steps are validated against this same
-# allowlist and pass the identical permission + approval gates as originally-planned steps, the
-# host bounds the loop with a per-run iteration budget, and the engine's run budgets (below)
-# bound total execution. Hosts advertise it to the planner only for research-mode runs.
-RESEARCH_STEP_TYPES: tuple[str, ...] = ("research_iterate",)
-ALLOWED_STEP_TYPES: tuple[str, ...] = (
-    ASSISTED_STEP_TYPES
-    + EVIDENCE_STEP_TYPES
-    + EVIDENCE_WRITE_STEP_TYPES
-    + TASK_STEP_TYPES
-    + TASK_READ_STEP_TYPES
-    + KNOWLEDGE_WRITE_STEP_TYPES
-    + EXTERNAL_STEP_TYPES
-    + CODE_STEP_TYPES
-    + BUILD_STEP_TYPES
-    + CODE_BUILD_STEP_TYPES
-    + ORCHESTRATION_STEP_TYPES
-    + NETOPS_STEP_TYPES
-    + NETOPS_WRITE_STEP_TYPES
-    + PLUGIN_STEP_TYPES
-    + RESEARCH_STEP_TYPES
-    + DATA_STEP_TYPES
+from collections.abc import Mapping
+from typing import Any
+
+from slimx_agent.actions import (
+    AUTO_SAFE,
+    CLAIM_COMMANDS,
+    CLAIM_WRITES,
+    EXTERNAL,
+    HARD_GATED,
+    MODEL,
+    ORCHESTRATION,
+    PERSISTENT,
+    READ,
+    REVIEW_RECOMMENDED,
+    RUN_COMMAND_SCHEMA,
+    WRITE,
+    ActionCatalog,
+    ActionDescriptor,
+    EffectLevel,
+    Idempotency,
+    check_command_claims,
+    path_claims,
+    run_command_arguments_error,
+    run_command_profile,
+    tree_claims,
 )
 
-# --------------------------------------------------------------------------- step statuses
-# The closed step-status vocabulary the engine understands. The permission and approval gates
-# key on these exact values, so a step in any other status is refused (``UnknownStepStatus``)
-# instead of reaching dispatch ungated, and the standalone store refuses such a snapshot.
-STEP_STATUSES: frozenset[str] = frozenset(
-    {"pending", "awaiting_approval", "approved", "running", "completed", "failed", "skipped"}
-)
-
-# --------------------------------------------------------------------------- run budgets
-# Engine-enforced run budgets (0.9). Duck-typed run attributes, all optional — an absent or
-# ``None`` field means unbounded, so pre-budget hosts and legacy rows are byte-for-byte
-# unchanged. ``budget_max_steps`` bounds how many steps may EXECUTE across the whole run
-# (completed or failed — honest skips are free), which also bounds a growing plan;
-# ``budget_max_wall_seconds`` bounds ONE execution drive's wall clock (each resume gets a
-# fresh window — it protects the server, not the calendar). Exhaustion is never silent: the
-# engine emits BUDGET_EXHAUSTED and pauses the run so the user can raise the budget and
-# continue, or accept the partial result.
-RUN_BUDGET_FIELDS: tuple[str, ...] = ("budget_max_steps", "budget_max_wall_seconds")
-
-# --------------------------------------------------------------------------- grants & modes
-# Grant keys a run may list in ``allowed_tools_json`` to opt into an optional/external tool.
-# Kept separate from step types so one grant can gate one-or-more step types (and so the UI
-# has a stable vocabulary). Core assisted steps are always available and are NOT gated by a
-# grant. Workspace knowledge / rag is always-on and intentionally not listed here.
+# --------------------------------------------------------------------------- grants
+# Grant keys a run may list in ``allowed_tools_json`` to opt into an optional or external tool.
+# One grant can gate several actions. Core assisted actions and workspace knowledge need none.
 GRANTABLE_TOOLS: tuple[str, ...] = (
     "web_search",
     "code_read",
@@ -220,23 +73,503 @@ GRANTABLE_TOOLS: tuple[str, ...] = (
     "data_read",
 )
 
+_L0, _L1, _L2, _L3, _L4 = (
+    EffectLevel.L0,
+    EffectLevel.L1,
+    EffectLevel.L2,
+    EffectLevel.L3,
+    EffectLevel.L4,
+)
+_SAFE, _KEYED, _MANUAL = (
+    Idempotency.REPLAY_SAFE,
+    Idempotency.IDEMPOTENCY_KEYED,
+    Idempotency.MANUAL,
+)
+_A, _R, _H = AUTO_SAFE, REVIEW_RECOMMENDED, HARD_GATED
+_FAN_OUT_REASON = (
+    "Runs several models (slower/costlier and may use extra providers) — a good place to review."
+)
+
+# Strict argument schemas for the built-ins that reach scoped resources. Objective mode checks
+# them; a host presents the decider's arguments, never its own private step markers.
+_WRITE_FILE_SCHEMA: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "content": {"type": "string"},
+        "file_operation": {"type": "string", "enum": ["create", "update"]},
+        "new_files": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "maxItems": 64,
+        },
+    },
+    "required": ["path"],
+    "additionalProperties": False,
+}
+_STAGE_FILES_SCHEMA: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {
+        "paths": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "minItems": 1,
+            "maxItems": 256,
+        }
+    },
+    "required": ["paths"],
+    "additionalProperties": False,
+}
+_RUN_CHECK_SCHEMA: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {"command": {"type": "string", "minLength": 1, "maxLength": 4096}},
+    "required": ["command"],
+    "additionalProperties": False,
+}
+# An indirect write takes only the reference to what it applies; the host resolves its claims.
+_APPLY_PATCH_SCHEMA: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {"proposal_step_id": {"type": "string", "minLength": 1, "maxLength": 128}},
+    "additionalProperties": False,
+}
+
+
+def _d(
+    name: str,
+    label: str,
+    family: str,
+    capability: str,
+    level: EffectLevel,
+    idempotency: Idempotency,
+    plan_tier: str,
+    grant: str | None = None,
+    reason: str = "",
+    *,
+    per_use_consent: bool = False,
+) -> ActionDescriptor:
+    return ActionDescriptor(
+        name=name,
+        label=label,
+        family=family,
+        capability=capability,
+        level=level,
+        idempotency=idempotency,
+        plan_tier=plan_tier,
+        grant=grant,
+        reason=reason,
+        per_use_consent=per_use_consent,
+    )
+
+
+# The built-in descriptors. ``plan_tier`` and ``reason`` reproduce the 0.21.0 plan gate exactly
+# (tests/test_policy_matrix.py records them independently). ``level`` is the real effect from the
+# EffectLevel definitions; where it differs from the plan tier the comment says why.
+_BUILTIN: tuple[ActionDescriptor, ...] = (
+    # Assisted workflow: model reasoning and local reads whose records stay in the run.
+    _d("model_call", "Model call", "assisted", MODEL, _L0, _SAFE, _A),
+    _d(
+        "compare_models", "Compare models", "assisted", MODEL, _L1, _SAFE, _R, None, _FAN_OUT_REASON
+    ),
+    _d("rag_retrieve", "Retrieve from documents", "assisted", READ, _L0, _SAFE, _A),
+    _d("knowledge_retrieve", "Retrieve from knowledge", "assisted", READ, _L0, _SAFE, _A),
+    _d("attach_context", "Attach context", "assisted", READ, _L0, _SAFE, _A),
+    _d("create_synthesis", "Write synthesis", "assisted", MODEL, _L0, _SAFE, _A),
+    _d("compose_report", "Compose report", "assisted", MODEL, _L0, _SAFE, _A),
+    # Saves evidence other members see on the project board: L3 (plan tier auto-safe).
+    _d("save_evidence", "Save evidence", "assisted", PERSISTENT, _L3, _MANUAL, _A),
+    # Project evidence: bounded local reads of the active project.
+    _d("project_inventory", "Project inventory", "evidence", READ, _L0, _SAFE, _A),
+    _d("evidence_query", "Query evidence", "evidence", READ, _L0, _SAFE, _A),
+    _d("document_read", "Read document", "evidence", READ, _L0, _SAFE, _A),
+    _d("conversation_search", "Search conversations", "evidence", READ, _L0, _SAFE, _A),
+    # Shared project writes other members and their runs see: L3 (plan tier review).
+    _d(
+        "create_note",
+        "Create note",
+        "evidence_write",
+        PERSISTENT,
+        _L3,
+        _MANUAL,
+        _R,
+        "evidence_write",
+        "Saves a note in this project — additive and reversible; review what it writes.",
+    ),
+    _d(
+        "add_tag",
+        "Add tag",
+        "evidence_write",
+        WRITE,
+        _L3,
+        _MANUAL,
+        _R,
+        "evidence_write",
+        "Adds a label to an existing highlight or comment in this project — additive and "
+        "reversible; review what it changes.",
+    ),
+    _d(
+        "create_work_item",
+        "Create task",
+        "task",
+        PERSISTENT,
+        _L3,
+        _MANUAL,
+        _R,
+        "evidence_write",
+        "Creates a task in this project — additive and reversible; review what it writes.",
+    ),
+    _d(
+        "link_work_item",
+        "Link task",
+        "task",
+        WRITE,
+        _L3,
+        _MANUAL,
+        _R,
+        "evidence_write",
+        "Links an existing task to a document or conversation in this project — additive and "
+        "reversible; review what it changes.",
+    ),
+    _d("work_items_read", "Read tasks", "task_read", READ, _L0, _SAFE, _A),
+    _d(
+        "promote_to_knowledge",
+        "Promote to knowledge",
+        "knowledge_write",
+        PERSISTENT,
+        _L3,
+        _MANUAL,
+        _R,
+        "evidence_write",
+        "Promotes this run's synthesis into the project Knowledge Base — additive and "
+        "reversible; review what becomes curated knowledge.",
+    ),
+    # External: public-web reads need per-use consent (pre-approvable); connector calls may
+    # commit an external effect.
+    _d(
+        "web_search",
+        "Web search",
+        "external",
+        EXTERNAL,
+        _L1,
+        _SAFE,
+        _H,
+        "web_search",
+        "Sends your query to an external web-search service — always asks first, even in "
+        "Auto-complete.",
+        per_use_consent=True,
+    ),
+    _d(
+        "web_fetch",
+        "Fetch web page",
+        "external",
+        EXTERNAL,
+        _L1,
+        _SAFE,
+        _H,
+        "web_search",
+        "Fetches one public web page (read-only) — always asks first, even in Auto-complete, "
+        "unless you pre-approved web research for this run.",
+        per_use_consent=True,
+    ),
+    _d(
+        "mcp_call",
+        "Connector tool",
+        "external",
+        EXTERNAL,
+        _L4,
+        _MANUAL,
+        _H,
+        "mcp_tools",
+        "Calls a connector tool that may write to an external system — always requires "
+        "approval, even in Auto-complete.",
+    ),
+    # Code reads of the configured source, which may be a remote repository: L1 (plan tier
+    # auto-safe).
+    _d("code_search", "Search code", "code", READ, _L1, _SAFE, _A, "code_read"),
+    _d("code_read", "Read code", "code", READ, _L1, _SAFE, _A, "code_read"),
+    # The run's own working copy.
+    ActionDescriptor(
+        name="write_file",
+        label="Write file",
+        family="build",
+        capability=WRITE,
+        level=_L2,
+        idempotency=_KEYED,
+        plan_tier=_R,
+        reason="Writes a file into this run's sandboxed workspace — review what it writes.",
+        arguments_schema=_WRITE_FILE_SCHEMA,
+        claims=path_claims,
+        claim_kinds=frozenset({CLAIM_WRITES}),
+    ),
+    _d(
+        "package_artifact",
+        "Package artifact",
+        "build",
+        WRITE,
+        _L2,
+        _MANUAL,
+        _R,
+        None,
+        "Packages this run's workspace files as a downloadable artifact — review what it includes.",
+    ),
+    _d("propose_patch", "Propose patch", "code_build", MODEL, _L0, _SAFE, _A, "code_read"),
+    # Applies a staged patch: its arguments cannot show what it writes, so the host resolves the
+    # staged paths at admission and the mandate checks them.
+    ActionDescriptor(
+        name="apply_patch_sandbox",
+        label="Apply patch",
+        family="code_build",
+        capability=WRITE,
+        level=_L2,
+        idempotency=_KEYED,
+        plan_tier=_R,
+        grant="code_write",
+        reason="Applies the proposed patch inside this run's sandbox — review the change first.",
+        arguments_schema=_APPLY_PATCH_SCHEMA,
+        host_claims=True,
+        claim_kinds=frozenset({CLAIM_WRITES}),
+    ),
+    ActionDescriptor(
+        name="run_check",
+        label="Run check",
+        family="code_build",
+        capability=WRITE,
+        level=_L2,
+        idempotency=_MANUAL,
+        plan_tier=_R,
+        grant="code_write",
+        reason="Runs one allowlisted check command inside this run's sandbox — review before it "
+        "executes.",
+        arguments_schema=_RUN_CHECK_SCHEMA,
+        claims=check_command_claims,
+        claim_kinds=frozenset({CLAIM_COMMANDS}),
+    ),
+    # Bundles the diff as an artifact: a draft write, L2 (plan tier auto-safe).
+    _d("package_patch", "Package patch", "code_build", WRITE, _L2, _MANUAL, _A, "code_write"),
+    # Copies repository files into the run's working copy: a draft write, L2 (plan tier
+    # auto-safe). A staged path may be a whole directory, so its claims are trees.
+    ActionDescriptor(
+        name="stage_files",
+        label="Stage files",
+        family="code_build",
+        capability=READ,
+        level=_L2,
+        idempotency=_MANUAL,
+        plan_tier=_A,
+        grant="code_read",
+        arguments_schema=_STAGE_FILES_SCHEMA,
+        claims=tree_claims,
+        claim_kinds=frozenset({CLAIM_WRITES}),
+    ),
+    _d("review_patch", "Review patch", "code_build", MODEL, _L0, _SAFE, _A, "code_read"),
+    # Sub-agents: spawning creates and plans a child run others can see: L1 (plan tier
+    # auto-safe); joining runs the children (each under its own gates).
+    _d(
+        "spawn_run",
+        "Spawn sub-agent",
+        "orchestration",
+        ORCHESTRATION,
+        _L1,
+        _MANUAL,
+        _A,
+        "spawn_agents",
+    ),
+    _d(
+        "join_runs",
+        "Run sub-agents",
+        "orchestration",
+        ORCHESTRATION,
+        _L1,
+        _MANUAL,
+        _R,
+        "spawn_agents",
+        "Runs the spawned sub-agents, each its own series of model calls (slower/costlier) — "
+        "a good place to review.",
+    ),
+    # NetOps: read-only telemetry, and device changes behind netops_write.
+    _d(
+        "netops_collect",
+        "Collect network telemetry",
+        "netops",
+        READ,
+        _L1,
+        _SAFE,
+        _R,
+        "netops_read",
+        "Reads network telemetry from your devices (read-only, leaves this machine) — a good "
+        "place to review.",
+    ),
+    _d(
+        "netops_apply",
+        "Apply network change",
+        "netops_write",
+        WRITE,
+        _L4,
+        _MANUAL,
+        _H,
+        "netops_write",
+        "Changes a network device — always requires approval, even in Auto-complete.",
+    ),
+    # Changes a device: an external commit, L4 (plan tier review, host-fenced auto-remediation).
+    _d(
+        "netops_auto_apply",
+        "Auto-remediate network",
+        "netops_write",
+        WRITE,
+        _L4,
+        _MANUAL,
+        _R,
+        "netops_write",
+        "Applies a bounded low-risk change to a network device, with automatic rollback if "
+        "validation fails — review before it runs.",
+    ),
+    _d(
+        "plugin_tool",
+        "Plugin tool",
+        "plugin",
+        EXTERNAL,
+        _L3,
+        _MANUAL,
+        _H,
+        "plugin_tools",
+        "Runs admin-installed plugin code the platform cannot classify — always requires "
+        "approval, even in Auto-complete.",
+    ),
+    _d(
+        "research_iterate",
+        "Research checkpoint",
+        "research",
+        MODEL,
+        _L0,
+        _MANUAL,
+        _A,
+        None,
+        "Reviews findings and may extend the plan; every added step still passes the "
+        "permission and approval gates.",
+    ),
+    _d(
+        "data_catalog",
+        "Data catalog",
+        "data",
+        READ,
+        _L1,
+        _SAFE,
+        _R,
+        "data_read",
+        "Lists the allowed tables and columns of a connected data source (read-only, leaves "
+        "this machine) — a good place to review.",
+    ),
+    _d(
+        "data_query",
+        "Data query",
+        "data",
+        READ,
+        _L1,
+        _SAFE,
+        _R,
+        "data_read",
+        "Runs one read-only query against a connected data source (leaves this machine) — a "
+        "good place to review.",
+    ),
+    # Computes in the data bridge (configured infrastructure): L1 (plan tier auto-safe).
+    _d("analyze_data", "Analyze data", "data", READ, _L1, _SAFE, _A, "data_read"),
+    # Objective-only (not in the plan vocabulary): one command in the host's isolated runner.
+    # Its effect class derives from its parameters: sandbox_compute (offline, results only),
+    # working_copy_write (offline, file delta applied) or egress (dependency fetch, admitted
+    # only by an explicit scope). The engine derives the effect class; the host owns what an
+    # environment may carry: its runner contract refuses credential and loader names (such as
+    # LD_PRELOAD), and the engine keeps no environment denylist of its own.
+    ActionDescriptor(
+        name="run_command",
+        label="Run command",
+        family="execution",
+        capability=WRITE,
+        level=_L2,
+        idempotency=_MANUAL,
+        grant="code_write",
+        arguments_schema=RUN_COMMAND_SCHEMA,
+        derive=run_command_profile,
+        claim_kinds=frozenset({CLAIM_COMMANDS}),
+        extra_check=run_command_arguments_error,
+    ),
+)
+
+BUILTIN_ACTIONS: ActionCatalog = ActionCatalog(GRANTABLE_TOOLS, _BUILTIN)
+
+# --------------------------------------------------------------------------- step-type views
+# The plan vocabulary, derived from the catalog (order = registration order) and identical to
+# 0.21.0. Objective-only actions are listed separately.
+ASSISTED_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("assisted")
+EVIDENCE_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("evidence")
+EVIDENCE_WRITE_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("evidence_write")
+TASK_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("task")
+TASK_READ_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("task_read")
+KNOWLEDGE_WRITE_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("knowledge_write")
+EXTERNAL_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("external")
+CODE_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("code")
+BUILD_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("build")
+CODE_BUILD_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("code_build")
+ORCHESTRATION_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("orchestration")
+NETOPS_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("netops")
+NETOPS_WRITE_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("netops_write")
+PLUGIN_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("plugin")
+RESEARCH_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("research")
+DATA_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("data")
+# The plan vocabulary (0.21.0, unchanged): the planner and plan mode accept only these.
+ALLOWED_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.plan_names
+# Every built-in action name, and those objective mode alone may dispatch.
+ACTION_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.names
+OBJECTIVE_ONLY_ACTION_TYPES: tuple[str, ...] = tuple(
+    name for name in ACTION_TYPES if name not in ALLOWED_STEP_TYPES
+)
+
+# --------------------------------------------------------------------------- step statuses
+# The closed step-status vocabulary the engine understands. The permission and approval gates
+# key on these exact values, so a step in any other status is refused (``UnknownStepStatus``)
+# instead of reaching dispatch ungated, and the standalone store refuses such a snapshot.
+STEP_STATUSES: frozenset[str] = frozenset(
+    {"pending", "awaiting_approval", "approved", "running", "completed", "failed", "skipped"}
+)
+
+# --------------------------------------------------------------------------- run budgets
+# Plan-mode run budgets (0.9). Duck-typed run attributes, all optional — an absent or ``None``
+# field means unbounded, so pre-budget hosts and legacy rows are byte-for-byte unchanged.
+# ``budget_max_steps`` bounds how many steps may EXECUTE across the whole run (completed or
+# failed — honest skips are free); ``budget_max_wall_seconds`` bounds ONE execution drive's wall
+# clock. Objective-mode runs carry typed budgets on their mandate instead
+# (``slimx_agent.mandate.Budgets``) under engine ceilings. Exhaustion is never silent: the engine
+# emits BUDGET_EXHAUSTED and pauses the run; the host can raise the budget and execute again.
+RUN_BUDGET_FIELDS: tuple[str, ...] = ("budget_max_steps", "budget_max_wall_seconds")
+
+# --------------------------------------------------------------------------- modes & policies
 # What kind of agent run this is — drives the planner prompt, allowed step types, and the UI.
 AGENT_MODES: tuple[str, ...] = ("assisted_workflow", "build_agent", "research_agent")
 
-# Deterministic, backend-enforced approval policy (supersedes the planner-set per-step
-# ``requires_approval`` flag). ``manual`` gates every planner-flagged/reviewable step;
-# ``review_checkpoints`` runs auto-safe steps and stops only at meaningful review points;
-# ``auto_complete`` runs to completion and stops ONLY at true safety checkpoints (hard gates).
-# ``None`` on a run means "legacy behavior": honor the old ``auto_approve`` boolean + planner
-# gate, so pre-existing runs are byte-for-byte unchanged.
-APPROVAL_POLICIES: tuple[str, ...] = ("manual", "review_checkpoints", "auto_complete")
+# How the engine chooses the next action. ``plan``: the next planned row (0.21.0 behavior).
+# ``objective``: a host-supplied decider proposes actions under the run's mandate. A run with no
+# ``drive_mode`` attribute is a plan run.
+DRIVE_PLAN = "plan"
+DRIVE_OBJECTIVE = "objective"
+DRIVE_MODES: tuple[str, ...] = (DRIVE_PLAN, DRIVE_OBJECTIVE)
+
+# Deterministic, backend-enforced approval policy, each mapped onto an automatic effect level
+# (``slimx_agent.mandate.POLICY_AUTO_LEVEL``). ``manual`` and ``review_checkpoints`` admit L0
+# automatically and honor planner review marks (they share one predicate, as in 0.21.0);
+# ``auto_complete`` admits up to L2 and ignores review marks; ``every_action`` (0.22.0) has no
+# automatic level, so every action stops for a member. ``None`` on a run means the legacy
+# planner-flag behavior in plan mode. In objective mode the stored policy caps the mandate's
+# automatic level. L3 and above always stop.
+APPROVAL_POLICIES: tuple[str, ...] = (
+    "manual",
+    "review_checkpoints",
+    "auto_complete",
+    "every_action",
+)
 
 # --------------------------------------------------------------------------- event types
 # Canonical durable event types, kept in one place so routes, executor, UI reducers, and tests
-# agree. Convention: payloads carry only small references (ids, paths, counts) — never model
-# output, retrieved chunks, traces, or evidence text. Events are append-only with a unique
-# per-run ``sequence`` so a run can be replayed from scratch and a live stream resumed from a
-# known cursor.
+# agree. Convention: payloads carry only small references (ids, paths, counts, digests) — never
+# model output, retrieved chunks, traces, evidence text or guidance text. Events are append-only
+# with a unique per-run ``sequence`` so a run can be replayed and a live stream resumed.
 RUN_CREATED = "agent.run.created"
 PLAN_CREATED = "agent.plan.created"
 PLAN_APPROVED = "agent.plan.approved"
@@ -254,40 +587,40 @@ RUN_FAILED = "agent.run.failed"
 RUN_PAUSED = "agent.run.paused"
 RUN_CANCELLED = "agent.run.cancelled"
 RUN_RESUMED = "agent.run.resumed"
-# System-map inference (additive): a model-declared element of the system the goal implies
-# (component/file/api/entity/test/risk/decision …). The payload carries kind/label/layer/
-# rationale and is always source="agent_declared" — an inference from the model's narration,
-# never tool- or test-confirmed. One event per element; a summary MAP_EXTRACTED follows.
+# System-map inference: a model-declared element of the system the goal implies. Always
+# source="agent_declared" — an inference, never tool- or test-confirmed.
 SYSTEM_ELEMENT = "agent.system.element"
 MAP_EXTRACTED = "agent.map.extracted"
-# Build Agent (additive): a file was written into the per-run sandbox workspace.
-# Reference-only (path + size); the bytes live in the sandbox, never in the event.
+# A file was written into the per-run sandbox (path + size; never the bytes).
 FILE_WRITTEN = "agent.file.written"
-# Master agent (additive): a sub-agent run was created+planned by a spawn_run step / the
-# spawned children were executed by a join_runs step. Payloads carry child run ids and
-# statuses only — the children's own event trails hold their detail.
+# Sub-agents were created and planned / executed (child run ids and statuses only).
 RUN_SPAWNED = "agent.run.spawned"
 RUN_JOINED = "agent.run.joined"
-# Deep-research loop (additive, 0.9): the plan GREW mid-run — a research_iterate step appended
-# validated follow-up steps (payload: plan_version / added_steps / iteration counts, never step
-# text) — and a run budget ran out (the engine paused the run honestly, with the reason, instead
-# of truncating work silently).
+# The plan grew mid-run (counts only), and a run budget ran out (the engine paused honestly).
 PLAN_EXTENDED = "agent.plan.extended"
 BUDGET_EXHAUSTED = "agent.run.budget_exhausted"
-# Scoped pre-approval (additive, 0.14): the user pre-authorized named READ-ONLY external step
-# types for the rest of this run ("approve all web research"), so those hard gates auto-clear
-# under auto_complete. Payload: the granted type list (possibly empty = revoked). The engine
-# stamps ``preapproved: true`` on the APPROVAL_GRANTED events it clears this way.
+# A member pre-authorized named READ-ONLY external types for the rest of one run.
 APPROVAL_PREAUTHORIZED = "agent.approval.preauthorized"
-# compose_report progress (additive, 0.15): one event per drafted section (payload: index/
-# total/heading — never section text), so the UI can narrate long compositions honestly.
+# compose_report progress (index/total/heading — never section text).
 REPORT_SECTION = "agent.report.section"
-# Detached execution (additive, 0.16): a run was ENQUEUED for the host's background worker
-# (execution no longer tied to the client's connection), and a stale in-flight job was
-# RECLAIMED by the reaper (interrupted step reset + requeued, or failed honestly after the
-# attempt budget). Payloads carry job id/attempt counts only.
+# Detached execution: a run was enqueued for a background worker, or a stale job reclaimed.
 RUN_ENQUEUED = "agent.run.enqueued"
 RUN_RECLAIMED = "agent.run.reclaimed"
+# Objective mode (0.22.0). DECISION_MADE: the decider proposed actions, asked to finish or said
+# it is blocked (ids, kinds, action digests, progress-signature digest; never model text).
+# GUIDANCE_APPLIED: pending member guidance reached a decision (guidance ids only).
+# MANDATE_ASKED / MANDATE_REFUSED: the policy parked an action for a member (with the mandate
+# and action digests the ask binds), or refused it. MANDATE_REVISED: the host recorded a
+# member's mandate revision (host-emitted). NO_PROGRESS: the progress signature stayed unchanged
+# or an action that already ran was proposed again, and the run paused. ACTION_RETRIED: a
+# replay-safe action whose outcome was not observed was retried (once per action).
+DECISION_MADE = "agent.decision.made"
+GUIDANCE_APPLIED = "agent.guidance.applied"
+MANDATE_ASKED = "agent.mandate.asked"
+MANDATE_REFUSED = "agent.mandate.refused"
+MANDATE_REVISED = "agent.mandate.revised"
+NO_PROGRESS = "agent.run.no_progress"
+ACTION_RETRIED = "agent.action.retried"
 
 EVENT_TYPES: tuple[str, ...] = (
     RUN_CREATED,
@@ -318,4 +651,11 @@ EVENT_TYPES: tuple[str, ...] = (
     REPORT_SECTION,
     RUN_ENQUEUED,
     RUN_RECLAIMED,
+    DECISION_MADE,
+    GUIDANCE_APPLIED,
+    MANDATE_ASKED,
+    MANDATE_REFUSED,
+    MANDATE_REVISED,
+    NO_PROGRESS,
+    ACTION_RETRIED,
 )

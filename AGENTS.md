@@ -5,9 +5,9 @@ Rules for coding agents and contributors working in this repository.
 ## Ownership
 
 - This is a public, MIT-licensed, dependency-light package, and each tier has an allowlist:
-  - The **core** modules are `contracts`, `tools`, `runtime`, `store`, `policies`, `engine`,
-    `host_client`, `http_store`, and `http_tools`. They import only the standard library and
-    this package at module level.
+  - The **core** modules are `actions`, `contracts`, `tools`, `runtime`, `store`, `mandate`,
+    `objective`, `policies`, `engine`, `host_client`, `http_store`, `http_tools`, and
+    `http_objective`. They import only the standard library and this package at module level.
   - `planning` may add `pydantic`.
   - `service` may add the `service` extra.
 
@@ -25,26 +25,49 @@ Rules for coding agents and contributors working in this repository.
 
 ## Invariants
 
-- **The step vocabulary is closed.** Every step type needs:
-  - a risk tier;
-  - a capability class;
-  - a grant decision in `policies.py`;
-  - a row in `tests/test_policy_matrix.py`;
+- **Nothing undeclared dispatches.** Every action is a complete `ActionDescriptor` (the
+  catalog refuses anything less, including schema keywords the subset does not enforce). A
+  built-in descriptor also needs:
+  - its real effect level, decided from the `EffectLevel` definitions, and — for the plan
+    vocabulary — its explicit legacy plan tier and reason, with a row in
+    `tests/test_policy_matrix.py`; a level that differs from the plan tier is recorded in
+    `tests/test_mandate.py`;
+  - a strict argument schema when it reaches scoped resources, or host-resolved claims when its
+    arguments cannot show what it writes;
   - a host handler, coordinated with the host.
+
+  The policy tables are derived from descriptors; never add a second table beside them.
+- **Fail closed where a claim cannot be established.** Visible arguments that do not match the
+  descriptor are refused before any ask, whatever was approved. An action whose claims are unseen,
+  missing a required kind (from an extractor or a profile function) or, for an indirect write,
+  unresolved by the host asks; it is never admitted automatically. Scope fails
+  closed too: an omitted or empty mandate scope puts nothing in scope, never an implicit `"**"`.
 - **Never weaken the gates or the boundary:**
-  - permission-before-approval, including re-checking approved steps;
-  - hard gates;
-  - the read-only pre-approval allowlist;
-  - no terminal step state without an authoritative outcome;
-  - no automatic retry;
-  - per-request lease fencing;
-  - strict wire parsing.
-- **Policy semantics are persisted.** Changing what a stored `approval_policy` means is a new,
-  versioned contract with a migration plan, never a silent edit.
+  - permission-before-approval, including re-checking approved and running steps;
+  - L3 and above always ask, and an automatic decision never clears them;
+  - a missing grant is refused, and approval never supplies it;
+  - the stored approval policy caps an objective mandate;
+  - an ask or admission is bound to the mandate and action digests (an indirect write's digest
+    covers the claims the host resolves before every dispatch); a mismatch is evaluated again;
+  - in objective mode the engine never re-enters a step left `running`: it is an unknown
+    outcome (one recorded retry if `replay_safe`, else an `outcome_unknown` pause) until the host
+    resolves it; a failing host seam pauses with `host_error`;
+  - the read-only (fixed L1 per-use) pre-approval allowlist;
+  - no terminal step state without an authoritative outcome (objective mode: an undeclared
+    exception from an action is an unknown outcome);
+  - no automatic retry, except one recorded retry per `replay_safe` objective action;
+  - plan mode stays byte-compatible (`tests/test_plan_equivalence.py`) and keeps the 0.21.0
+    vocabulary;
+  - per-request lease fencing, and in objective mode the lease checked before every store write
+    and host call;
+  - engine ceilings no mandate can remove;
+  - strict wire parsing, mandates included (unknown fields refused).
+- **Policy semantics are persisted.** Changing what a stored `approval_policy` or a mandate
+  field means is a new, versioned contract with a migration plan, never a silent edit.
 - **The portable planning limit stays independent.** `planning.MAX_STEPS` changes only through
   a shared, versioned limit contract.
-- **`/internal/run-check` is not an isolation boundary.** Keep it off by default and token-only.
-  Never describe it as exact-snapshot evidence.
+- **This package executes no command.** Execution is an action whose effect class the mandate
+  governs and whose isolation the host must attest. Do not reintroduce a runner here.
 
 ## Workflow
 

@@ -20,6 +20,11 @@ TOTAL_FLOOR = 95.0
 MODULE_FLOORS: dict[str, float] = {
     "slimx_agent/engine.py": 98.0,
     "slimx_agent/policies.py": 98.0,
+    # 0.22.0: the modules that decide what an action may do and how objective runs stop.
+    "slimx_agent/actions.py": 98.0,
+    "slimx_agent/mandate.py": 98.0,
+    "slimx_agent/objective.py": 98.0,
+    "slimx_agent/http_objective.py": 98.0,
     "slimx_agent/http_tools.py": 100.0,
     "slimx_agent/http_store.py": 98.0,
     "slimx_agent/host_client.py": 95.0,

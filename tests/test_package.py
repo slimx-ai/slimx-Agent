@@ -57,7 +57,7 @@ def test_contracts_vocabulary_is_coherent():
     } <= set(ALLOWED_STEP_TYPES)
     assert "research_iterate" in ALLOWED_STEP_TYPES
     assert {"data_catalog", "data_query", "analyze_data"} <= set(ALLOWED_STEP_TYPES)
-    assert len(EVENT_TYPES) == len(set(EVENT_TYPES)) == 28
+    assert len(EVENT_TYPES) == len(set(EVENT_TYPES)) == 35
 
 
 def test_code_build_steps_are_a_graduated_patch_loop():
@@ -215,7 +215,11 @@ def _module_level_imports(module_name: str) -> set[str]:
 @pytest.mark.parametrize(
     ("module_name", "third_party"),
     [
+        ("actions", set()),
         ("contracts", set()),
+        ("mandate", set()),
+        ("objective", set()),
+        ("http_objective", set()),
         ("tools", set()),
         ("runtime", set()),
         ("store", set()),

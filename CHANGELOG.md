@@ -5,6 +5,220 @@ change is listed here with a migration note. The newest release heading must equ
 `slimx_agent.__version__` (`scripts/check_version.py` enforces it). A version is a source
 identity only until a tag or published artifact exists; see [`docs/release.md`](docs/release.md).
 
+## 0.22.0 — unreleased (not tagged or published)
+
+Objective mode. A run can now be an objective under a member's **mandate**, driven by a
+host-supplied **decider**, through the same engine loop, store, registry, ledger seams and event
+log as a plan run. Plan mode is unchanged: `tests/test_plan_equivalence.py` replays 23 plan-mode
+drives and requires the exact store calls, events and outcomes the 0.21.0 engine produced, and the
+plan vocabulary, tiers, grants and reasons are those of 0.21.0.
+
+### Added
+
+- **Action descriptors** (`slimx_agent.actions`). Every action objective mode may dispatch is a
+  complete `ActionDescriptor`: its real effect level (`EffectLevel` L0–L5, fixed, or derived from
+  the arguments and never above the declared level), required grant, idempotency class
+  (`replay_safe` / `idempotency_keyed` / `manual`), resource claims (files written, command
+  lines, destinations — from its own arguments, or for an indirect write from the host at
+  admission), required claim kinds, an argument JSON-schema subset and a label. For the 0.21.0
+  plan vocabulary it also carries the **legacy plan tier** and plan-gate reason explicitly, so
+  plan mode never moves when an effect level is corrected. An `ActionCatalog` refuses incomplete
+  descriptors, duplicates and any schema keyword the subset does not enforce; a host extends
+  `contracts.BUILTIN_ACTIONS` with its own.
+- **Honest effect levels.** Thirteen built-ins sit at a level other than their plan tier implies:
+  the shared project writes (`save_evidence`, `create_note`, `add_tag`, `create_work_item`,
+  `link_work_item`, `promote_to_knowledge`) are L3 and always ask; the device change
+  `netops_auto_apply` is L4; `code_search`, `code_read`, `spawn_run` and `analyze_data` are L1;
+  `stage_files` and `package_patch` are L2. Plan mode still uses their 0.21.0 tiers.
+- **Strict argument schemas** (`required`, `additionalProperties: false`) for the built-ins that
+  reach scoped resources: `write_file` (`path` required; `new_files`), `stage_files` (`paths`),
+  `run_check` (`command`), `run_command`, and `apply_patch_sandbox`, whose staged writes the host
+  resolves (`ObjectiveHost.resolve_claims`).
+- **`run_command`** (objective-only: not in the plan vocabulary, never in a model plan; `code_write`
+  grant): one command in the host's isolated runner. Its effect class derives from its
+  parameters: `sandbox_compute` (offline, results only: L1, replay-safe), `working_copy_write`
+  (offline, file delta applied: L2; the host checks the delta with `Mandate.write_verdict`),
+  `egress` (`network: "fetch"`: claims `package_registries`, which only an explicit mandate scope
+  admits). It requires exactly one of `argv` / `command`, a working directory inside the sandbox,
+  a string environment, and at most 1,800 s of wall time. The engine checks only the
+  environment's shape; the host's runner contract owns which names it may carry (it refuses
+  credential and loader names such as `LD_PRELOAD`).
+- **Mandates and the effect-level policy** (`slimx_agent.mandate`). `Mandate` (brief digest,
+  actor, highest automatic level L0–L2 or none, grants, `ResourceScope`, consented per-use reads,
+  review-mark handling, typed `Budgets`), validated at construction and on the wire alike (unknown
+  wire fields refused), with a digest over its authority (budgets excluded). Scope is required
+  in process and fails closed on the wire: an omitted or empty scope puts nothing in scope, so
+  every write and command asks; there is no implicit `"**"`. The run's stored
+  `approval_policy` caps it (`Mandate.effective`: the lower automatic level of the two; a legacy
+  or unknown policy caps like `manual`). `evaluate` answers exactly one of `auto` / `ask` /
+  `refuse` per action: a missing grant (run or mandate) is refused, and approval never supplies
+  it; visible arguments that do not match the descriptor are refused, for every descriptor and
+  before any ask, so no approval can make them dispatchable; a descriptor that raises while
+  evaluating is refused (`descriptor_error`); a file path the arguments name (a claimed write or
+  a `run_command` `cwd`) or the host resolves for an indirect write must be in its one exact,
+  canonical form — no whitespace at either end, backslash, leading `/`, empty, `.` or `..`
+  segment, trailing `/`, NUL or control character — or the action is refused
+  (`invalid_arguments`, `invalid_claims`); nothing is rewritten, so scope is checked against the
+  very string the handler receives, and scope globs and protected paths must be canonical
+  patterns too; a path argument the extractor cannot read (a non-string entry, say) is refused,
+  never dropped, and a descriptor that claims from its arguments must close its schema at every
+  depth (every position typed, every object `additionalProperties: false` or a schema for a
+  map's values, which the subset now enforces; every array with `items`) to be registered, its
+  extractor claiming every property that names a path; L3 and above ask; claims that cannot be
+  established (arguments not visible, a required claim kind missing from an extractor's or a
+  profile function's claims, an indirect write the host cannot resolve) ask; a write outside the
+  scope or touching something protected asks, by the rule of its kind, which the descriptor
+  (or the host) states: a **file** claim (`ResourceClaims.writes`: `write_file`, a host's
+  `files`, a command's file delta through `Mandate.write_verdict`) is protected when the path
+  or any directory above it matches a protected pattern (`.git/config` under `**/.git`), and is
+  in scope when it matches a glob, so `src/main.py` stays automatic beside `**/.env*` or
+  `*.lock`; a **tree**
+  claim (`ResourceClaims.trees`: `stage_files`, a host's `trees` or kind-less `writes`) may be a
+  directory, so it is protected when a protected pattern could match it or anything beneath it
+  (it agrees with the pattern's literal prefix as far as both go where a glob follows or the
+  lengths differ; a pattern starting with a glob protects every tree), and is in scope only
+  under `**` or a literal `dir/**`; in a protected pattern an all-`*` segment (`**/`, `***/`)
+  may match no directory (past eight such segments a pattern protects every path), while scope
+  is never widened; claimed commands or destinations outside the scope ask; a per-use read asks
+  without consent at its fixed L1; above the effective automatic level asks. Every verdict carries
+  the effective mandate's digest and the action's digest, which for an indirect write covers the
+  claims the host resolved.
+- **Objective drive** (`slimx_agent.objective`, `engine`). `Decider`, `Decision`,
+  `DecisionContext`, `ObjectiveHost`, `Observation`, `UntrustedText`, `Guidance`,
+  `ProgressSignature`, `Usage`, `FinishVerdict`. Before any write a drive checks the lease, reads
+  the mandate (which also proves the host speaks protocol 2) and restores its loop state. The loop
+  then checks its stop conditions, takes pending guidance, asks the decider, records the
+  decision, and for each proposed action (persisted by the host as an ordinary pending step)
+  evaluates it, lets the host admit it (binding its receipt to the verdict's digests), invokes it
+  and observes it. Guaranteed in objective mode:
+  - the lease is checked before every store write and host call and after the decider returns,
+    so `LeaseLost` means no further write;
+  - every ask records the mandate and action digests; an approved or admitted action whose
+    recorded digests differ from the current ones (the mandate changed, its arguments changed, or
+    for an indirect write the files the host resolves — again before every dispatch — changed)
+    is evaluated again and asked again when it is no longer automatic; a parked ask is
+    re-evaluated on every drive and re-recorded when its digests change;
+  - one action is in flight at a time (a batch marked `independent` is recorded, still run
+    sequentially);
+  - only failures the handler declares (`StepExecutionError`, which means the effect did not
+    happen) are observations; `StepOutcomeUnknown` (the handler cannot know) and any undeclared
+    exception are unknown outcomes;
+  - an objective-host seam that raises after the drive started pauses the run with `host_error`
+    (naming the callback); a host without `resolve_claims` makes an indirect write ask;
+  - pending guidance taken at an action boundary supersedes every action that has not started —
+    `pending`, parked on an ask, or `approved` — with `agent.step.skipped` recording the status
+    it superseded and whether a two-stage action had already prepared its effect
+    (`prepared: true`: the commit never runs and the host discards it; `null` when the step's
+    last dispatch had an unknown outcome the host resolved, which the log cannot tell); a
+    superseded step is
+    closed, its binding dropped, and it is never dispatched again whatever status a host later
+    writes on it (refused with `superseded`); an approval never carries over to a re-proposal (a
+    new step, bound to nothing); an action already dispatched is never superseded; guidance
+    resets the stall state and never changes the mandate;
+  - only `act` decisions carry actions: `Decision`, the wire parser (an unobserved decision) and
+    the engine all refuse a `finish` or `blocked` with actions, and an accepted finish never
+    completes a run while proposed actions have not run (it pauses with `open_actions`).
+- **Typed budgets and stopping** (AGENT-LIMIT): actions (default 60), wall-clock per drive
+  (default 1,800 s), decisions, tokens and cost when the host reports usage, under engine
+  ceilings a mandate cannot remove (100 decisions and 250 actions per drive). Two unchanged
+  progress signatures in a row pause with `no_progress`; a decision that only proposes actions
+  that already ran under the same signature pauses with `repeated_action`; three rejected finishes
+  in a row pause with `finish_rejected`; an accepted finish over actions that have not run pauses
+  with `open_actions`. A decider exception pauses with `decider_failed`,
+  `decider_error` or `decision_unobserved`; a failing host seam with `host_error`; an unknown
+  action outcome the engine may not retry with `outcome_unknown`. Every stop is a typed pause on
+  `agent.run.paused`;
+  after a budget pause the host raises the budget and executes again. Loop state survives a resume
+  through the run's own events.
+- **Recovery by idempotency class.** In objective mode a `replay_safe` action whose outcome was
+  not observed is retried once per action (counted across drives), under a new retry generation
+  the host opens, and recorded (`agent.action.retried`, written before the host is asked, so a
+  retry whose answer is lost still counts). Every other class pauses the run with
+  `outcome_unknown` and the step stays `running`. The engine itself refuses re-entry: a step a
+  drive finds `running` was left by an earlier drive, so it is an unknown outcome too (the same
+  one retry for `replay_safe`, otherwise the same pause, drive after drive) and is never
+  dispatched again until the host resolves it from its records — a terminal state, or a new
+  generation back at `pending`. This no longer depends on the store refusing the `running`
+  transition.
+- **`every_action` approval policy** (AGENT-POLICY-001): no automatic level; every step stops, in
+  plan and objective mode.
+- **Events:** `agent.decision.made`, `agent.guidance.applied`, `agent.mandate.asked`,
+  `agent.mandate.refused`, `agent.mandate.revised` (host-emitted), `agent.run.no_progress`,
+  `agent.action.retried` (35 event types). Objective budget pauses reuse
+  `agent.run.budget_exhausted` with a typed `limit`.
+- **Standalone wire protocol 2** (`http_objective`, `host_client`, `service`): every callback now
+  carries `X-SlimX-Agent-Protocol: 2`. Objective runs call back the host's decider and objective
+  seams (`/mandate`, `/decide`, `/guidance`, `/guidance/applied`, `/progress`, `/usage`,
+  `/finish`, `/steps/{id}/claims`, `/steps/{id}/admit`, `/steps/{id}/retry`). Run snapshots may
+  carry `drive_mode`; step snapshots may carry `arguments`. A host without the objective
+  callbacks makes an objective drive fail closed with `ProtocolMismatch` (409) before any write.
+  `/health` reports `protocol`.
+
+### Changed
+
+- The policy tables are gone: the family tuples, `policies._TIER_BY_TYPE`, `_GRANT_BY_TYPE`,
+  `CAPABILITY_BY_TYPE` and `PREAPPROVABLE_STEP_TYPES` are views of `BUILTIN_ACTIONS`' legacy
+  plan fields. `ALLOWED_STEP_TYPES` is the plan vocabulary, unchanged (41 names);
+  `ACTION_TYPES` adds the objective-only `run_command`.
+- `requires_stop` is a view of the one effect-level predicate (`mandate.level_gate`) over the
+  legacy tiers. `manual` and `review_checkpoints` admit L0 and honor review marks, `auto_complete`
+  admits up to L2, with identical answers for every 0.21.0 policy.
+- The contract no longer says code execution is "deliberately NOT provided": execution is an
+  action whose effect class the mandate governs and whose isolation the host must attest.
+
+### Removed
+
+- **`/internal/run-check`** and its shared-workspace runner. It executed in a mutable directory
+  beside the service token and could never back an exact-snapshot result. Starting the service
+  while `SLIMX_AGENT_ENABLE_RUN_CHECK` is set to any value now fails with an explanation.
+  *Migration:* remove the variable and the workspace mount from the service; run commands
+  through a host-side isolated runner as the `run_check` / `run_command` handler.
+
+### Host migration (plan mode only, no behavior change)
+
+- Re-pin. `ALLOWED_STEP_TYPES` is unchanged; `EVENT_TYPES` has 35 entries; `APPROVAL_POLICIES`
+  has `every_action` (refuse it at the host route until the product offers it).
+- `run_command` is objective-only: plans, `validate_plan` and `repair_plan_data` treat it exactly
+  as 0.21.0 did (not a step type), and a plan step of that type fails as unsupported even when a
+  host registers a handler for it.
+- Every callback now carries `X-SlimX-Agent-Protocol: 2`. **A host must serve an objective run
+  only to callbacks carrying it**: a 0.21.0 engine ignores `drive_mode` and would drive the run
+  as a plan, without the mandate.
+
+### Host adoption (objective mode)
+
+- **The host must state scope and protected paths; omission asks for everything.** A mandate
+  without `scope`, or with empty `file_globs` / `allowed_commands` / `destinations`, admits no
+  write, command or destination automatically. To let a run change the whole working copy, send
+  `file_globs: ["**"]` together with the protected paths (checks, tests and their
+  configuration).
+- The host's runner contract owns `run_command`'s environment policy: it refuses credential and
+  loader names. The engine derives the effect class and keeps no denylist.
+- A handler that cannot know whether its effect happened (a timeout after sending, a lost
+  response) must raise `StepOutcomeUnknown`, not `StepExecutionError`: a declared failure is an
+  observation the decider may answer by repeating the action.
+- An `outcome_unknown` pause names the step. The host resolves it from its own records by moving
+  the step to a terminal state, or back to `pending` under a new generation; until then every
+  drive pauses again without dispatching it.
+- A `host_error` pause names the failing callback; the host repairs it and executes again.
+- **Indirect writes: the host MUST execute exactly what it admitted.** The engine binds the
+  claims it resolved once per dispatch into the admitted action digest but cannot see what the
+  handler applies; the host freezes the staged content at admission and refuses to run content
+  that differs, or it can apply files the mandate never admitted.
+- **Paths are matched literally.** Matching is case-sensitive and exact to the code point: a
+  host on a case-insensitive or Unicode-normalizing filesystem canonicalizes (case, NFC/NFD)
+  before it claims a path. `*`, `?`, `[`, `~`, a leading `-` and `:(...)` are legal in a
+  canonical path, so handlers use no shell and no git pathspec magic and pass `--` before
+  paths. Reads are not path-checked, and bidirectional-control and zero-width characters are
+  not refused. A pattern that starts with a glob protects every tree claim (a staged directory
+  could hold a match), never an unrelated file. Mark the paths a `/claims` answer resolves as
+  `files` or `trees`: kind-less `writes` are read as trees.
+- An action superseded by guidance stays closed: a host must not re-open it by writing a status
+  on it (the engine refuses it with `superseded`; a replay-safe one rewritten to `running`
+  reaches `retry` once first, and is never dispatched). A `prepared: true` skip leaves a
+  prepared effect for the host to discard; `prepared: null` means the host's own records must
+  tell. Tree scope admits the directory itself under `dir/**`.
+
 ## 0.21.0 — unreleased (not tagged or published)
 
 Opens the development line after 0.20.0. ControlRoom consumes 0.20.0 by exact source commit

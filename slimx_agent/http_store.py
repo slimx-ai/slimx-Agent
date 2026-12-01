@@ -36,6 +36,8 @@ class RunSnapshot:
     budget_max_wall_seconds: int | None = None
     # Scoped pre-approval (0.14). None/absent = nothing pre-authorized (pre-0.14 wire shape).
     preapproved_tools: list[str] | None = None
+    # Drive mode (0.22, protocol 2). None/absent = a plan run (the protocol-1 wire shape).
+    drive_mode: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -50,6 +52,7 @@ class RunSnapshot:
             budget_max_steps=_optional_int(data, "budget_max_steps", what),
             budget_max_wall_seconds=_optional_int(data, "budget_max_wall_seconds", what),
             preapproved_tools=_optional_str_list(data, "preapproved_tools", what),
+            drive_mode=_optional_str(data, "drive_mode", what),
             raw=dict(data),
         )
 
@@ -63,6 +66,9 @@ class StepSnapshot:
     title: str
     status: str
     requires_approval: bool
+    # The action's arguments (0.22, protocol 2): what the effect-level policy evaluates. None or
+    # absent means not visible, and an argument-dependent action then gets its strictest level.
+    arguments: dict[str, Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -78,6 +84,7 @@ class StepSnapshot:
             title=_optional_str(data, "title", what) or "",
             status=status,
             requires_approval=_optional_bool(data, "requires_approval", what),
+            arguments=_optional_object(data, "arguments", what),
             raw=dict(data),
         )
 
@@ -184,6 +191,15 @@ def _optional_int(data: Mapping[str, object], key: str, what: str) -> int | None
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     raise HostProtocolError(f"{what} field {key!r} must be an integer or null")
+
+
+def _optional_object(data: Mapping[str, object], key: str, what: str) -> dict[str, Any] | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if isinstance(value, dict) and all(isinstance(item, str) for item in value):
+        return dict(value)
+    raise HostProtocolError(f"{what} field {key!r} must be an object or null")
 
 
 def _optional_str_list(data: Mapping[str, object], key: str, what: str) -> list[str] | None:

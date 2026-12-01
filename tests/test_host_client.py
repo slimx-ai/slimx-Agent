@@ -21,6 +21,7 @@ from slimx_agent.host_client import (
     LEASE_JOB_ID_HEADER,
     LEASE_TOKEN_HEADER,
     MAX_DETAIL_CHARS,
+    PROTOCOL_HEADER,
     ExecutionAttempt,
     HostClient,
     HostError,
@@ -78,19 +79,21 @@ def test_bearer_and_lease_travel_per_request_never_as_client_defaults():
         LEASE_JOB_ID_HEADER: "job-1",
         LEASE_TOKEN_HEADER: "lease-secret",
         LEASE_GENERATION_HEADER: "3",
+        PROTOCOL_HEADER: "2",
     }
     sent["Authorization"] = "tampered"  # each request gets a fresh mapping
     bound.get_run("r1")
     assert recorder.requests[-1]["headers"]["Authorization"] == "Bearer tkn"
 
     base.get_run("r1")  # the base client never acquired the lease
-    assert recorder.requests[-1]["headers"] == {"Authorization": "Bearer tkn"}
+    assert recorder.requests[-1]["headers"] == {"Authorization": "Bearer tkn", PROTOCOL_HEADER: "2"}
 
 
 def test_no_token_means_no_authorization_header():
+    # 0.22.0: every callback carries the protocol version, and nothing else without a token.
     recorder = Recorder(default=ok(RUN))
     HostClient(client=recorder).get_run("r1")
-    assert "headers" not in recorder.requests[-1]
+    assert recorder.requests[-1]["headers"] == {PROTOCOL_HEADER: "2"}
 
 
 @pytest.mark.parametrize(

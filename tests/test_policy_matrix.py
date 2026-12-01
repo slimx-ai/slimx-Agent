@@ -80,6 +80,8 @@ _CHECKPOINT_TABLE: dict[tuple[str, bool, bool], bool] = {
     (H, True, True): True,
 }
 STOP_TABLE: dict[str, dict[tuple[str, bool, bool], bool]] = {
+    # 0.22.0 (AGENT-POLICY-001): no automatic level, so every step stops.
+    "every_action": dict.fromkeys(_CHECKPOINT_TABLE, True),
     "auto_complete": {
         (A, False, False): False,
         (A, True, False): False,  # the planner flag does not stop auto_complete
@@ -111,7 +113,7 @@ def _run(grants: object) -> SimpleNamespace:
 def test_the_reviewed_table_covers_exactly_the_contract_vocabulary():
     assert len(ALLOWED_STEP_TYPES) == len(set(ALLOWED_STEP_TYPES)) == 41
     assert set(EXPECTED) == set(ALLOWED_STEP_TYPES)
-    assert APPROVAL_POLICIES == ("manual", "review_checkpoints", "auto_complete")
+    assert APPROVAL_POLICIES == ("manual", "review_checkpoints", "auto_complete", "every_action")
     assert set(STOP_TABLE) == set(APPROVAL_POLICIES)
 
 
@@ -306,7 +308,12 @@ def test_preapproval_lowers_only_the_auto_complete_hard_gate(step_type):
         )[2]
         for policy in APPROVAL_POLICIES
     }
-    assert stops == {"auto_complete": False, "review_checkpoints": True, "manual": True}
+    assert stops == {
+        "auto_complete": False,
+        "review_checkpoints": True,
+        "manual": True,
+        "every_action": True,
+    }
     # Without it — or with a junk non-list value — the hard gate stops everywhere.
     for stored in (None, [], step_type, {step_type: True}):
         for policy in APPROVAL_POLICIES:
