@@ -102,16 +102,23 @@ class RemoteObjectiveHost:
             raise HostProtocolError(f"the mandate is malformed ({exc})") from exc
 
     def resolve_claims(self, run: RunSnapshot, step: StepSnapshot, /) -> ResourceClaims | None:
+        """``files`` are file claims and ``trees`` tree claims. ``writes`` does not say which
+        kind its paths are, so they are read as trees (fail closed)."""
         data = self._client.resolve_claims(run.id, step.id)
         if data is None:
             return None
-        claims: dict[str, tuple[str, ...]] = {}
-        for kind in ("writes", "commands", "destinations"):
-            value = data.get(kind, [])
+        fields: dict[str, list[str]] = {}
+        for key in ("files", "trees", "writes", "commands", "destinations"):
+            value = data.get(key, [])
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-                raise HostProtocolError(f"claims field {kind!r} must be an array of strings")
-            claims[kind] = tuple(value)
-        return ResourceClaims(**claims)
+                raise HostProtocolError(f"claims field {key!r} must be an array of strings")
+            fields[key] = value
+        return ResourceClaims(
+            writes=tuple(fields["files"]),
+            trees=(*fields["trees"], *fields["writes"]),
+            commands=tuple(fields["commands"]),
+            destinations=tuple(fields["destinations"]),
+        )
 
     def pending_guidance(self, run: RunSnapshot, /) -> Sequence[Guidance]:
         items: list[Guidance] = []

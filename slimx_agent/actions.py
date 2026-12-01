@@ -110,6 +110,8 @@ CLAIM_WRITES: Final = "writes"
 CLAIM_COMMANDS: Final = "commands"
 CLAIM_DESTINATIONS: Final = "destinations"
 CLAIM_KINDS: frozenset[str] = frozenset({CLAIM_WRITES, CLAIM_COMMANDS, CLAIM_DESTINATIONS})
+# Every ``ResourceClaims`` field, in the order the action digest covers them.
+_CLAIM_FIELDS: tuple[str, ...] = ("commands", "destinations", "trees", "writes")
 
 # Effect classes of the general ``run_command`` action (derived from its arguments).
 SANDBOX_COMPUTE: Final = "sandbox_compute"
@@ -141,18 +143,29 @@ class ClaimError(ValueError):
 
 @dataclass(frozen=True)
 class ResourceClaims:
-    """What an action reaches: sandbox-relative files it writes, command lines it executes, and
+    """What an action reaches: sandbox-relative paths it writes, command lines it executes, and
     off-machine destinations it contacts. Reads are not claims: scope governs effects. A command
     line is matched against the mandate as one argv when it holds no shell syntax, and as a
-    shell program otherwise (admitted only by ``"*"``)."""
+    shell program otherwise (admitted only by ``"*"``).
+
+    A written path is one of two kinds, and the descriptor's extractor (or the host, for an
+    indirect write) says which. ``writes`` are **files**: the path itself is what changes.
+    ``trees`` are paths that may be **directories** whose contents change (staging ``tests``, for
+    example). The two follow different scope rules (:func:`file_protected`,
+    :func:`tree_protected`, :func:`tree_in_scope`). The ``writes`` claim kind is satisfied by
+    either."""
 
     writes: tuple[str, ...] = ()
     commands: tuple[str, ...] = ()
     destinations: tuple[str, ...] = ()
+    trees: tuple[str, ...] = ()
 
     def lacks(self, kinds: Iterable[str]) -> bool:
-        """Whether any of the required claim kinds is empty."""
-        return any(not getattr(self, kind) for kind in kinds)
+        """Whether any of the required claim kinds is empty (``writes``: no file and no tree)."""
+        return any(
+            not (self.writes or self.trees) if kind == CLAIM_WRITES else not getattr(self, kind)
+            for kind in kinds
+        )
 
 
 @dataclass(frozen=True)
@@ -521,8 +534,8 @@ def action_digest(
             None
             if resolved is None
             else {
-                kind: sorted(str(item) for item in getattr(resolved, kind))
-                for kind in sorted(CLAIM_KINDS)
+                field_name: sorted(str(item) for item in getattr(resolved, field_name))
+                for field_name in _CLAIM_FIELDS
             }
         )
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
@@ -572,36 +585,76 @@ def path_problem(path: object, *, pattern: bool = False) -> str | None:
 
 def path_matches(path: str, patterns: Sequence[str]) -> bool:
     """Whether a canonical path matches any glob (``*`` and ``**`` both cross ``/``), compared
-    as exact strings. This alone decides whether a write is in scope (``file_globs``)."""
+    as exact strings. This alone decides whether a file write is in scope (``file_globs``)."""
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
 
 
 _GLOB_CHARACTERS: frozenset[str] = frozenset("*?[")
 
 
-def path_protected(path: str, patterns: Sequence[str]) -> bool:
-    """Whether writing ``path`` may touch something a protected pattern covers.
+def _protected_variants(pattern: str) -> set[str]:
+    """A protected pattern and the forms in which any ``**/`` segment matches no directory, so
+    ``**/.env*`` also protects ``.env`` and ``src/**/x`` also protects ``src/x``. Only protection
+    reads patterns this way (it widens what is protected); scope globs keep plain matching."""
+    found = {pattern}
+    frontier = [pattern]
+    while frontier:
+        current = frontier.pop()
+        start = 0
+        while (index := current.find("**/", start)) != -1:
+            if index == 0 or current[index - 1] == "/":
+                shorter = current[:index] + current[index + 3 :]
+                if shorter and shorter not in found:
+                    found.add(shorter)
+                    frontier.append(shorter)
+            start = index + 1
+    return found
 
-    The engine cannot tell a claimed file from a claimed directory, so a claim counts as both.
+
+def _protected_match(path: str, pattern: str) -> bool:
+    return any(fnmatch.fnmatchcase(path, form) for form in _protected_variants(pattern))
+
+
+def _is_literal(text: str) -> bool:
+    return not (_GLOB_CHARACTERS & set(text))
+
+
+def file_protected(path: str, patterns: Sequence[str]) -> bool:
+    """Whether a **file** claim touches something protected: the path matches a protected
+    pattern (a ``**/`` segment may match no directory), or lies below a protected path that is
+    fully literal, in case that path is a directory (``src/checks.py/x`` under
+    ``src/checks.py``). Nothing else: ``src/main.py`` is not protected by ``**/.env*``,
+    ``*.lock`` or ``src/*.lock``. Files are what ``write_file`` names, what a host resolves for
+    an indirect write, and what :meth:`~slimx_agent.mandate.Mandate.write_verdict` receives."""
+    return any(
+        _protected_match(path, pattern) or (_is_literal(pattern) and path.startswith(pattern + "/"))
+        for pattern in patterns
+    )
+
+
+def tree_protected(path: str, patterns: Sequence[str]) -> bool:
+    """Whether a **tree** claim (a path that may be a directory whose contents change, such as
+    what ``stage_files`` stages) may touch something protected: whether a protected pattern
+    could match the path or anything beneath it, failing closed when that cannot be ruled out.
+
     Split a pattern into its **literal prefix** (the ``/``-separated segments before the first
-    segment holding ``*``, ``?`` or ``[``) and the rest. ``path`` is protected when:
+    segment holding ``*``, ``?`` or ``[``) and the rest. The tree is protected when:
 
-    1. it matches the pattern; or
+    1. it matches the pattern (as :func:`file_protected` reads it); or
     2. its segments and the literal prefix agree as far as both go, and either the pattern has a
        glob after its prefix or the two differ in length. That covers a directory above
        everything the pattern protects (``tests`` under ``tests/**``; ``tests`` and
        ``tests/unit`` under ``tests/unit/**``; ``src`` under ``src/checks.py``), anything below a
        literal protected path (``src/checks.py/x``), and a path past the prefix that a glob
-       crossing ``/`` might still reach (``src/a`` under ``src/*.lock``).
+       crossing ``/`` might reach (``src/a`` under ``src/*.lock``).
 
     A pattern whose first segment holds a glob (``**/secrets.*``, ``*.lock``) has an empty
-    literal prefix, so it can never be proven disjoint and protects every claim: fail closed.
-    Protected patterns should therefore start with a literal directory. Where the literal
-    prefixes differ the path is provably disjoint. Scope is never widened by this rule: a write
-    is in scope only when it matches a ``file_globs`` pattern (:func:`path_matches`)."""
+    literal prefix: anything beneath any tree may match it (``src/main.py/.env``), so it
+    protects every tree claim. Where the literal prefixes differ the tree is provably
+    disjoint."""
     segments = path.split("/")
     for pattern in patterns:
-        if fnmatch.fnmatchcase(path, pattern):
+        if _protected_match(path, pattern):
             return True
         parts = pattern.split("/")
         literal: list[str] = []
@@ -613,6 +666,27 @@ def path_protected(path: str, patterns: Sequence[str]) -> bool:
         if segments[:common] != literal[:common]:
             continue
         if len(literal) < len(parts) or len(segments) != len(literal):
+            return True
+    return False
+
+
+def tree_in_scope(path: str, globs: Sequence[str]) -> bool:
+    """Whether everything beneath a **tree** claim is in scope. A glob matching the directory
+    name proves nothing about its contents, so only two glob shapes count: one made only of
+    ``*`` (``**``: the whole working copy), and a fully literal directory followed by ``/`` and
+    only ``*`` (``src/**``, ``src/pkg/*``), which covers that directory and every path beneath
+    it. Any other tree claim is out of scope and asks; scope is never widened."""
+    for glob in globs:
+        head, slash, tail = glob.rpartition("/")
+        if not slash:
+            if set(glob) == {"*"}:
+                return True
+            continue
+        if (
+            set(tail) == {"*"}
+            and _is_literal(head)
+            and (path == head or path.startswith(head + "/"))
+        ):
             return True
     return False
 
@@ -643,10 +717,17 @@ def command_allowed(command: str, allowed: Sequence[str]) -> bool:
 # --------------------------------------------------------------------------- built-in helpers
 
 
+def _string_paths(arguments: ArgumentMap, key: str) -> list[str]:
+    values = arguments[key]
+    if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+        raise ClaimError(f"arguments.{key} must be an array of string paths")
+    return list(values)
+
+
 def path_claims(arguments: ArgumentMap) -> ResourceClaims:
-    """Writes named by the conventional ``path`` (a string) and ``paths``/``new_files`` (arrays
-    of strings) arguments. Nothing is dropped: a present key whose value is not of that shape
-    raises :class:`ClaimError`, which refuses the action as invalid arguments.
+    """**File** writes named by the conventional ``path`` (a string) and ``paths``/``new_files``
+    (arrays of strings) arguments. Nothing is dropped: a present key whose value is not of that
+    shape raises :class:`ClaimError`, which refuses the action as invalid arguments.
 
     Only these keys are claimed, so a descriptor using this extractor must close its schema
     (``additionalProperties: false``); the catalog refuses one that does not."""
@@ -657,13 +738,18 @@ def path_claims(arguments: ArgumentMap) -> ResourceClaims:
             raise ClaimError("arguments.path must be a string path")
         found.append(path)
     for key in ("paths", "new_files"):
-        if key not in arguments:
-            continue
-        values = arguments[key]
-        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
-            raise ClaimError(f"arguments.{key} must be an array of string paths")
-        found.extend(values)
+        if key in arguments:
+            found.extend(_string_paths(arguments, key))
     return ResourceClaims(writes=tuple(found))
+
+
+def tree_claims(arguments: ArgumentMap) -> ResourceClaims:
+    """**Tree** writes named by a ``paths`` array: each may be a directory whose contents the
+    action changes (``stage_files`` stages whole directories). Same strictness as
+    :func:`path_claims`."""
+    if "paths" not in arguments:
+        return ResourceClaims()
+    return ResourceClaims(trees=tuple(_string_paths(arguments, "paths")))
 
 
 def check_command_claims(arguments: ArgumentMap) -> ResourceClaims:
@@ -697,9 +783,11 @@ def run_command_profile(arguments: ArgumentMap | None) -> ActionProfile:
 
     ``sandbox_compute`` (offline, results only) is L1 and replay-safe: it runs on an immutable
     snapshot. ``working_copy_write`` (offline, file delta applied) is L2; the host checks the
-    delta's paths with ``Mandate.write_verdict`` when it applies it. ``egress`` (dependency fetch)
-    also claims :data:`PACKAGE_REGISTRIES`, which only an explicit mandate scope admits. Unseen
-    arguments are the declared ceiling (L2), unestablished.
+    delta's paths with ``Mandate.write_verdict`` when it applies it — the file rule, because the
+    delta lists files. ``cwd`` is a directory but not a claim: it only says where the command
+    runs, and what it changes is judged by that delta. ``egress`` (dependency fetch) also claims
+    :data:`PACKAGE_REGISTRIES`, which only an explicit mandate scope admits. Unseen arguments are
+    the declared ceiling (L2), unestablished.
     """
     if arguments is None:
         return ActionProfile(

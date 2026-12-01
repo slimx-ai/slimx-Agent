@@ -1215,49 +1215,152 @@ def test_hosts_check_a_command_delta_with_the_same_write_rule():
     assert mandate.write_verdict(["setup.cfg"]) == "out_of_scope"
 
 
-# --------------------------------------------------------------------------- protected directories
+# --------------------------------------------------------------------------- files and trees
+
+# Natural protected patterns: a lone file elsewhere is untouched by them, a tree may reach them.
+NATURAL_PROTECTED = ("**/.env*", "*.lock", "src/*.lock", "tests/**")
+
+
+@pytest.mark.parametrize("protected", NATURAL_PROTECTED)
+def test_a_file_write_outside_every_protected_pattern_is_admitted(protected):
+    scoped = _mandate(scope=ResourceScope(file_globs=("src/**",), protected_paths=(protected,)))
+    verdict = evaluate(_get("write_file"), {"path": "src/main.py"}, scoped, run_grants=[])
+    assert (verdict.decision, verdict.reason_code) == (AUTO, "admitted")
+    assert scoped.write_verdict(["src/main.py", "src/pkg/util.py"]) is None
 
 
 @pytest.mark.parametrize(
-    ("path", "pattern", "protected"),
+    "path", [".env", "a/.env.local", "x.lock", "src/y.lock", "tests/a.py", "src/a/b.lock"]
+)
+def test_a_file_write_a_protected_pattern_covers_asks(path):
+    whole = _mandate(scope=ResourceScope(file_globs=("**",), protected_paths=NATURAL_PROTECTED))
+    verdict = evaluate(_get("write_file"), {"path": path}, whole, run_grants=[])
+    assert (verdict.decision, verdict.reason_code) == (ASK, "protected_path")
+    assert whole.write_verdict([path]) == "protected_path"
+
+
+@pytest.mark.parametrize(
+    ("path", "pattern", "file_rule", "tree_rule"),
     [
-        ("tests", "tests/**", True),
-        ("tests/unit", "tests/**", True),
-        ("tests", "tests/unit/**", True),
-        ("tests/unit", "tests/unit/**", True),
-        ("tests/other", "tests/unit/**", False),
-        ("tests2", "tests/**", False),
-        ("src", "tests/**", False),
-        ("tests", "**/secrets.*", True),
-        ("tests/unit", "**/secrets.*", True),
-        ("src/a.py", "**/secrets.*", True),
-        ("tests", "*.lock", True),
-        ("tests/unit", "*.lock", True),
-        ("x", "?", True),
-        ("x", "[abc]/y", True),
-        ("src", "src/checks.py", True),
-        ("src/checks.py/x", "src/checks.py", True),
-        ("src/a.py", "src/checks.py", False),
-        ("src/checks.py.bak", "src/checks.py", False),
-        ("src/a", "src/*.lock", True),
-        ("docs/a", "src/*.lock", False),
+        ("tests", "tests/**", False, True),
+        ("tests/unit", "tests/**", True, True),
+        ("tests", "tests/unit/**", False, True),
+        ("tests/unit", "tests/unit/**", False, True),
+        ("tests/other", "tests/unit/**", False, False),
+        ("tests2", "tests/**", False, False),
+        ("src", "tests/**", False, False),
+        ("tests", "**/secrets.*", False, True),
+        ("src/main.py", "**/secrets.*", False, True),
+        ("secrets.yml", "**/secrets.*", True, True),
+        ("tests", "*.lock", False, True),
+        ("x", "[abc]/y", False, True),
+        ("src", "src/checks.py", False, True),
+        ("src/checks.py", "src/checks.py", True, True),
+        ("src/checks.py/x", "src/checks.py", True, True),
+        ("src/a.py", "src/checks.py", False, False),
+        ("src/checks.py.bak", "src/checks.py", False, False),
+        ("src", "src/*.lock", False, True),
+        ("src/a", "src/*.lock", False, True),
+        ("docs/a", "src/*.lock", False, False),
+        ("src/x", "src/**/x", True, True),
     ],
 )
-def test_a_claim_is_protected_when_it_may_touch_anything_a_protected_pattern_covers(
-    path, pattern, protected
-):
-    assert actions.path_protected(path, [pattern]) is protected
+def test_the_file_rule_and_the_tree_rule(path, pattern, file_rule, tree_rule):
+    assert actions.file_protected(path, [pattern]) is file_rule
+    assert actions.tree_protected(path, [pattern]) is tree_rule
     whole = _mandate(scope=ResourceScope(file_globs=("**",), protected_paths=(pattern,)))
-    # One rule for a host's file delta and for the policy.
-    assert whole.write_verdict([path]) == ("protected_path" if protected else None)
-    verdict = evaluate(
+    # A file delta (write_verdict) follows the file rule; a staged tree follows the tree rule.
+    assert whole.write_verdict([path]) == ("protected_path" if file_rule else None)
+    staged = evaluate(
         _get("stage_files"), {"paths": [path]}, whole, run_grants=contracts.GRANTABLE_TOOLS
     )
-    assert verdict.reason_code == ("protected_path" if protected else "admitted")
+    assert staged.reason_code == ("protected_path" if tree_rule else "admitted")
 
 
-def test_the_directory_rule_never_widens_scope():
+def test_staging_asks_where_a_directory_could_reach_something_protected():
+    def staged(paths, scope):
+        verdict = evaluate(
+            _get("stage_files"), {"paths": paths}, _mandate(scope=scope), run_grants=["code_read"]
+        )
+        return verdict.decision, verdict.reason_code
+
+    whole = ResourceScope(file_globs=("**",), protected_paths=("tests/**",))
+    assert staged(["tests"], whole) == (ASK, "protected_path")
+    locks = ResourceScope(file_globs=("src/**",), protected_paths=("src/*.lock",))
+    assert staged(["src"], locks) == (ASK, "protected_path")
+    # src/main.py may itself be a directory holding .env: a tree claim cannot rule it out.
+    env = ResourceScope(file_globs=("src/**",), protected_paths=("**/.env*",))
+    assert staged(["src/main.py"], env) == (ASK, "protected_path")
+    # "." is not a canonical path at all: refused, not asked.
+    assert staged(["."], whole) == (REFUSE, "invalid_arguments")
+    # Provably disjoint from every protected pattern and wholly inside src/**: admitted.
+    assert (
+        staged(["src"], ResourceScope(file_globs=("src/**",), protected_paths=("tests/**",)))[0]
+        == AUTO
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "globs", "in_scope"),
+    [
+        ("src", ("src/**",), True),
+        ("src/pkg", ("src/**",), True),
+        ("src/pkg", ("src/*",), True),
+        ("anything", ("**",), True),
+        ("tests", ("tests/**",), True),
+        ("docs", ("src/**",), False),
+        ("src", ("src/*.py",), False),
+        ("src/pkg", ("src/**/*.py",), False),
+        ("src", ("src",), False),
+        ("srcx", ("src/**",), False),
+    ],
+)
+def test_a_tree_is_in_scope_only_where_everything_beneath_it_is(path, globs, in_scope):
+    assert actions.tree_in_scope(path, globs) is in_scope
+    scope = ResourceScope(file_globs=globs)
+    verdict = evaluate(
+        _get("stage_files"), {"paths": [path]}, _mandate(scope=scope), run_grants=["code_read"]
+    )
+    assert verdict.reason_code == ("admitted" if in_scope else "out_of_scope")
+
+
+def test_neither_rule_widens_file_scope():
     scoped = _mandate(scope=ResourceScope(file_globs=("tests/**",)))
     assert scoped.write_verdict(["tests"]) == "out_of_scope"
     assert scoped.write_verdict(["tests/a.py"]) is None
-    assert actions.path_protected("tests", []) is False
+    assert actions.file_protected("tests", []) is False
+    assert actions.tree_protected("tests", []) is False
+    # A protected "**/" may match no directory; a scope "**/" may not (scope is never widened).
+    assert actions.file_protected("a.py", ["**/*.py"]) is True
+    assert actions.path_matches("a.py", ["**/*.py"]) is False
+
+
+def test_the_writes_kind_is_satisfied_by_files_or_trees():
+    assert not ResourceClaims(trees=("src",)).lacks({"writes"})
+    assert not ResourceClaims(writes=("src/a.py",)).lacks({"writes"})
+    assert ResourceClaims().lacks({"writes"})
+    assert actions.tree_claims({"paths": ["src", "docs"]}) == ResourceClaims(trees=("src", "docs"))
+    assert actions.tree_claims({}) == ResourceClaims()
+    with pytest.raises(actions.ClaimError):
+        actions.tree_claims({"paths": ["src", 3]})
+
+
+def test_host_resolved_trees_follow_the_tree_rule_and_are_part_of_the_digest():
+    patch = _get("apply_patch_sandbox")
+    whole = _mandate(scope=ResourceScope(file_globs=("**",), protected_paths=("tests/**",)))
+
+    def resolve(claims):
+        return evaluate(
+            patch,
+            {"proposal_step_id": "p1"},
+            whole,
+            run_grants=contracts.GRANTABLE_TOOLS,
+            resolved_claims=claims,
+        )
+
+    assert resolve(ResourceClaims(writes=("tests",))).decision == AUTO  # a file named tests
+    assert resolve(ResourceClaims(trees=("tests",))).reason_code == "protected_path"
+    assert (
+        resolve(ResourceClaims(writes=("src",))).action_digest
+        != resolve(ResourceClaims(trees=("src",))).action_digest
+    )

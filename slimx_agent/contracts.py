@@ -54,6 +54,7 @@ from slimx_agent.actions import (
     path_claims,
     run_command_arguments_error,
     run_command_profile,
+    tree_claims,
 )
 
 # --------------------------------------------------------------------------- grants
@@ -345,7 +346,7 @@ _BUILTIN: tuple[ActionDescriptor, ...] = (
     # Bundles the diff as an artifact: a draft write, L2 (plan tier auto-safe).
     _d("package_patch", "Package patch", "code_build", WRITE, _L2, _MANUAL, _A, "code_write"),
     # Copies repository files into the run's working copy: a draft write, L2 (plan tier
-    # auto-safe).
+    # auto-safe). A staged path may be a whole directory, so its claims are trees.
     ActionDescriptor(
         name="stage_files",
         label="Stage files",
@@ -356,7 +357,7 @@ _BUILTIN: tuple[ActionDescriptor, ...] = (
         plan_tier=_A,
         grant="code_read",
         arguments_schema=_STAGE_FILES_SCHEMA,
-        claims=path_claims,
+        claims=tree_claims,
         claim_kinds=frozenset({CLAIM_WRITES}),
     ),
     _d("review_patch", "Review patch", "code_build", MODEL, _L0, _SAFE, _A, "code_read"),

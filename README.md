@@ -101,10 +101,13 @@ ceiling to match the other.
     canonical form: scope is checked against the very string the handler receives, never a
     rewritten one (`actions.path_problem`). It asks whenever an action's claims cannot be
     established — arguments not visible, a required claim kind missing, or an indirect write the
-    host cannot resolve — and whenever a claimed path may touch anything a protected pattern
-    covers, directories above it included (`actions.path_protected`). Scope fails closed: the
-    host states it, and an omitted or empty scope puts nothing in scope, so every write and
-    command asks. The limits hosts must honour (literal, case-sensitive matching among them) are
+    host cannot resolve — and whenever a write is out of scope or protected by the rule of its
+    kind: a **file** claim (`write_file`) only when a protected pattern matches it
+    (`actions.file_protected`), a **tree** claim that may be a directory (`stage_files`)
+    whenever a protected pattern could match anything beneath it, and in scope only under `**`
+    or a literal `dir/**` (`actions.tree_protected`, `actions.tree_in_scope`). Scope fails
+    closed: the host states it, and an omitted or empty scope puts nothing in scope, so every
+    write and command asks. The limits hosts must honour (literal, case-sensitive matching among them) are
     listed in [`docs/service-contract.md`](docs/service-contract.md).
   - Legacy runs with `approval_policy` null consult only the planner flag in plan mode; hosts
     must hard-gate them at their own dispatch boundary. In objective mode a null policy caps the

@@ -189,7 +189,7 @@ service holds no model credentials. Every callback below carries the lease heade
 | `GET /runs/{run}/progress` | — | `{workspace_digest, failing_checks?: [string], phase?: string, evidence?: string}` |
 | `GET /runs/{run}/usage` | — | `{tokens: integer or null, cost: number or null}`; read only when a token or cost budget is set |
 | `POST /runs/{run}/finish` | `{decision_id}` | `{accepted: boolean, reason?: string}` |
-| `GET /runs/{run}/steps/{step}/claims` | — | For an indirect write (`apply_patch_sandbox`): `{writes?, commands?, destinations?}` (arrays of strings), or `null` when the host cannot tell — the action is then asked about. Read again before every dispatch; the answer is part of the action digest |
+| `GET /runs/{run}/steps/{step}/claims` | — | For an indirect write (`apply_patch_sandbox`): `{files?, trees?, writes?, commands?, destinations?}` (arrays of strings), or `null` when the host cannot tell — the action is then asked about. `files` are file claims, `trees` tree claims (below); `writes` does not say which, so its paths are read as trees. Read again before every dispatch; the answer is part of the action digest |
 | `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class, mandate_digest, action_digest}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else pauses the run with `host_error`. The host binds its receipt to both digests and refuses one that no longer matches its current mandate or action |
 | `POST /runs/{run}/steps/{step}/retry` | `{reason_code: "outcome_unknown"}` | The step snapshot, back to `pending` under a new retry generation |
 
@@ -254,16 +254,33 @@ the matcher, as they are to POSIX. A path that `path`, `paths` or `new_files` na
 other shape (a non-string entry, say) refuses the action; nothing is dropped, and a descriptor
 that claims from its arguments must close its schema (`additionalProperties: false`).
 
-**One write rule** (`Mandate.write_verdict` and the policy alike). The engine cannot tell a
-claimed file from a claimed directory, so a claim counts as both. A claimed path is protected
-(`protected_path`) when it matches a protected pattern, or when its segments agree with the
-pattern's **literal prefix** (the segments before the first one holding `*`, `?` or `[`) as far
-as both go and either the pattern has a glob after that prefix or the lengths differ: `tests`
-and `tests/unit` under `tests/unit/**`, `src` under `src/checks.py`, `src/a` under
-`src/*.lock`. A pattern with a glob in its first segment (`**/secrets.*`, `*.lock`) cannot be
-proven disjoint from any claim and protects every claim, so protected patterns should start
-with a literal directory. Otherwise a claim is in scope only when it matches a `file_globs`
-pattern; the directory rule never widens scope.
+**Two kinds of write claim.** The descriptor (or, for an indirect write, the host) says which
+kind each written path is, and each kind has one rule, used by the policy and by
+`Mandate.write_verdict` alike.
+
+- A **file** claim names the path that changes: what `write_file` names (`path`, `new_files`),
+  `files` in a `/claims` answer, and the observed file delta a host passes to
+  `Mandate.write_verdict`. It is protected (`protected_path`) when it matches a protected
+  pattern, or lies below a fully literal protected path (`src/checks.py/x` under
+  `src/checks.py`). Nothing else: `src/main.py` is not protected by `**/.env*`, `*.lock` or
+  `src/*.lock`. It is in scope when it matches a `file_globs` pattern.
+- A **tree** claim names a path that may be a directory whose contents change: what
+  `stage_files` stages, `trees` (and the kind-less `writes`) in a `/claims` answer. It is
+  protected when a protected pattern could match it or anything beneath it: it matches the
+  pattern, or its segments agree with the pattern's **literal prefix** (the segments before the
+  first one holding `*`, `?` or `[`) as far as both go and either a glob follows the prefix or
+  the lengths differ (`tests` under `tests/**`, `src` under `src/*.lock`). A pattern with a glob
+  in its first segment (`**/.env*`, `*.lock`) may match something beneath any directory, so it
+  protects every tree claim (`stage_files ["src/main.py"]` asks under `**/.env*`: the path may
+  be a directory holding `.env`). A tree is in scope only when a `file_globs` pattern provably
+  covers everything beneath it: `**` (only `*`s), or a literal directory followed by `/` and
+  only `*`s (`src/**`, `src/*`) when the tree is that directory or lies below it. Any other tree
+  claim asks `out_of_scope`.
+
+In protected patterns a `**/` segment may also match no directory (`**/.env*` protects `.env`);
+`file_globs` keep plain matching, so neither rule ever widens scope. A `run_command` `cwd` is
+where the command runs, not a claim: the command's writes are judged by the host's observed file
+delta through `Mandate.write_verdict` (the file rule).
 
 **Limits hosts must honour.**
 

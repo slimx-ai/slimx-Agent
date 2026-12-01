@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from slimx_agent import contracts
-from slimx_agent.actions import EffectLevel, Idempotency, action_digest
+from slimx_agent.actions import EffectLevel, Idempotency, ResourceClaims, action_digest
 from slimx_agent.host_client import PROTOCOL_HEADER, HostClient, HostProtocolError
 from slimx_agent.http_objective import RemoteDecider, RemoteObjectiveHost
 from slimx_agent.http_store import HttpRunStore, RunSnapshot, StepSnapshot
@@ -353,7 +353,10 @@ def test_a_host_mandate_that_omits_scope_asks_for_every_write_and_command(
     assert asked["payload_json"]["reason_code"] == code
 
 
-@pytest.mark.parametrize("claims", [{"writes": "a"}, {"commands": [1]}, {"destinations": None}])
+@pytest.mark.parametrize(
+    "claims",
+    [{"writes": "a"}, {"files": [1]}, {"trees": "x"}, {"commands": [1]}, {"destinations": None}],
+)
 def test_malformed_claims_are_a_protocol_error(claims):
     host = _objective_host()
     host.add_step("r1", "a1", "apply_patch_sandbox", arguments={})
@@ -368,9 +371,42 @@ def test_unresolvable_claims_are_none():
     host.add_step("r1", "a1", "apply_patch_sandbox", arguments={})
     remote, run = _remote(host)
     assert remote.resolve_claims(run, StepSnapshot.from_wire(host.steps["a1"])) is None
+    host.claims["a1"] = {"files": ["src/a.py"], "trees": ["src/gen"]}
+    resolved = remote.resolve_claims(run, StepSnapshot.from_wire(host.steps["a1"]))
+    assert resolved == ResourceClaims(writes=("src/a.py",), trees=("src/gen",))
+    # "writes" does not say which kind its paths are: read as trees (fail closed).
     host.claims["a1"] = {"writes": ["src/a.py"]}
     resolved = remote.resolve_claims(run, StepSnapshot.from_wire(host.steps["a1"]))
-    assert resolved is not None and resolved.writes == ("src/a.py",)
+    assert resolved == ResourceClaims(trees=("src/a.py",))
+
+
+def test_a_staged_file_marked_as_a_file_is_admitted_beside_a_protected_glob():
+    host = _objective_host()
+    host.mandate_wire = Mandate(
+        brief_digest="sha256:brief",
+        actor="member-1",
+        auto_level=EffectLevel.L2,
+        grants=frozenset({"code_write"}),
+        scope=ResourceScope(file_globs=("src/**",), protected_paths=("**/.env*",)),
+    ).to_wire()
+    host.decisions = [
+        {"kind": "act", "decision_id": "d1", "actions": [_action("a1", "apply_patch_sandbox", {})]},
+        {"kind": "finish", "decision_id": "d2"},
+    ]
+    host.claims["a1"] = {"files": ["src/main.py"]}
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.json()["status"] == "completed"
+    # The same path with its kind unstated is a tree: a directory could hold a .env file.
+    host2 = _objective_host()
+    host2.mandate_wire = host.mandate_wire
+    host2.decisions = [
+        {"kind": "act", "decision_id": "d1", "actions": [_action("a1", "apply_patch_sandbox", {})]}
+    ]
+    host2.claims["a1"] = {"writes": ["src/main.py"]}
+    response2 = _service(host2).post("/agent/runs/r1/execute", json=execution_body())
+    assert response2.json()["status"] == "awaiting_approval"
+    asked = [e for e in host2.events["r1"] if e["type"] == contracts.MANDATE_ASKED][-1]
+    assert asked["payload_json"]["reason_code"] == "protected_path"
 
 
 def test_a_host_mandate_error_other_than_a_missing_route_propagates():

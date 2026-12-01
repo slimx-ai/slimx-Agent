@@ -24,7 +24,9 @@ The **policy** gives every proposed action exactly one verdict, checked in this 
 - ``ask`` — park the exact action for a member: L3 or above (always); claims that cannot be
   established (arguments not visible, a required kind of claim missing, an indirect write the
   host could not resolve, a derived level above the declared one); a write outside the scope
-  or to a protected path; a claimed command or destination outside the scope; a per-use read
+  or to a protected path, by the rule of its kind (a file, or a tree that may be a directory:
+  see :class:`~slimx_agent.actions.ResourceClaims`); a claimed command or destination outside
+  the scope; a per-use read
   without consent at its derived level; no automatic level; a level above the effective
   automatic level; a review mark the effective mandate honors;
 - ``auto`` — everything else: admitted under the member's recorded delegated authority.
@@ -56,9 +58,11 @@ from slimx_agent.actions import (
     ResourceClaims,
     action_digest,
     command_allowed,
+    file_protected,
     path_matches,
     path_problem,
-    path_protected,
+    tree_in_scope,
+    tree_protected,
 )
 
 # Verdicts.
@@ -137,10 +141,13 @@ class ResourceScope:
 
     ``sandbox`` is the host's identity for the run's working copy (the host checks it; the engine
     carries it in the digest). ``file_globs`` are the sandbox-relative paths writes may touch
-    (``*`` and ``**`` both cross ``/``). ``protected_paths`` always ask, even inside the globs
-    (checks, tests, their configuration). ``allowed_commands`` are argv prefixes, or ``"*"`` for
-    any command in the host's attested isolated runner. ``destinations`` are the off-machine
-    destinations admitted without asking.
+    (``*`` and ``**`` both cross ``/``); a tree claim is in scope only under a glob that covers
+    everything beneath it (``**``, or a literal directory followed by ``/**``). Writes that
+    ``protected_paths`` cover always ask, even inside the globs (checks, tests, their
+    configuration); there a ``**/`` segment may also match no directory, and a tree claim asks
+    whenever a protected pattern could reach anything beneath it. ``allowed_commands`` are argv
+    prefixes, or ``"*"`` for any command in the host's attested isolated runner.
+    ``destinations`` are the off-machine destinations admitted without asking.
 
     Every field defaults to empty, and empty means nothing: ``ResourceScope()`` admits no write,
     no command and no destination without asking. There is no implicit ``"**"``. Globs and
@@ -336,10 +343,11 @@ class Mandate:
         )
 
     def write_verdict(self, paths: Iterable[str]) -> str | None:
-        """The ask reason for writing ``paths`` under this mandate, or ``None`` when all are in
-        scope. Hosts apply a command's file delta through this same rule; a path that is not in
-        its exact canonical form is never in scope."""
-        return _write_reason(tuple(paths), self.scope)
+        """The ask reason for writing the **files** ``paths`` under this mandate, or ``None`` when
+        all are in scope: the policy's file rule, which hosts apply to a command's observed file
+        delta (a ``run_command`` with ``apply``; its ``cwd`` names where it runs and is not a
+        claim). A path that is not in its exact canonical form is never in scope."""
+        return _file_reason(paths, self.scope)
 
 
 _MANDATE_FIELDS = frozenset(
@@ -490,9 +498,9 @@ def _evaluate(
         problem = str(exc)
         profile = ActionProfile(descriptor.level, Idempotency.MANUAL, established=False)
     if problem is None and arguments is not None:
-        # The files the arguments name are checked as the exact strings the handler receives:
+        # The paths the arguments name are checked as the exact strings the handler receives:
         # a spelling that is not canonical is refused, never rewritten.
-        problem = _paths_problem(profile.claims.writes)
+        problem = _paths_problem((*profile.claims.writes, *profile.claims.trees))
 
     def verdict(decision: str, code: str) -> Verdict:
         return Verdict(
@@ -518,7 +526,7 @@ def _evaluate(
         established = resolved_claims is not None and not resolved_claims.lacks(
             descriptor.claim_kinds
         )
-        if _paths_problem(claims.writes) is not None:
+        if _paths_problem((*claims.writes, *claims.trees)) is not None:
             return verdict(REFUSE, REASON_INVALID_CLAIMS)
     if profile.level >= EffectLevel.L3:
         return verdict(ASK, REASON_HARD_GATE)
@@ -544,7 +552,7 @@ def _evaluate(
 
 
 def _scope_reason(claims: ResourceClaims, scope: ResourceScope) -> str | None:
-    reason = _write_reason(claims.writes, scope)
+    reason = _file_reason(claims.writes, scope) or _tree_reason(claims.trees, scope)
     if reason is not None:
         return reason
     if any(not command_allowed(command, scope.allowed_commands) for command in claims.commands):
@@ -563,18 +571,32 @@ def _paths_problem(paths: Iterable[object]) -> str | None:
     return None
 
 
-def _write_reason(paths: tuple[str, ...], scope: ResourceScope) -> str | None:
-    """The one write rule, for the policy and :meth:`Mandate.write_verdict` alike: a spelling
-    that is not canonical is never in scope; a path that may touch anything a protected pattern
-    covers (:func:`~slimx_agent.actions.path_protected`, directories above it included) asks
-    ``protected_path``; otherwise a path is in scope only when it matches a ``file_globs``
-    pattern."""
+def _file_reason(paths: Iterable[str], scope: ResourceScope) -> str | None:
+    """The file rule, for the policy and :meth:`Mandate.write_verdict` alike: a spelling that is
+    not canonical is never in scope; a file a protected pattern covers asks ``protected_path``
+    (:func:`~slimx_agent.actions.file_protected`); otherwise a file is in scope only when it
+    matches a ``file_globs`` pattern."""
     for path in paths:
         if path_problem(path) is not None:
             return REASON_OUT_OF_SCOPE
-        if path_protected(path, scope.protected_paths):
+        if file_protected(path, scope.protected_paths):
             return REASON_PROTECTED_PATH
         if not path_matches(path, scope.file_globs):
+            return REASON_OUT_OF_SCOPE
+    return None
+
+
+def _tree_reason(paths: Iterable[str], scope: ResourceScope) -> str | None:
+    """The tree rule: a tree a protected pattern could reach at or beneath it asks
+    ``protected_path`` (:func:`~slimx_agent.actions.tree_protected`, failing closed); otherwise a
+    tree is in scope only when a ``file_globs`` pattern provably covers everything beneath it
+    (:func:`~slimx_agent.actions.tree_in_scope`)."""
+    for path in paths:
+        if path_problem(path) is not None:
+            return REASON_OUT_OF_SCOPE
+        if tree_protected(path, scope.protected_paths):
+            return REASON_PROTECTED_PATH
+        if not tree_in_scope(path, scope.file_globs):
             return REASON_OUT_OF_SCOPE
     return None
 

@@ -64,12 +64,18 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   never dropped, and a descriptor that claims from its arguments must close its schema
   (`additionalProperties: false`) to be registered; L3 and above ask; claims that cannot be
   established (arguments not visible, a required claim kind missing from an extractor's or a
-  profile function's claims, an indirect write the host cannot resolve) ask; writes outside the
-  globs ask, and so do writes that may touch anything a protected pattern covers — the claim
-  matches it, or (a claim may name a directory) agrees with the pattern's literal prefix as far
-  as both go where a glob follows the prefix or the lengths differ, so `tests` is protected by
-  `tests/**` and every claim by a pattern that starts with a glob; claimed commands or
-  destinations outside the scope ask; a per-use read asks
+  profile function's claims, an indirect write the host cannot resolve) ask; a write outside the
+  scope or touching something protected asks, by the rule of its kind, which the descriptor
+  (or the host) states: a **file** claim (`ResourceClaims.writes`: `write_file`, a host's
+  `files`, a command's file delta through `Mandate.write_verdict`) is protected when it matches
+  a protected pattern or lies below a fully literal protected path, and is in scope when it
+  matches a glob, so `src/main.py` stays automatic beside `**/.env*` or `*.lock`; a **tree**
+  claim (`ResourceClaims.trees`: `stage_files`, a host's `trees` or kind-less `writes`) may be a
+  directory, so it is protected when a protected pattern could match it or anything beneath it
+  (it agrees with the pattern's literal prefix as far as both go where a glob follows or the
+  lengths differ; a pattern starting with a glob protects every tree), and is in scope only
+  under `**` or a literal `dir/**`; a protected `**/` may match no directory, while scope is
+  never widened; claimed commands or destinations outside the scope ask; a per-use read asks
   without consent at its fixed L1; above the effective automatic level asks. Every verdict carries
   the effective mandate's digest and the action's digest, which for an indirect write covers the
   claims the host resolved.
@@ -198,8 +204,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   before it claims a path. `*`, `?`, `[`, `~`, a leading `-` and `:(...)` are legal in a
   canonical path, so handlers use no shell and no git pathspec magic and pass `--` before
   paths. Reads are not path-checked, and bidirectional-control and zero-width characters are
-  not refused. Give protected patterns a literal first directory: one that starts with a glob
-  protects every claim.
+  not refused. A pattern that starts with a glob protects every tree claim (a staged directory
+  could hold a match), never an unrelated file. Mark the paths a `/claims` answer resolves as
+  `files` or `trees`: kind-less `writes` are read as trees.
 - An action superseded by guidance stays closed: a host must not re-open it by writing a status
   on it (the engine refuses it with `superseded`). A `prepared: true` skip leaves a prepared
   effect for the host to discard.
