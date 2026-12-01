@@ -355,8 +355,10 @@ def test_unseen_run_command_arguments_are_its_unestablished_ceiling():
         ({"argv": ["a"], "wall_seconds": True}, "must be integer"),
         ({"argv": ["a"], "sudo": True}, "not an accepted argument"),
         ({"argv": ["a\x00b"]}, "NUL"),
-        ({"argv": ["a"], "cwd": "/"}, "inside the sandbox"),
-        ({"argv": ["a"], "cwd": "../../.."}, "inside the sandbox"),
+        ({"argv": ["a"], "cwd": "/"}, "relative to the sandbox"),
+        ({"argv": ["a"], "cwd": "../../.."}, "'..' segment"),
+        ({"argv": ["a"], "cwd": "src/"}, "end with '/'"),
+        ({"argv": ["a"], "cwd": " src"}, "whitespace"),
         ({"argv": ["a"], "env": {"LD PRELOAD": "x"}}, "variable names"),
         ({"argv": ["a"], "env": {"A": 1}}, "variable names"),
         (["argv"], "must be object"),
@@ -375,22 +377,123 @@ def test_run_command_accepts_a_working_directory_and_plain_environment():
     )
 
 
-@pytest.mark.parametrize(
-    ("path", "normal"),
-    [
-        ("src/a.py", "src/a.py"),
-        ("./src//a.py", "src/a.py"),
-        ("/etc/passwd", None),
-        ("../x", None),
-        ("a/../../x", None),
-        ("", None),
-        ("a\x00b", None),
-        ("src\\a.py", "src/a.py"),
-        (3, None),
-    ],
-)
-def test_paths_are_normalized_inside_the_sandbox(path, normal):
-    assert actions.normalized_path(path) == normal
+# Spellings a filesystem, a shell or a normalizer could read as another file than the string the
+# matcher sees: every one is refused, never rewritten.
+NON_CANONICAL_PATHS = [
+    " src/secret",
+    "src/secret ",
+    "\tsrc/a.py",
+    "src/a.py\n",
+    " src/a.py",
+    "src/a.py　",
+    "src\\a.py",
+    "src\\..\\secret",
+    "/etc/passwd",
+    "/src/a.py",
+    "./src/a.py",
+    "src/./a.py",
+    "src/../secret",
+    "a/../../x",
+    "../x",
+    "..",
+    ".",
+    "src//a.py",
+    "src/",
+    "",
+    "a\x00b",
+    "a\x1bb",
+    "a\x7fb",
+    "a\x85b",
+]
+# Canonical spellings, matched as exact strings. Unicode look-alikes of "/" and "." are ordinary
+# characters to the matcher and to POSIX, so they need no rule of their own.
+CANONICAL_PATHS = [
+    "src/a.py",
+    "README.md",
+    "src/ a.py",
+    "a b/c.py",
+    "src/.hidden",
+    "src/a..py",
+    "...",
+    "src／secret",
+    "src∕secret",
+    "․․/x",
+]
+
+
+@pytest.mark.parametrize("path", NON_CANONICAL_PATHS)
+def test_a_path_spelling_that_is_not_canonical_is_refused(path):
+    assert actions.path_problem(path) is not None
+    assert actions.path_problem(path, pattern=True) is not None
+
+
+@pytest.mark.parametrize("path", [3, None, b"src/a.py"])
+def test_a_path_must_be_a_string(path):
+    assert actions.path_problem(path) == "a path must be a non-empty string"
+
+
+@pytest.mark.parametrize("path", CANONICAL_PATHS)
+def test_a_canonical_path_is_accepted_as_it_is(path):
+    assert actions.path_problem(path) is None
+
+
+_PATH_TAKING = [
+    ("write_file", lambda p: {"path": p}),
+    ("write_file", lambda p: {"path": "src/a.py", "new_files": [p]}),
+    ("stage_files", lambda p: {"paths": ["src/a.py", p]}),
+    ("run_command", lambda p: {"argv": ["pytest"], "cwd": p}),
+]
+
+
+@pytest.mark.parametrize("path", [p for p in NON_CANONICAL_PATHS if p not in ("", ".")])
+@pytest.mark.parametrize(("name", "build"), _PATH_TAKING)
+def test_every_argument_that_names_a_path_refuses_a_non_canonical_spelling(name, build, path):
+    whole = _mandate(scope=ResourceScope(file_globs=("**",), allowed_commands=("*",)))
+    verdict = evaluate(_get(name), build(path), whole, run_grants=contracts.GRANTABLE_TOOLS)
+    assert (verdict.decision, verdict.reason_code) == (REFUSE, "invalid_arguments")
+
+
+def test_cwd_may_name_the_sandbox_root():
+    whole = _mandate(scope=ResourceScope(file_globs=("**",), allowed_commands=("*",)))
+    arguments = {"argv": ["pytest"], "cwd": "."}
+    verdict = evaluate(_get("run_command"), arguments, whole, run_grants=contracts.GRANTABLE_TOOLS)
+    assert verdict.decision == AUTO
+
+
+@pytest.mark.parametrize("path", NON_CANONICAL_PATHS)
+def test_host_resolved_claims_naming_a_non_canonical_path_are_refused(path):
+    whole = _mandate(scope=ResourceScope(file_globs=("**",)))
+    verdict = evaluate(
+        _get("apply_patch_sandbox"),
+        {"proposal_step_id": "p1"},
+        whole,
+        run_grants=contracts.GRANTABLE_TOOLS,
+        resolved_claims=ResourceClaims(writes=("src/a.py", path)),
+    )
+    assert (verdict.decision, verdict.reason_code) == (REFUSE, "invalid_claims")
+    assert "exact" in verdict.reason
+
+
+@pytest.mark.parametrize("path", NON_CANONICAL_PATHS)
+def test_a_file_delta_with_a_non_canonical_path_is_never_in_scope(path):
+    whole = _mandate(scope=ResourceScope(file_globs=("**",)))
+    assert whole.write_verdict(["src/a.py", path]) == "out_of_scope"
+
+
+@pytest.mark.parametrize("pattern", ["./tests/**", "/src/**", "src\\**", " src/**", "src/", ""])
+def test_scope_patterns_must_be_canonical_or_a_protected_path_could_protect_nothing(pattern):
+    with pytest.raises(MandateInvalid, match="scope pattern"):
+        ResourceScope(protected_paths=(pattern,))
+    with pytest.raises(MandateInvalid, match="scope pattern"):
+        ResourceScope(file_globs=(pattern,))
+
+
+def test_unicode_look_alikes_are_ordinary_characters_matched_exactly():
+    scoped = _mandate(scope=ResourceScope(file_globs=("src/**",)))
+    for look_alike in ("src／secret", "src∕secret"):
+        # A root-level file whose name contains a look-alike: outside src/**, so it asks.
+        verdict = evaluate(_get("write_file"), {"path": look_alike}, scoped, run_grants=[])
+        assert verdict.reason_code == "out_of_scope"
 
 
 @pytest.mark.parametrize(
@@ -447,7 +550,6 @@ def test_an_in_scope_write_at_the_automatic_level_is_admitted_with_both_digests(
         ("write_file", {"path": "src/checks.py"}, "protected_path"),
         ("write_file", {"path": "src/a.py", "new_files": ["tests/x.py"]}, "protected_path"),
         ("write_file", {"path": "docs/x.md"}, "out_of_scope"),
-        ("write_file", {"path": "../escape"}, "out_of_scope"),
         ("write_file", None, "claims_unestablished"),
         ("stage_files", {"paths": ["tests/t.py"]}, "protected_path"),
         ("stage_files", None, "claims_unestablished"),
@@ -666,12 +768,14 @@ def test_plan_classification_ignores_arguments_and_effect_levels():
 
 # --------------------------------------------------------------------------- the oracle
 
+# name -> (claimed writes, in scope, every path canonical)
 _WRITES = {
-    "none": ((), True),
-    "in": (("src/a.py",), True),
-    "out": (("docs/a.md",), False),
-    "protected": (("src/checks.py",), False),
-    "escape": (("../x",), False),
+    "none": ((), True, True),
+    "in": (("src/a.py",), True, True),
+    "out": (("docs/a.md",), False, True),
+    "protected": (("src/checks.py",), False, True),
+    "escape": (("../x",), False, False),
+    "spaced": ((" src/a.py",), False, False),
 }
 _COMMANDS = {
     "none": ((), True),
@@ -696,13 +800,25 @@ _POLICY_MARKS = {
 
 
 def _oracle(
-    level, auto_level, policy, grant_held, per_use, consented, mark, honor, visibility, in_scope
+    level,
+    auto_level,
+    policy,
+    grant_held,
+    per_use,
+    consented,
+    mark,
+    honor,
+    visibility,
+    in_scope,
+    canonical,
 ):
     """The policy as specified, written independently of mandate.evaluate."""
     if not grant_held:
         return REFUSE
     if visibility == "invalid":
         return REFUSE  # visible arguments that do not match: refused before any ask
+    if visibility == "visible" and not canonical:
+        return REFUSE  # a file named in a form other than its exact canonical one
     if level >= 3:
         return ASK
     if visibility != "visible":
@@ -756,6 +872,7 @@ def test_the_policy_matches_an_independent_oracle_over_the_whole_space():
             writes=_WRITES[w][0], commands=_COMMANDS[c][0], destinations=_DESTINATIONS[d][0]
         )
         in_scope = _WRITES[w][1] and _COMMANDS[c][1] and _DESTINATIONS[d][1]
+        canonical = _WRITES[w][2]
         for level, per_use in [(L0, False), (L1, False), (L1, True), (L2, False), (L3, False)]:
             descriptor = ActionDescriptor(
                 "probe",
@@ -792,6 +909,7 @@ def test_the_policy_matches_an_independent_oracle_over_the_whole_space():
                         honor,
                         visibility,
                         in_scope,
+                        canonical,
                     )
                     cases += 1
                     if verdict.decision != expected:

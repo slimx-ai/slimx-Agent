@@ -17,7 +17,9 @@ policy can evaluate without trusting the model that proposed it:
   **reason**, carried explicitly so plan mode never moves when an effect level is corrected.
 
 Fail closed: arguments that do not match the declared schema are refused, for every descriptor
-and whatever a member approved. When a descriptor declares claims and they cannot be established
+and whatever a member approved, and so is a claimed file path that is not in its one exact,
+canonical form (:func:`path_problem`): scope is checked against the very string the handler
+receives, never a rewritten one. When a descriptor declares claims and they cannot be established
 (arguments not visible, a required kind of claim missing, the host unable to resolve an indirect
 write), the action asks a member; it is never admitted automatically.
 
@@ -32,7 +34,6 @@ import fnmatch
 import hashlib
 import json
 import math
-import posixpath
 import re
 import shlex
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -517,21 +518,38 @@ def action_digest(
 # --------------------------------------------------------------------------- scope matching
 
 
-def normalized_path(path: object) -> str | None:
-    """A sandbox-relative POSIX path, or ``None`` when it is absolute, empty or escapes."""
-    if not isinstance(path, str) or not path.strip() or "\x00" in path:
-        return None
-    text = path.strip().replace("\\", "/")
-    if text.startswith("/"):
-        return None
-    normal = posixpath.normpath(text)
-    if normal == ".." or normal.startswith("../"):
-        return None
-    return normal
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def path_problem(path: object, *, pattern: bool = False) -> str | None:
+    """Why ``path`` is not one exact, canonical sandbox-relative path (or, with ``pattern``, a
+    scope glob), or ``None`` when it is.
+
+    Scope is checked against the exact string the handler or host receives, so nothing is ever
+    rewritten: a spelling that a filesystem, a shell or a normalizer could read as another path is
+    refused instead — whitespace at either end, a backslash, a leading ``/``, an empty, ``.`` or
+    ``..`` segment (which covers ``//`` and a trailing ``/``), NUL or any other control character.
+    Unicode look-alikes of ``/`` and ``.`` need no rule: the matcher and POSIX both treat them as
+    ordinary characters, so the string matched is the file touched."""
+    what = "a scope pattern" if pattern else "a path"
+    if not isinstance(path, str) or not path:
+        return f"{what} must be a non-empty string"
+    if _CONTROL_CHARACTERS.search(path):
+        return f"{what} must not contain NUL or control characters"
+    if path != path.strip():
+        return f"{what} must not start or end with whitespace"
+    if "\\" in path:
+        return f"{what} must separate segments with '/' only"
+    if path.startswith("/"):
+        return f"{what} must be relative to the sandbox"
+    if any(segment in ("", ".", "..") for segment in path.split("/")):
+        return f"{what} must not hold an empty, '.' or '..' segment or end with '/'"
+    return None
 
 
 def path_matches(path: str, patterns: Sequence[str]) -> bool:
-    """Whether a normalized path matches any glob (``*`` and ``**`` both cross ``/``)."""
+    """Whether a canonical path matches any glob (``*`` and ``**`` both cross ``/``), compared
+    as exact strings."""
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
 
 
@@ -635,7 +653,8 @@ def run_command_profile(arguments: ArgumentMap | None) -> ActionProfile:
 
 def run_command_arguments_error(arguments: ArgumentMap) -> str | None:
     """``run_command`` takes exactly one of ``argv`` or ``command``, a working directory inside
-    the sandbox, and an environment of plain string names and values.
+    the sandbox (``.`` for its root, otherwise one canonical path: :func:`path_problem`), and an
+    environment of plain string names and values.
 
     Environment policy has one owner: the host's runner contract, which refuses credential and
     loader names (such as ``LD_PRELOAD``). The engine derives the effect class
@@ -646,8 +665,10 @@ def run_command_arguments_error(arguments: ArgumentMap) -> str | None:
     if any("\x00" in str(part) for part in parts):
         return "arguments must not contain NUL bytes"
     cwd = arguments.get("cwd")
-    if cwd is not None and cwd != "." and normalized_path(cwd) is None:
-        return "arguments.cwd must be a path inside the sandbox"
+    if cwd is not None and cwd != ".":
+        problem = path_problem(cwd)
+        if problem is not None:
+            return f"arguments.cwd: {problem}"
     env = arguments.get("env")
     if env is not None and not all(
         isinstance(key, str)

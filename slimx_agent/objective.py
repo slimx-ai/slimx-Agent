@@ -53,6 +53,8 @@ PAUSE_HOST_ERROR: Final = "host_error"
 # An action's outcome was not observed and the engine may not retry it: the step stays
 # ``running`` and is never dispatched again by the engine until the host resolves it.
 PAUSE_OUTCOME_UNKNOWN: Final = "outcome_unknown"
+# The host accepted a finish while proposed actions had not run: the run is not completed.
+PAUSE_OPEN_ACTIONS: Final = "open_actions"
 
 
 class DriveConfigurationError(RuntimeError):
@@ -186,8 +188,10 @@ class Decision[StepT]:
 
     ``act`` carries the proposed actions, already persisted by the host as ``pending`` step rows
     in execution order; ``finish`` asks the host to verify and complete; ``blocked`` pauses the
-    run for a member. ``independent`` marks a batch whose actions could run in parallel: it is
-    recorded, but this release runs every batch one action at a time.
+    run for a member. Only ``act`` may carry actions: a ``finish`` or ``blocked`` decision with
+    actions is refused here (:func:`decision_problem`), on the wire, and again by the engine.
+    ``independent`` marks a batch whose actions could run in parallel: it is recorded, but this
+    release runs every batch one action at a time.
     """
 
     kind: str
@@ -196,6 +200,19 @@ class Decision[StepT]:
     reason: str = ""
     independent: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        problem = decision_problem(self.kind, self.actions)
+        if problem is not None:
+            raise ValueError(problem)
+
+
+def decision_problem(kind: object, actions: Sequence[object]) -> str | None:
+    """Why a decision of ``kind`` may not carry ``actions``, or ``None``. One rule for the
+    in-process type, the wire parser and the engine: only ``act`` carries actions."""
+    if kind != ACT and len(actions) > 0:
+        return f"a {str(kind)[:32]!r} decision may not carry actions; only 'act' does"
+    return None
 
 
 class Decider[RunT, StepT](Protocol):

@@ -218,6 +218,23 @@ def test_an_unobserved_decision_pauses_with_a_typed_reason_and_records_no_decisi
     assert paused["payload_json"]["reason_code"] == "decision_unobserved"
 
 
+@pytest.mark.parametrize("kind", ["finish", "blocked"])
+def test_a_non_act_decision_carrying_actions_is_refused_at_the_wire(kind):
+    host = _objective_host()
+    host.decisions = [
+        {"kind": kind, "decision_id": "d1", "actions": [_action("a9", "model_call", {})]}
+    ]
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.json()["status"] == "paused"
+    assert contracts.DECISION_MADE not in host.event_types("r1")
+    assert contracts.RUN_COMPLETED not in host.event_types("r1")
+    paused = [e for e in host.events["r1"] if e["type"] == contracts.RUN_PAUSED][-1]
+    assert paused["payload_json"]["reason_code"] == "decision_unobserved"
+    # The action the host persisted with it never ran under that decision.
+    assert host.steps["a9"]["status"] == "pending"
+    assert not any(path.endswith("/invoke") for _m, path in host.callback_log)
+
+
 def test_a_new_engine_with_an_old_host_fails_closed_before_any_write():
     host = FakeHost()  # protocol 1 only: no objective callbacks
     host.add_run("r1", allowed_tools_json=["code_write"], drive_mode="objective")

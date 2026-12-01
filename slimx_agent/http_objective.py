@@ -7,14 +7,15 @@ objective seam is a host callback too. Every answer is parsed strictly at this t
 - A host that answers the mandate callback with 404, 405 or 501 does not implement protocol 2:
   :class:`~slimx_agent.objective.ProtocolMismatch`, raised before the drive writes anything.
 - A decision that is not observed — a transport failure, a host refusal, an answer outside the
-  wire shape — is :class:`~slimx_agent.objective.DecisionOutcomeUnknown`: the engine records a
+  wire shape (a ``finish`` or ``blocked`` decision carrying actions included) — is
+  :class:`~slimx_agent.objective.DecisionOutcomeUnknown`: the engine records a
   ``decision_unobserved`` pause (when the host still answers) and ends the drive. The host may
   already have persisted the proposed actions; the next drive finds them in the log and gates
   them like any other action.
 - A host answer of ``{"kind": "failed"}`` is an honest :class:`DecisionFailed` (paused).
 - An admission refused with 409 or 403 is :class:`AdmissionRefused` (parked for a member); any
-  other admission failure propagates as a host error and ends the drive. The admission body
-  carries the verdict's mandate and action digests so the host can refuse a stale one.
+  other admission failure pauses the run with ``host_error``. The admission body carries the
+  verdict's mandate and action digests so the host can refuse a stale one.
 - ``observe`` is a no-op here: the host recorded the outcome when it answered ``invoke``.
   ``check_lease`` is a no-op too: every callback carries the attempt's lease headers and the
   host fences each one.
@@ -43,6 +44,7 @@ from slimx_agent.objective import (
     ProgressSignature,
     ProtocolMismatch,
     Usage,
+    decision_problem,
 )
 from slimx_agent.runtime import ProfileView
 
@@ -204,6 +206,9 @@ def _decision(data: Mapping[str, Any]) -> Decision[StepSnapshot]:
         raise HostProtocolError("the decision actions must be an array of step snapshots")
     if not isinstance(independent, bool):
         raise HostProtocolError("the decision 'independent' flag must be a boolean")
+    problem = decision_problem(kind, actions)
+    if problem is not None:
+        raise HostProtocolError(problem)
     return Decision(
         kind=kind,
         decision_id=decision_id,

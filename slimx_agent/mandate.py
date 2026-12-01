@@ -17,9 +17,10 @@ admitted automatically, whatever its mandate says.
 The **policy** gives every proposed action exactly one verdict, checked in this order:
 
 - ``refuse`` — a required grant is missing from the run or the mandate (approval never supplies
-  one); the arguments are visible and do not match the descriptor (for every descriptor, before
-  any ask, so an approval can never make them dispatchable); the descriptor raised while
-  evaluating them;
+  one); the arguments are visible and do not match the descriptor, or name a file whose path is
+  not in its exact canonical form (for every descriptor, before any ask, so an approval can never
+  make them dispatchable); the host resolved an indirect write to such a path
+  (``invalid_claims``); the descriptor raised while evaluating them;
 - ``ask`` — park the exact action for a member: L3 or above (always); claims that cannot be
   established (arguments not visible, a required kind of claim missing, an indirect write the
   host could not resolve, a derived level above the declared one); a write outside the scope
@@ -53,8 +54,8 @@ from slimx_agent.actions import (
     ResourceClaims,
     action_digest,
     command_allowed,
-    normalized_path,
     path_matches,
+    path_problem,
 )
 
 # Verdicts.
@@ -79,6 +80,7 @@ REASON_REVIEW_MARK: Final = "review_mark"
 REASON_UNREGISTERED: Final = "unregistered"
 REASON_HOST_REFUSED: Final = "host_refused"
 REASON_DESCRIPTOR_ERROR: Final = "descriptor_error"
+REASON_INVALID_CLAIMS: Final = "invalid_claims"
 
 _REASON_TEXT: dict[str, str] = {
     REASON_ADMITTED: "Inside this run's mandate — admitted under the member's delegated authority.",
@@ -96,6 +98,7 @@ _REASON_TEXT: dict[str, str] = {
     REASON_UNREGISTERED: "No complete action descriptor or handler is registered for it.",
     REASON_HOST_REFUSED: "The host refused automatic admission — asks a member.",
     REASON_DESCRIPTOR_ERROR: "The action's descriptor could not evaluate it — refused.",
+    REASON_INVALID_CLAIMS: "The host named a file in a form other than its exact one — refused.",
 }
 
 MAX_AUTOMATIC_LEVEL: Final = EffectLevel.L2
@@ -135,7 +138,10 @@ class ResourceScope:
     destinations admitted without asking.
 
     Every field defaults to empty, and empty means nothing: ``ResourceScope()`` admits no write,
-    no command and no destination without asking. There is no implicit ``"**"``.
+    no command and no destination without asking. There is no implicit ``"**"``. Globs and
+    protected paths are matched against exact canonical paths, so they must be canonical
+    patterns themselves (:func:`~slimx_agent.actions.path_problem`): a protected ``./tests/**``
+    would otherwise protect nothing.
     """
 
     sandbox: str | None = None
@@ -150,6 +156,11 @@ class ResourceScope:
             raise MandateInvalid("mandate scope sandbox must be a string or null")
         for name in ("file_globs", "protected_paths", "allowed_commands", "destinations"):
             object.__setattr__(self, name, _names(getattr(self, name), f"scope {name}"))
+        for name in ("file_globs", "protected_paths"):
+            for pattern in getattr(self, name):
+                problem = path_problem(pattern, pattern=True)
+                if problem is not None:
+                    raise MandateInvalid(f"mandate scope {name}: {problem} ({pattern[:64]!r})")
 
 
 @dataclass(frozen=True)
@@ -321,7 +332,8 @@ class Mandate:
 
     def write_verdict(self, paths: Iterable[str]) -> str | None:
         """The ask reason for writing ``paths`` under this mandate, or ``None`` when all are in
-        scope. Hosts apply a command's file delta through this same rule."""
+        scope. Hosts apply a command's file delta through this same rule; a path that is not in
+        its exact canonical form is never in scope."""
         return _write_reason(tuple(paths), self.scope)
 
 
@@ -467,6 +479,10 @@ def _evaluate(
     else:
         problem = descriptor.check_arguments(dict(seen))
     profile = descriptor.profile(arguments if problem is None else None)
+    if problem is None and arguments is not None:
+        # The files the arguments name are checked as the exact strings the handler receives:
+        # a spelling that is not canonical is refused, never rewritten.
+        problem = _paths_problem(profile.claims.writes)
 
     def verdict(decision: str, code: str) -> Verdict:
         return Verdict(
@@ -486,14 +502,16 @@ def _evaluate(
         return verdict(REFUSE, REASON_GRANT_MISSING)
     if problem is not None:
         return verdict(REFUSE, REASON_INVALID_ARGUMENTS)
-    if profile.level >= EffectLevel.L3:
-        return verdict(ASK, REASON_HARD_GATE)
     claims, established = profile.claims, profile.established
     if descriptor.host_claims:
         claims = resolved_claims if resolved_claims is not None else ResourceClaims()
         established = resolved_claims is not None and not resolved_claims.lacks(
             descriptor.claim_kinds
         )
+        if _paths_problem(claims.writes) is not None:
+            return verdict(REFUSE, REASON_INVALID_CLAIMS)
+    if profile.level >= EffectLevel.L3:
+        return verdict(ASK, REASON_HARD_GATE)
     if descriptor.declares_claims and not (arguments is not None and established):
         return verdict(ASK, REASON_CLAIMS_UNESTABLISHED)
     scope_code = _scope_reason(claims, mandate.scope)
@@ -526,10 +544,19 @@ def _scope_reason(claims: ResourceClaims, scope: ResourceScope) -> str | None:
     return None
 
 
+def _paths_problem(paths: Iterable[object]) -> str | None:
+    """The first reason a claimed file path is not in its exact canonical form, or ``None``."""
+    for path in paths:
+        problem = path_problem(path)
+        if problem is not None:
+            return problem
+    return None
+
+
 def _write_reason(paths: tuple[str, ...], scope: ResourceScope) -> str | None:
-    for raw in paths:
-        path = normalized_path(raw)
-        if path is None:
+    """Scope for exact paths. A spelling that is not canonical is never in scope."""
+    for path in paths:
+        if path_problem(path) is not None:
             return REASON_OUT_OF_SCOPE
         if path_matches(path, scope.protected_paths):
             return REASON_PROTECTED_PATH

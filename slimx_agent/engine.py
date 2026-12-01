@@ -36,7 +36,10 @@ outcome retries a replay-safe action once per action (under a new retry generati
 and otherwise pauses with ``outcome_unknown``; a step a drive finds ``running`` was left by an
 earlier drive and is treated the same way, so the engine itself never dispatches it again. An
 objective-host seam that raises after the drive started pauses the run with ``host_error``
-(naming the callback) instead of leaving it ``running`` without a recorded reason.
+(naming the callback) instead of leaving it ``running`` without a recorded reason. Guidance
+supersedes every action that has not started (pending, parked on an ask, or approved), never
+one already dispatched. Only an ``act`` decision carries actions, and an accepted finish never
+completes a run while a proposed action has not run.
 
 The engine holds no model transport, persistence or host capability — hosts provide those via
 the store, the registry's handlers, the decider and the objective host — and may observe run
@@ -87,6 +90,7 @@ from slimx_agent.objective import (
     PAUSE_HOST_ERROR,
     PAUSE_NO_ACTION,
     PAUSE_NO_PROGRESS,
+    PAUSE_OPEN_ACTIONS,
     PAUSE_OUTCOME_UNKNOWN,
     PAUSE_REPEATED_ACTION,
     AdmissionRefused,
@@ -99,6 +103,7 @@ from slimx_agent.objective import (
     LeaseLost,
     ObjectiveHost,
     Observation,
+    decision_problem,
 )
 from slimx_agent.store import (
     UNSET,
@@ -125,6 +130,11 @@ TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cance
 # own limits but never every bound. Reaching one pauses with ``engine_ceiling``.
 ENGINE_MAX_DECISIONS_PER_DRIVE: Final = 100
 ENGINE_MAX_ACTIONS_PER_DRIVE: Final = 250
+
+# Step statuses an objective drive treats as settled (a failure is an observation there).
+_SETTLED_OBJECTIVE: Final = ("completed", "skipped", "failed")
+# Statuses of an action that has not started: guidance supersedes every one of them.
+_NOT_STARTED: Final = ("pending", "awaiting_approval", "approved")
 
 
 class UnknownStepStatus(RuntimeError):
@@ -248,7 +258,7 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
         writer = objective.store
     else:
         registry = _plan_registry(registry)
-    settled = ("completed", "skipped") if objective is None else ("completed", "skipped", "failed")
+    settled = ("completed", "skipped") if objective is None else _SETTLED_OBJECTIVE
     cursor = store.next_sequence(run.id) - 1
 
     def drain() -> Iterator[EngineEvent]:
@@ -761,6 +771,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._pause(
                 run, PAUSE_DECIDER_FAILED, "The decider returned an unrecognized decision."
             )
+        if decision_problem(decision.kind, decision.actions) is not None:
+            # The same rule as the Decision type and the wire parser, for a decider that
+            # bypassed both: only ``act`` carries actions.
+            return self._pause(
+                run, PAUSE_DECIDER_FAILED, "A finish or blocked decision carried actions; paused."
+            )
         self.superseded = []
         digests = [action_digest(a.type, policies.step_arguments(a)) for a in decision.actions]
         keys = {f"{signature}|{digest}" for digest in digests}
@@ -816,6 +832,21 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return _Control.CONTINUE
         if decision.kind == FINISH:
             if accepted:
+                # Never complete over proposed actions that have not run (for example rows the
+                # host persisted with this decision): a member decides what happens to them.
+                open_ids = [
+                    str(s.id)
+                    for s in self.reader.get_steps(run.id)
+                    if s.status not in _SETTLED_OBJECTIVE
+                ]
+                if open_ids:
+                    return self._pause(
+                        run,
+                        PAUSE_OPEN_ACTIONS,
+                        "The finish was accepted while proposed actions had not run; the run is "
+                        "not completed.",
+                        {"action_ids": open_ids[:_MAX_PAYLOAD_IDS]},
+                    )
                 return _Control.COMPLETE
             self.rejected_finishes += 1
             if self.rejected_finishes >= MAX_REJECTED_FINISHES:
@@ -896,9 +927,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             # on, so a ``running`` step was left by an earlier drive: its outcome is unknown, and
             # the engine never dispatches it again on its own.
             return self._unknown_outcome(run, step, descriptor, arguments)
-        if step.status == "pending" and self._guidance(run):
-            # Guidance is taken at the next action boundary, never mid-action: the actions that
-            # have not started yet are superseded and the decider is asked again with it.
+        if step.status in _NOT_STARTED and self._guidance(run):
+            # Guidance is taken at the next action boundary, never mid-action: every action that
+            # has not started — pending, parked on an ask, or approved — is superseded and the
+            # decider is asked again with it. An approval never carries over to a re-proposal:
+            # that is a new step, bound to nothing.
             self._supersede(run, steps)
             return _Control.CONTINUE
         mandate = self._mandate(run)
@@ -1024,21 +1057,25 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return False
 
     def _supersede(self, run: RunT, steps: Sequence[StepT]) -> None:
-        for pending in steps:
-            if pending.status != "pending":
+        """Close every action that has not started; a parked ask or an approval closes with it
+        (the event records the status it was superseded from). A running action is untouched."""
+        for waiting in steps:
+            status = waiting.status
+            if status not in _NOT_STARTED:
                 continue
-            self.store.set_step_state(pending.id, "skipped", error=None)
+            self.store.set_step_state(waiting.id, "skipped", error=None)
             self.store.append_event(
                 run.id,
                 contracts.STEP_SKIPPED,
-                step_id=pending.id,
+                step_id=waiting.id,
                 payload={
-                    "type": pending.type,
+                    "type": waiting.type,
                     "reason": "Superseded: member guidance arrived before this action started.",
                     "reason_code": "superseded_by_guidance",
+                    "superseded_status": status,
                 },
             )
-            self.superseded.append(pending.id)
+            self.superseded.append(waiting.id)
 
     def _refuse(self, run: RunT, step: StepT, reason_code: str) -> _Control:
         descriptor = self.catalog.get(step.type)

@@ -54,7 +54,13 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   `refuse` per action: a missing grant (run or mandate) is refused, and approval never supplies
   it; visible arguments that do not match the descriptor are refused, for every descriptor and
   before any ask, so no approval can make them dispatchable; a descriptor that raises while
-  evaluating is refused (`descriptor_error`); L3 and above ask; claims that cannot be established
+  evaluating is refused (`descriptor_error`); a file path the arguments name (a claimed write or
+  a `run_command` `cwd`) or the host resolves for an indirect write must be in its one exact,
+  canonical form — no whitespace at either end, backslash, leading `/`, empty, `.` or `..`
+  segment, trailing `/`, NUL or control character — or the action is refused
+  (`invalid_arguments`, `invalid_claims`); nothing is rewritten, so scope is checked against the
+  very string the handler receives, and scope globs and protected paths must be canonical
+  patterns too; L3 and above ask; claims that cannot be established
   (arguments not visible, a required claim kind missing from an extractor's or a profile
   function's claims, an indirect write the host cannot resolve) ask; writes outside the globs or
   to protected paths, claimed commands or destinations outside the scope ask; a per-use read asks
@@ -83,14 +89,21 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     exception are unknown outcomes;
   - an objective-host seam that raises after the drive started pauses the run with `host_error`
     (naming the callback); a host without `resolve_claims` makes an indirect write ask;
-  - pending guidance taken at an action boundary supersedes the actions that have not started;
-    guidance resets the stall state and never changes the mandate.
+  - pending guidance taken at an action boundary supersedes every action that has not started —
+    `pending`, parked on an ask, or `approved` — with `agent.step.skipped` recording the status
+    it superseded; an approval never carries over to a re-proposal (a new step, bound to
+    nothing); an action already dispatched is never superseded; guidance resets the stall state
+    and never changes the mandate;
+  - only `act` decisions carry actions: `Decision`, the wire parser (an unobserved decision) and
+    the engine all refuse a `finish` or `blocked` with actions, and an accepted finish never
+    completes a run while proposed actions have not run (it pauses with `open_actions`).
 - **Typed budgets and stopping** (AGENT-LIMIT): actions (default 60), wall-clock per drive
   (default 1,800 s), decisions, tokens and cost when the host reports usage, under engine
   ceilings a mandate cannot remove (100 decisions and 250 actions per drive). Two unchanged
   progress signatures in a row pause with `no_progress`; a decision that only proposes actions
   that already ran under the same signature pauses with `repeated_action`; three rejected finishes
-  in a row pause with `finish_rejected`. A decider exception pauses with `decider_failed`,
+  in a row pause with `finish_rejected`; an accepted finish over actions that have not run pauses
+  with `open_actions`. A decider exception pauses with `decider_failed`,
   `decider_error` or `decision_unobserved`; a failing host seam with `host_error`; an unknown
   action outcome the engine may not retry with `outcome_unknown`. Every stop is a typed pause on
   `agent.run.paused`;

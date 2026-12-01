@@ -202,18 +202,26 @@ effective mandate (`Mandate.effective(policy).digest()`).
 `signature` (the progress-signature digest), `unchanged_signatures`, `executed_actions`,
 `superseded_action_ids`. The decider reads the transcript from the host's own records.
 
+**Guidance** is taken before the next action that has not started — `pending`, parked on an ask
+(`awaiting_approval`) or `approved` — and supersedes every such action: each is skipped with
+`agent.step.skipped` (`reason_code: "superseded_by_guidance"`, `superseded_status`) and listed
+in `superseded_action_ids` for the decider's next turn. An approval never carries over to a
+re-proposed action, which is a new step. An action already dispatched (`running`) is never
+superseded.
+
 **Decision** answer: `{decision_id, kind, actions?, reason?, independent?}`.
 
 | `kind` | Meaning |
 | --- | --- |
 | `act` | `actions` is an array of step snapshots, already persisted as `pending`, in order |
-| `finish` | the host verifies through `/finish`; accepted completes the run, rejected continues |
-| `blocked` | the run pauses with `reason_code: "decider_blocked"` for a member |
+| `finish` | no actions; the host verifies through `/finish`. Accepted completes the run — unless a proposed action has not run, which pauses with `open_actions` instead; rejected continues |
+| `blocked` | no actions; the run pauses with `reason_code: "decider_blocked"` for a member |
 | `failed` | the decider could not decide; the run pauses with `decider_failed` |
 
-Any other answer, a host error or a transport failure is an **unobserved decision**: no decision
-is recorded and the run pauses with `decision_unobserved` (when the host still accepts the
-pause). Proposed actions the host already persisted are found in the log on the next drive and
+Only `act` carries actions: a `finish` or `blocked` answer with a non-empty `actions` array is
+outside the wire shape. Such an answer, any other answer outside the shape, a host error or a
+transport failure is an **unobserved decision**: no decision is recorded and the run pauses with
+`decision_unobserved` (when the host still accepts the pause). Proposed actions the host already persisted are found in the log on the next drive and
 gated like any other action. `independent: true` is recorded; batches still run one action at a
 time.
 
@@ -230,12 +238,22 @@ empty `scope`, or an omitted field inside it, is empty, and empty means nothing 
 every write, claimed command and destination asks. There is no implicit `"**"`; a host that
 wants the whole working copy sends `file_globs: ["**"]` with its `protected_paths`.
 
+**Exact paths.** Scope is checked against the exact string the handler or host receives; the
+engine rewrites nothing. A file path in an action's arguments (a claimed write, a `run_command`
+`cwd` other than `.`) must be canonical — no whitespace at either end, no backslash, not
+absolute, no empty, `.` or `..` segment, no trailing `/`, no NUL or control character — or the
+action is refused (`invalid_arguments`). A `/claims` answer naming such a path is refused
+(`invalid_claims`). `file_globs` and `protected_paths` must be canonical patterns by the same
+rule, or the mandate is malformed. Unicode look-alikes of `/` and `.` are ordinary characters to
+the matcher, as they are to POSIX.
+
 **Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
 `limit`), `engine_ceiling` (with `limit`), `no_progress`, `repeated_action`, `finish_rejected`,
 `no_action`, `decider_blocked`, `decider_failed`, `decider_error`, `decision_unobserved`,
 `host_error` (with `callback` and the error's type: any objective callback above other than
 `/decide` failed after the drive started — a 5xx, a transport failure, an answer outside its
-shape), `outcome_unknown` (with `step_id` and `type`). An action the mandate asks about parks at
+shape), `outcome_unknown` (with `step_id` and `type`), `open_actions` (with `action_ids`: an
+accepted finish while proposed actions had not run). An action the mandate asks about parks at
 `awaiting_approval` with `agent.mandate.asked`, which records the mandate and action digests; a
 member's approval binds to them, and an approval or admission whose digests no longer match —
 the mandate changed, the arguments changed, or an indirect write's resolved claims changed — is

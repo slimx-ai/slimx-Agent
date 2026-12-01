@@ -96,7 +96,10 @@ ceiling to match the other.
   - Objective mode: `mandate.evaluate` applies the run's mandate capped by its stored policy,
     adds grants (a missing one is refused, never asked) and the resource scope (writable globs,
     protected paths, allowed commands, destinations). Visible arguments that do not match the
-    descriptor are refused before any ask, so no approval can make them dispatchable. It asks
+    descriptor are refused before any ask, so no approval can make them dispatchable, and so is
+    a file path (in the arguments or in the host's claims) that is not in its one exact,
+    canonical form: scope is checked against the very string the handler receives, never a
+    rewritten one (`actions.path_problem`). It asks
     whenever an action's claims cannot be established — arguments not visible, a required claim
     kind missing, or an indirect write the host cannot resolve. Scope fails closed: the host
     states it, and an omitted or empty scope puts nothing in scope, so every write and command
@@ -118,8 +121,11 @@ ceiling to match the other.
   approved or admitted action whose recorded digests no longer match — the mandate, its
   arguments, or for an indirect write the claims the host resolves again before every dispatch —
   is evaluated again. Every stop is a pause with a typed `reason_code`, a failing host seam
-  included (`host_error`, naming the callback). `finish` is a request the host verifies.
-  Guidance is advisory and never changes the mandate.
+  included (`host_error`, naming the callback). Only `act` decisions carry actions; `finish` is
+  a request the host verifies, and an accepted one never completes a run while a proposed action
+  has not run (`open_actions`). Guidance is advisory and never changes the mandate; it supersedes
+  every action that has not started — pending, parked on an ask, or approved — and never one
+  already dispatched, and an approval never carries over to a re-proposal.
 - **Outcomes.**
   - `completed`, `skipped`, and `failed` are the only terminal step states the engine writes.
   - What a handler raises decides which. This is the whole contract, and

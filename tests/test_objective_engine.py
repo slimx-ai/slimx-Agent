@@ -22,6 +22,7 @@ from slimx_agent.actions import (
 from slimx_agent.mandate import Budgets, Mandate, ResourceScope, Verdict
 from slimx_agent.objective import (
     ACT,
+    BLOCKED,
     FINISH,
     AdmissionRefused,
     Decision,
@@ -1487,3 +1488,145 @@ def test_restoring_loop_state_ignores_malformed_records():
     assert drive.ran == set()  # the last record applied guidance, which resets the stall state
     assert drive.proposed == {"a1": ("s", "d")}
     assert drive.bindings == {}
+
+
+# --------------------------------------------------------------------------- exact paths
+
+
+def test_a_write_to_a_non_canonical_path_is_refused_and_never_dispatched():
+    touched: list[str] = []
+    store, host, decider = _setup(
+        [("act", [("write_file", {"path": " src/secret", "content": "x"})]), ("finish",)]
+    )
+    host.mandate_value = _mandate(scope=ResourceScope(file_globs=("src/**", "**")))
+    _drive(
+        store,
+        host,
+        decider,
+        registry=_registry(write_file=lambda c, r, s, p: touched.append(s.id) or {}),
+    )
+    assert touched == [] and host.admitted == []
+    assert store.payloads(contracts.MANDATE_REFUSED)[0]["reason_code"] == "invalid_arguments"
+    assert store.steps[0].status == "skipped" and store.run.status == "completed"
+
+
+def test_host_claims_naming_a_non_canonical_path_are_refused():
+    store, host, decider = _setup([("act", [("apply_patch_sandbox", {})]), ("finish",)])
+    host.claims["a1"] = ResourceClaims(writes=("src//a.py",))
+    _drive(store, host, decider)
+    assert host.admitted == []
+    assert store.payloads(contracts.MANDATE_REFUSED)[0]["reason_code"] == "invalid_claims"
+
+
+# --------------------------------------------------------------------------- guidance boundary
+
+
+def test_guidance_supersedes_an_action_parked_on_an_ask():
+    docs = ("write_file", {"path": "docs/x.md"})
+    store, host, decider = _setup([("act", [docs]), ("act", [docs])])
+    _drive(store, host, decider)
+    assert store.steps[0].status == "awaiting_approval"
+    host.guidance = [Guidance("g1", "keep it under src")]
+    store.run.status = "planned"
+    _drive(store, host, decider)
+    first, second = store.steps
+    assert first.status == "skipped"
+    skipped = store.payloads(contracts.STEP_SKIPPED)[0]
+    assert skipped["reason_code"] == "superseded_by_guidance"
+    assert skipped["superseded_status"] == "awaiting_approval"
+    assert decider.contexts[1].guidance[0].id == "g1"
+    assert decider.contexts[1].superseded_action_ids == ("a1",)
+    assert host.applied == [(["g1"], "d2")]
+    # The same action proposed again is a new step: its ask is its own.
+    assert second.status == "awaiting_approval"
+    asked = [e["agent_step_id"] for e in store.events if e["type"] == contracts.MANDATE_ASKED]
+    assert asked == ["a1", "a2"]
+
+
+def test_guidance_supersedes_an_approved_action_that_has_not_started():
+    docs = ("write_file", {"path": "docs/x.md"})
+    store, host, decider = _setup([("act", [docs]), ("act", [docs])])
+    _drive(store, host, decider)
+    store.steps[0].status = "approved"  # the member approved the ask ...
+    host.guidance = [Guidance("g1", "not there")]  # ... and then sent guidance
+    dispatched: list[str] = []
+    registry = _registry(write_file=lambda c, r, s, p: dispatched.append(s.id) or {})
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=registry)
+    assert dispatched == []
+    assert store.steps[0].status == "skipped"
+    assert store.payloads(contracts.STEP_SKIPPED)[0]["superseded_status"] == "approved"
+    assert decider.contexts[1].guidance[0].id == "g1"
+    # The approval never carries over to the identical re-proposal: it asks again.
+    assert store.steps[1].status == "awaiting_approval" and dispatched == []
+
+
+def test_guidance_never_supersedes_an_action_that_already_started():
+    store, host, decider = _setup(
+        [
+            ("act", [("write_file", {"path": "src/a.py"}), ("write_file", {"path": "src/b.py"})]),
+            ("finish",),
+        ]
+    )
+
+    def guide_mid_action(ctx, run, step, profile):
+        host.guidance = [Guidance("g1", "change course")]
+        return {"ok": True}
+
+    _drive(store, host, decider, registry=_registry(write_file=guide_mid_action))
+    assert [s.status for s in store.steps] == ["completed", "skipped"]
+    assert store.payloads(contracts.STEP_SKIPPED)[0]["superseded_status"] == "pending"
+    # A step an earlier drive left running is not superseded either: its outcome is unknown.
+    store2, host2, decider2 = _setup([])
+    store2.steps.append(Step("x1", "write_file", status="running", arguments={"path": "src/a.py"}))
+    store2.steps.append(Step("x2", "write_file", arguments={"path": "src/b.py"}))
+    host2.guidance = [Guidance("g1", "stop")]
+    _drive(store2, host2, decider2)
+    assert [s.status for s in store2.steps] == ["running", "pending"]
+    assert _paused_on(store2)["reason_code"] == "outcome_unknown"
+    assert host2.applied == [] and contracts.STEP_SKIPPED not in store2.types()
+
+
+# --------------------------------------------------------------------------- non-act decisions
+
+
+@pytest.mark.parametrize("kind", [FINISH, BLOCKED])
+def test_only_an_act_decision_may_carry_actions(kind):
+    with pytest.raises(ValueError, match="only 'act'"):
+        Decision(kind, "d1", (Step("a1", "model_call"),))
+    assert Decision(kind, "d1").actions == ()
+
+
+@pytest.mark.parametrize("kind", [FINISH, BLOCKED])
+def test_the_engine_refuses_a_non_act_decision_that_carries_actions(kind):
+    store, host, decider = _setup([])
+
+    def smuggle(context):
+        step = Step("a1", "model_call", arguments={})
+        store.steps.append(step)
+        decision = Decision(ACT, "d1", (step,))
+        object.__setattr__(decision, "kind", kind)  # a decider that bypassed the type's check
+        return decision
+
+    decider.script = [smuggle]
+    _drive(store, host, decider)
+    assert _paused_on(store)["reason_code"] == "decider_failed"
+    assert contracts.DECISION_MADE not in store.types()
+    assert host.finish_calls == 0 and store.steps[0].status == "pending"
+
+
+def test_an_accepted_finish_never_completes_over_actions_that_have_not_run():
+    store, host, decider = _setup([])
+
+    def finish_with_a_leftover(context):
+        store.steps.append(Step("a9", "model_call", arguments={}))  # persisted, never proposed
+        return Decision(FINISH, "d1")
+
+    decider.script = [finish_with_a_leftover]
+    ends: list[str] = []
+    _drive(store, host, decider, ends=ends)
+    assert store.run.status == "paused" and ends == []
+    paused = _paused_on(store)
+    assert paused["reason_code"] == "open_actions" and paused["action_ids"] == ["a9"]
+    assert contracts.RUN_COMPLETED not in store.types()
+    assert store.steps[0].status == "pending"
