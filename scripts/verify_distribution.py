@@ -43,6 +43,7 @@ CORE_MODULES = (
     "capabilities.notes",
     "capabilities.workspace",
     "contracts",
+    "delegation",
     "engine",
     "host_client",
     "http_store",

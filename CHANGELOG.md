@@ -494,6 +494,30 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   quoted inside prose is not a call). The exact-name rule refuses a spelling only when the
   filesystem resolves it to another existing entry. `run_objective(announce=)` gives the
   mandate summary the decider gets, one line per action, and the CLI prints it.
+- **Delegation to external agent harnesses** (`slimx_agent.delegation`, core, standard library
+  only; [`docs/delegation.md`](docs/delegation.md)). A provider-independent contract for
+  delegating work to a harness that keeps its own loop and tools: `DelegationRequest`
+  (objective, deliverables, workspace, context references, offered `HostCapability`s, the
+  authority rendered from the mandate and its digest, `DelegationBudget`, an optional session to
+  resume, an optional variant and output schema), events (started, progress, action, approval
+  requested, usage, finished, failed, interrupted, and the runner's decision, guidance and budget
+  records), and a `DelegationResult` whose `control` (`per_action` | `escalations_only` |
+  `environment_only`) and `observation` (`per_action` | `final_only`) labels are truthful for
+  the session that ran: never above the agent's static `AgentCapabilities`, and `per_action`
+  control only when every observed action matches one of the runner's own decisions. Usage is
+  marked `reported`, `estimated` or `unknown`, and unknown stays `None`. `ExternalAgent` /
+  `DelegateSession` are the adapter seam (start with `decide`, `emit`, an explicit environment
+  and capability `invoke`; guidance, interrupt, wait, close). `DelegatePolicy` decides each
+  action with the engine's rules (`Mandate.write_verdict`, `command_allowed`, scope
+  destinations, `level_gate`), confines reads to the workspace whatever the write scope, refuses
+  non-canonical paths, paths through a symbolic link and anything unclassifiable, and turns an
+  ask into a refusal the delegate can read unless the host supplies an asker.
+  `run_delegation` / `start_delegation` snapshot the workspace, run the session, enforce the
+  wall-clock budget (and reported token and cost budgets) by interrupting, compute the delta
+  from the directory themselves and check it again: a change the policy would not have allowed
+  fails the delegation (`policy_violation`) with the delta kept. Only an explicit environment
+  allowlist reaches an adapter, and a credential-like name is refused in it; guidance an agent
+  cannot take is recorded and refused, never dropped. No kernel behaviour changes.
 
 ### Changed
 

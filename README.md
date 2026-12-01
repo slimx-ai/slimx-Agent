@@ -12,6 +12,8 @@ The portable agent core of the SlimX platform:
 - a **reference host** and the `slimx-agent` command line, to run an objective on a directory
   without a host application;
 - portable **planning** primitives;
+- a provider-independent **delegation** contract for external agent harnesses, with truthful
+  control and observation labels;
 - an optional **standalone service** that runs the same engine in its own container.
 
 | Layer | Repository | Job |
@@ -395,6 +397,42 @@ same with any `ModelPort`, and returns a `RunOutcome`.
   supplies through an isolated runner it must attest. The former `/internal/run-check`
   endpoint, which ran commands in a mutable shared workspace, was retired in 0.22.0; the service
   refuses to start while `SLIMX_AGENT_ENABLE_RUN_CHECK` is set to any value.
+
+## Delegating to an external agent
+
+Model integration and agent integration are different things. An external agent harness (Claude
+Code, Codex) brings its own loop, tools and context; SlimX-Agent does not pretend it is a chat
+model and does not translate its internal actions into steps. `slimx_agent.delegation` (core,
+standard library only) fixes what crosses the boundary: a `DelegationRequest` (objective,
+deliverables, workspace, context references, offered host capabilities, the authority rendered
+from the mandate, budgets, an optional session to resume), a stream of events, and a
+`DelegationResult` with two labels that are truthful for the session that actually ran:
+
+- `control`: `per_action` (the host decided every action before it ran), `escalations_only` (only
+  what the harness escalates), or `environment_only` (nothing beyond the environment the host
+  prepared);
+- `observation`: `per_action` (each action seen as it happened) or `final_only`.
+
+`run_delegation(agent, request, mandate)` snapshots the workspace, runs the session under a
+`DelegatePolicy` derived from the mandate (writes by `Mandate.write_verdict`, commands by
+`command_allowed`, destinations by the scope; reads confined to the workspace; non-canonical,
+symbolic-link and unclassifiable paths and actions refused; an ask becomes a refusal the delegate
+can read unless the host gives an asker), enforces the wall-clock budget by interrupting, then
+computes the source delta **itself** from the directory and checks it again. A change the policy
+would not have allowed — for example a file a shell command wrote — is a violation: the result is
+`failed` and the delta is kept for inspection. Only an explicit allowlist of the parent
+environment reaches the adapter; the adapter owns its provider's credentials.
+
+**The enforceable boundary is the environment.** Run the delegate in an isolated container with an
+exact copy of the authorized source, no credentials but its own, network limited to its model
+endpoint, and resource and time limits. Per-action governance is added where a harness offers
+it, and the result says which level applied. What a host can claim depends on the adapter:
+
+| Adapter | `control` at best | `observation` at best | What it cannot see or stop |
+| --- | --- | --- | --- |
+| Any adapter without approvals | `environment_only` | as its events allow | everything inside the session; only the delta and the environment bound it |
+
+Details: [`docs/delegation.md`](docs/delegation.md).
 
 ## Static contracts
 

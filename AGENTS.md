@@ -6,8 +6,9 @@ Rules for coding agents and contributors working in this repository.
 
 - This is a public, MIT-licensed, dependency-light package, and each tier has an allowlist:
   - The **core** modules are `actions`, `contracts`, `tools`, `runtime`, `store`, `mandate`,
-    `objective`, `policies`, `engine`, `host_client`, `http_store`, `http_tools`, and
-    `http_objective`. They import only the standard library and this package at module level.
+    `objective`, `policies`, `engine`, `host_client`, `http_store`, `http_tools`,
+    `http_objective`, and `delegation`. They import only the standard library and this package
+    at module level.
   - `planning` may add `pydantic`.
   - `service` may add the `service` extra.
 

@@ -1,0 +1,1630 @@
+"""Delegation to external agent harnesses: the provider-independent contract and its runner.
+
+Model integration and agent integration are different things. A model is called by SlimX's own
+loop; an external **agent harness** (Claude Code, Codex, ...) brings its own loop, tools and
+context, and SlimX does not translate its internal actions into steps. This module fixes what
+crosses that boundary and nothing more:
+
+- a :class:`DelegationRequest`: the objective, deliverables, the delegated workspace, context
+  references, the host capabilities offered to the delegate (names and schemas), the authority it
+  works under (rendered from the mandate), budgets, an optional session to resume and an optional
+  model or agent variant;
+- a stream of events (:data:`DelegateEvent`): started, progress, action, approval requested,
+  usage, finished, failed, interrupted, and the runner's own records (decisions, guidance,
+  budget stops);
+- a :class:`DelegationResult` whose two labels are truthful for the session that actually ran:
+  ``control`` (``per_action`` | ``escalations_only`` | ``environment_only``) and ``observation``
+  (``per_action`` | ``final_only``);
+- the :class:`ExternalAgent` seam an adapter implements, and its running
+  :class:`DelegateSession` (guidance, interrupt, wait, close);
+- :class:`DelegatePolicy`, the host's decision for each action a harness is about to take,
+  derived from a :class:`~slimx_agent.mandate.Mandate` with the engine's own rule for each kind
+  of claim;
+- :func:`start_delegation` / :func:`run_delegation`, which snapshot the workspace, run the
+  session under the policy and the budgets, and afterwards compute the source delta themselves
+  from the directory, never from the harness's report.
+
+**The enforceable boundary is the environment.** A delegate works on a prepared copy of the
+authorized source, in an isolated place with no credentials but its own, network limited to its
+model endpoint, under resource and time limits: that is the surrounding container's job. Per
+action governance is added where a harness offers it, and the result says which level applied. A
+harness can change files without a tool call the host decides on (a shell command writes them),
+so the runner's post-run delta check is the authority on what changed: a change the policy would
+not have allowed is a violation and fails the delegation, with the delta kept for inspection.
+
+What this module guarantees, and what it does not:
+
+- reads are confined to the workspace **for the actions the host decides on**: a path outside it,
+  a path not in its exact canonical form, or one that passes through a symbolic link is refused.
+  A command's own reads and writes are invisible to the policy, which sees only its command line
+  (``command_allowed``); the delta check judges what it wrote inside the workspace, and only the
+  environment limits what it reads or writes elsewhere;
+- an ``ask`` verdict becomes a refusal the delegate can read (``needs a person's approval: ...``)
+  unless the host supplies an asker; nothing unclassifiable is ever allowed;
+- the parent process environment reaches an adapter only through an explicit allowlist, and a
+  credential-like name is refused in that allowlist. The adapter owns its provider's
+  authentication; nothing here reads, stores or copies a credential, and the runner never writes
+  into the workspace;
+- everything inside the workspace is readable by the delegate and may be sent to its model
+  provider: the host prepares a workspace without secrets.
+
+Dependency rule: the standard library and this package only. No provider code lives here.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import stat
+import threading
+import time
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, ClassVar, Final, Protocol
+
+from slimx_agent.actions import (
+    EffectLevel,
+    command_allowed,
+    finite_number,
+    path_problem,
+    schema_error,
+    unsupported_schema_keywords,
+)
+from slimx_agent.mandate import (
+    REASON_COMMAND_NOT_IN_SCOPE,
+    REASON_DESTINATION_NOT_IN_SCOPE,
+    REASON_INVALID_ARGUMENTS,
+    Mandate,
+    level_gate,
+    reason_text,
+)
+from slimx_agent.objective import usage_problem
+
+# --------------------------------------------------------------------------- vocabulary
+
+# The truth labels, weakest first. ``control``: whether the host decided each action
+# (``per_action``), only the harness's escalations (``escalations_only``), or nothing beyond the
+# environment it prepared (``environment_only``). ``observation``: whether the host saw each
+# action as it happened (``per_action``) or only the final result (``final_only``).
+CONTROL_PER_ACTION: Final = "per_action"
+CONTROL_ESCALATIONS_ONLY: Final = "escalations_only"
+CONTROL_ENVIRONMENT_ONLY: Final = "environment_only"
+CONTROL_LABELS: tuple[str, ...] = (
+    CONTROL_ENVIRONMENT_ONLY,
+    CONTROL_ESCALATIONS_ONLY,
+    CONTROL_PER_ACTION,
+)
+OBSERVATION_PER_ACTION: Final = "per_action"
+OBSERVATION_FINAL_ONLY: Final = "final_only"
+OBSERVATION_LABELS: tuple[str, ...] = (OBSERVATION_FINAL_ONLY, OBSERVATION_PER_ACTION)
+
+# What an adapter's harness lets the host decide (``AgentCapabilities.approvals``).
+APPROVALS_PER_ACTION: Final = "per_action"
+APPROVALS_ESCALATIONS_ONLY: Final = "escalations_only"
+APPROVALS_NONE: Final = "none"
+APPROVALS: frozenset[str] = frozenset(
+    {APPROVALS_PER_ACTION, APPROVALS_ESCALATIONS_ONLY, APPROVALS_NONE}
+)
+
+# Kinds of action a harness takes. ``read`` and ``internal`` (the harness's own bookkeeping: its
+# task list, the output of its own background command) are classified so the policy can confine
+# reads and let bookkeeping through; ``other`` is anything an adapter cannot classify: refused.
+READ: Final = "read"
+FILE_CHANGE: Final = "file_change"
+COMMAND: Final = "command"
+WEB: Final = "web"
+TOOL_CALL: Final = "tool_call"
+SUBAGENT: Final = "subagent"
+INTERNAL: Final = "internal"
+OTHER: Final = "other"
+ACTION_KINDS: frozenset[str] = frozenset(
+    {READ, FILE_CHANGE, COMMAND, WEB, TOOL_CALL, SUBAGENT, INTERNAL, OTHER}
+)
+
+# How a usage figure is known.
+REPORTED: Final = "reported"
+ESTIMATED: Final = "estimated"
+UNKNOWN: Final = "unknown"
+USAGE_BASES: frozenset[str] = frozenset({REPORTED, ESTIMATED, UNKNOWN})
+
+# Delegation statuses.
+COMPLETED: Final = "completed"
+FAILED: Final = "failed"
+INTERRUPTED: Final = "interrupted"
+STATUSES: frozenset[str] = frozenset({COMPLETED, FAILED, INTERRUPTED})
+
+# Outcomes of an observed action.
+SUCCEEDED: Final = "succeeded"
+ACTION_FAILED: Final = "failed"
+OUTCOME_UNKNOWN: Final = "unknown"
+
+# Typed error codes (``DelegateError.code``).
+ERROR_MAX_TURNS: Final = "max_turns"
+ERROR_BUDGET: Final = "budget_exhausted"
+ERROR_EXECUTION: Final = "execution_error"
+ERROR_API: Final = "api_error"
+ERROR_AUTHENTICATION: Final = "authentication"
+ERROR_HARNESS_UNAVAILABLE: Final = "harness_unavailable"
+ERROR_START: Final = "start_failed"
+ERROR_STRUCTURED_OUTPUT: Final = "structured_output"
+ERROR_POLICY_VIOLATION: Final = "policy_violation"
+ERROR_DID_NOT_STOP: Final = "did_not_stop"
+ERROR_INTERNAL: Final = "internal"
+
+# The delegate policy's own reason codes (the mandate's codes are reused for scope and level).
+REASON_ALLOWED: Final = "allowed"
+REASON_OUTSIDE_WORKSPACE: Final = "outside_workspace"
+REASON_NOT_CANONICAL: Final = "not_canonical"
+REASON_SYMBOLIC_LINK: Final = "symbolic_link"
+REASON_UNCLASSIFIED: Final = "unclassified"
+REASON_CAPABILITY_NOT_OFFERED: Final = "capability_not_offered"
+REASON_SUBAGENTS_REFUSED: Final = "subagents_refused"
+REASON_HOST_ERROR: Final = "host_error"
+REASON_ASKER_DENIED: Final = "asker_denied"
+REASON_SPECIAL_FILE: Final = "special_file"
+REASON_SYMLINK_ESCAPES: Final = "symlink_escapes"
+
+_POLICY_TEXT: dict[str, str] = {
+    REASON_OUTSIDE_WORKSPACE: "It reaches outside the delegated workspace.",
+    REASON_NOT_CANONICAL: "It names a path that is not in its exact canonical form.",
+    REASON_SYMBOLIC_LINK: "It names a path that passes through a symbolic link.",
+    REASON_UNCLASSIFIED: "The host cannot classify this action, so it is refused.",
+    REASON_CAPABILITY_NOT_OFFERED: "That host capability was not offered to this delegation.",
+    REASON_SUBAGENTS_REFUSED: "This delegation may not start subagents.",
+    REASON_HOST_ERROR: "The host could not evaluate this action, so it is refused.",
+    REASON_ASKER_DENIED: "A person declined this action.",
+    REASON_SPECIAL_FILE: "It left something that is neither a file nor a symbolic link.",
+    REASON_SYMLINK_ESCAPES: "It left a symbolic link that points outside the workspace.",
+}
+
+ASK_PREFIX: Final = "needs a person's approval: "
+
+# Bounds for text that enters the event log (characters).
+MAX_SUMMARY: Final = 500
+MAX_PROGRESS: Final = 4000
+MAX_FINAL_TEXT: Final = 20000
+MAX_ERROR_TEXT: Final = 1000
+MAX_GUIDANCE: Final = 4000
+
+# The variables a harness's tools may inherit by default. An adapter sets HOME and TMPDIR to its
+# own private directories, never the parent's.
+DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM")
+
+_CAPABILITY_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_CREDENTIAL_NAME = re.compile(
+    r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH|COOKIE|SESSION", re.IGNORECASE
+)
+_POLL_SECONDS: Final = 0.05
+
+
+class DelegationError(Exception):
+    """A delegation cannot be set up as requested (raised before anything runs)."""
+
+
+class GuidanceRefused(Exception):
+    """Guidance could not be handed to the delegate: the agent cannot take guidance while it runs,
+    or its session has ended. Never silently dropped: the run records it and raises this."""
+
+
+class DelegationUnsupported(Exception):
+    """The agent does not offer what was asked of it (resume, an interrupt, host tools ...)."""
+
+
+# --------------------------------------------------------------------------- request
+
+
+@dataclass(frozen=True)
+class HostCapability:
+    """A host capability offered to the delegate. ``input_schema`` uses the engine's JSON-schema
+    subset (:data:`~slimx_agent.actions.SUPPORTED_SCHEMA_KEYWORDS`), so the host checks every
+    call against it; ``level`` is its effect level, which the policy's level gate reads."""
+
+    name: str
+    description: str
+    input_schema: Mapping[str, Any]
+    level: EffectLevel = EffectLevel.L1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _CAPABILITY_NAME.match(self.name):
+            raise ValueError("a host capability name must be a lower-case identifier")
+        if not isinstance(self.description, str) or not self.description.strip():
+            raise ValueError(f"host capability {self.name!r} needs a description")
+        schema: object = self.input_schema
+        if not isinstance(schema, Mapping) or schema.get("type") != "object":
+            raise ValueError(f"host capability {self.name!r}: the schema must describe an object")
+        unsupported = unsupported_schema_keywords(schema)
+        if unsupported:
+            raise ValueError(
+                f"host capability {self.name!r} uses unsupported schema keywords: "
+                + ", ".join(unsupported)
+            )
+        level: object = self.level
+        if not isinstance(level, EffectLevel):
+            raise TypeError(f"host capability {self.name!r}: level must be an EffectLevel")
+
+
+@dataclass(frozen=True)
+class ContextReference:
+    """A reference to context the delegate may use (a path inside the workspace, a document id, a
+    URL the host already authorized). References, never content."""
+
+    ref: str
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ref, str) or not self.ref.strip():
+            raise ValueError("a context reference must be a non-empty string")
+
+
+def _limit(value: object, what: str, *, integer: bool, zero: bool = False) -> None:
+    if value is None:
+        return
+    number = finite_number(value)
+    if (
+        number is None
+        or (integer and not isinstance(value, int))
+        or number < 0
+        or (number == 0 and not zero)
+    ):
+        kind = "integer" if integer else "number"
+        raise ValueError(
+            f"{what} must be a {'non-negative' if zero else 'positive'} {kind} or null"
+        )
+
+
+@dataclass(frozen=True)
+class DelegationBudget:
+    """Limits for one delegated session (``None``: no limit of its own). ``max_turns`` and
+    ``max_cost`` go to the adapter where its harness enforces them; the runner itself enforces
+    ``max_wall_seconds`` and interrupts once a reported ``max_tokens`` or ``max_cost`` is passed.
+    :func:`start_delegation` caps each by the mandate's budgets."""
+
+    max_turns: int | None = None
+    max_wall_seconds: float | None = None
+    max_tokens: int | None = None
+    max_cost: float | None = None
+
+    def __post_init__(self) -> None:
+        _limit(self.max_turns, "max_turns", integer=True)
+        _limit(self.max_wall_seconds, "max_wall_seconds", integer=False)
+        _limit(self.max_tokens, "max_tokens", integer=True)
+        _limit(self.max_cost, "max_cost", integer=False, zero=True)
+
+
+@dataclass(frozen=True)
+class DelegationRequest:
+    """What a delegate is asked to do and under which authority.
+
+    ``workspace`` is the absolute path of the prepared directory the delegate works in (its
+    working directory). ``authority`` and ``mandate_digest`` are set by :func:`start_delegation`
+    from the mandate itself, so the delegate's instructions and the policy never disagree.
+    ``resume`` names a session to continue (its conversation, not its files); ``variant`` a model
+    or agent variant; ``output_schema`` a JSON schema for a structured final answer, where the
+    harness supports one.
+    """
+
+    objective: str
+    workspace: str
+    deliverables: tuple[str, ...] = ()
+    context: tuple[ContextReference, ...] = ()
+    capabilities: tuple[HostCapability, ...] = ()
+    budget: DelegationBudget = DelegationBudget()
+    resume: str | None = None
+    variant: str | None = None
+    output_schema: Mapping[str, Any] | None = None
+    authority: str = ""
+    mandate_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.objective, str) or not self.objective.strip():
+            raise ValueError("a delegation needs an objective")
+        if not isinstance(self.workspace, str) or not os.path.isabs(self.workspace):
+            raise ValueError("the delegated workspace must be an absolute path")
+        object.__setattr__(self, "deliverables", tuple(self.deliverables))
+        object.__setattr__(self, "context", tuple(self.context))
+        object.__setattr__(self, "capabilities", tuple(self.capabilities))
+        names = [capability.name for capability in self.capabilities]
+        if len(names) != len(set(names)):
+            raise ValueError("host capability names must be unique")
+        for value, what in ((self.resume, "resume"), (self.variant, "variant")):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{what} must be a non-empty string or null")
+        budget: object = self.budget
+        if not isinstance(budget, DelegationBudget):
+            raise TypeError("budget must be a DelegationBudget")
+
+
+# --------------------------------------------------------------------------- actions
+
+
+@dataclass(frozen=True)
+class DelegateAction:
+    """An action the harness is about to take, as its adapter classified it.
+
+    ``reads``/``writes`` are paths exactly as the harness gave them (absolute, or relative to the
+    workspace); the policy checks them and never rewrites them. ``command`` is a command line;
+    ``destinations`` are off-machine destinations (a web host, ``web_search``); ``capability``
+    and ``arguments`` name a host capability call. ``tool`` is the harness's own tool name and
+    ``action_id`` its identity for this call (a tool-use id, for example).
+    """
+
+    kind: str
+    tool: str
+    action_id: str = ""
+    reads: tuple[str, ...] = ()
+    writes: tuple[str, ...] = ()
+    command: str | None = None
+    destinations: tuple[str, ...] = ()
+    capability: str | None = None
+    arguments: Mapping[str, Any] | None = None
+    summary: str = ""
+
+    def describe(self) -> str:
+        """A short, bounded and redacted description for logs."""
+        if self.summary:
+            text = self.summary
+        elif self.kind == COMMAND and self.command:
+            text = f"run: {self.command}"
+        elif self.kind == FILE_CHANGE and self.writes:
+            text = "change " + ", ".join(self.writes)
+        elif self.kind == READ and self.reads:
+            text = "read " + ", ".join(self.reads)
+        elif self.kind == WEB and self.destinations:
+            text = "reach " + ", ".join(self.destinations)
+        elif self.kind == TOOL_CALL and self.capability:
+            text = f"call host capability {self.capability}"
+        else:
+            text = f"{self.kind}: {self.tool}"
+        return redact(text, MAX_SUMMARY)
+
+
+@dataclass(frozen=True)
+class ActionDecision:
+    """The host's answer for one action: allow, deny with a reason the delegate reads, or allow
+    with changed input (only where the adapter supports it; otherwise the adapter denies)."""
+
+    allowed: bool
+    reason: str = ""
+    reason_code: str = ""
+    updated_input: Mapping[str, Any] | None = None
+
+    @classmethod
+    def allow(cls) -> ActionDecision:
+        return cls(True, "", REASON_ALLOWED)
+
+    @classmethod
+    def deny(cls, reason: str, reason_code: str = "") -> ActionDecision:
+        return cls(False, reason, reason_code)
+
+    @classmethod
+    def allow_with_input(cls, updated_input: Mapping[str, Any]) -> ActionDecision:
+        return cls(True, "", REASON_ALLOWED, dict(updated_input))
+
+
+type Decide = Callable[[DelegateAction], ActionDecision]
+type Asker = Callable[[DelegateAction, str], ActionDecision]
+
+
+@dataclass(frozen=True)
+class CapabilityResult:
+    """What a host capability returned to the delegate: text, or an error the delegate reads."""
+
+    text: str
+    is_error: bool = False
+
+
+type Invoke = Callable[[str, Mapping[str, Any]], CapabilityResult]
+type CapabilityHandler = Callable[[Mapping[str, Any]], object]
+
+
+# --------------------------------------------------------------------------- events
+
+
+@dataclass(frozen=True)
+class DelegateUsage:
+    """Usage of one session: total tokens and cost, each marked ``reported`` (the harness counted
+    it), ``estimated`` (the harness computed it, cost from a price table for example) or
+    ``unknown``. An unknown figure is ``None``, never invented."""
+
+    tokens: int | None = None
+    tokens_basis: str = UNKNOWN
+    cost: float | None = None
+    cost_basis: str = UNKNOWN
+
+    def __post_init__(self) -> None:
+        problem = usage_problem(self.tokens, self.cost)
+        if problem is not None:
+            raise ValueError(problem)
+        for value, basis in ((self.tokens, self.tokens_basis), (self.cost, self.cost_basis)):
+            if basis not in USAGE_BASES:
+                raise ValueError("a usage basis must be reported, estimated or unknown")
+            if (value is None) != (basis == UNKNOWN):
+                raise ValueError("a usage figure is None exactly when its basis is unknown")
+        if self.cost is not None:
+            object.__setattr__(self, "cost", finite_number(self.cost))
+
+
+UNKNOWN_USAGE: Final = DelegateUsage()
+
+
+@dataclass(frozen=True)
+class DelegateError:
+    """A typed failure: ``code`` is one of the ``ERROR_*`` codes; ``message`` is bounded text."""
+
+    code: str
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class StartedEvent:
+    session: str
+    agent: str
+    agent_version: str = ""
+    model: str = ""
+    type: ClassVar[str] = "started"
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    text: str
+    type: ClassVar[str] = "progress"
+
+
+@dataclass(frozen=True)
+class ActionEvent:
+    """An action the harness took, as observed: ``outcome`` is ``succeeded``, ``failed`` or
+    ``unknown``; ``exit_code`` is set only where the harness reported one; ``decided`` is the
+    adapter's statement that the host was asked about this very action before it ran."""
+
+    kind: str
+    tool: str
+    summary: str
+    outcome: str = OUTCOME_UNKNOWN
+    exit_code: int | None = None
+    action_id: str = ""
+    decided: bool = False
+    type: ClassVar[str] = "action"
+
+
+@dataclass(frozen=True)
+class ApprovalRequestedEvent:
+    """The harness asked for approval of an action, as it presents it."""
+
+    kind: str
+    tool: str
+    summary: str
+    action_id: str = ""
+    type: ClassVar[str] = "approval_requested"
+
+
+@dataclass(frozen=True)
+class UsageEvent:
+    """Cumulative usage of the session so far."""
+
+    usage: DelegateUsage
+    type: ClassVar[str] = "usage"
+
+
+@dataclass(frozen=True)
+class FinishedEvent:
+    text: str
+    structured_output: Any = None
+    type: ClassVar[str] = "finished"
+
+
+@dataclass(frozen=True)
+class FailedEvent:
+    error: DelegateError
+    type: ClassVar[str] = "failed"
+
+
+@dataclass(frozen=True)
+class InterruptedEvent:
+    reason: str = ""
+    type: ClassVar[str] = "interrupted"
+
+
+@dataclass(frozen=True)
+class DecisionEvent:
+    """The host's decision on one action (recorded by the runner)."""
+
+    kind: str
+    tool: str
+    summary: str
+    allowed: bool
+    reason_code: str
+    reason: str = ""
+    action_id: str = ""
+    type: ClassVar[str] = "decision"
+
+
+@dataclass(frozen=True)
+class GuidanceEvent:
+    """Guidance a person sent while the delegate ran, and whether the adapter took it."""
+
+    text: str
+    delivered: bool
+    reason: str = ""
+    type: ClassVar[str] = "guidance"
+
+
+@dataclass(frozen=True)
+class BudgetEvent:
+    """The runner stopped the session because a limit was reached."""
+
+    limit: str
+    value: float
+    maximum: float
+    type: ClassVar[str] = "budget_exhausted"
+
+
+type DelegateEvent = (
+    StartedEvent
+    | ProgressEvent
+    | ActionEvent
+    | ApprovalRequestedEvent
+    | UsageEvent
+    | FinishedEvent
+    | FailedEvent
+    | InterruptedEvent
+    | DecisionEvent
+    | GuidanceEvent
+    | BudgetEvent
+)
+EVENT_CLASSES: tuple[type, ...] = (
+    StartedEvent,
+    ProgressEvent,
+    ActionEvent,
+    ApprovalRequestedEvent,
+    UsageEvent,
+    FinishedEvent,
+    FailedEvent,
+    InterruptedEvent,
+    DecisionEvent,
+    GuidanceEvent,
+    BudgetEvent,
+)
+type Emit = Callable[[DelegateEvent], None]
+
+
+def event_to_dict(event: DelegateEvent) -> dict[str, Any]:
+    """An event as a JSON-ready mapping, its ``type`` first."""
+    return {"type": event.type, **dataclasses.asdict(event)}
+
+
+@dataclass(frozen=True)
+class EventRecord:
+    """One event in the run's log, with its order and the seconds since the run started."""
+
+    sequence: int
+    elapsed: float
+    event: DelegateEvent
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sequence": self.sequence,
+            "elapsed": round(self.elapsed, 3),
+            **event_to_dict(self.event),
+        }
+
+
+# --------------------------------------------------------------------------- result
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """An action the host refused, with the reason the delegate was given."""
+
+    kind: str
+    tool: str
+    summary: str
+    reason_code: str
+    reason: str
+    action_id: str = ""
+
+
+@dataclass(frozen=True)
+class FileState:
+    """One path in a workspace snapshot. ``kind`` is ``file``, ``symlink`` or ``other`` (a FIFO,
+    a socket, a device, a directory the runner cannot list); ``digest`` is ``sha256:<hex>`` of a
+    file's content or a link's target text (``unreadable:<size>:<mtime_ns>`` for a file the runner
+    cannot read); ``target`` is a link's target."""
+
+    kind: str
+    digest: str
+    executable: bool = False
+    target: str = ""
+
+
+@dataclass(frozen=True)
+class FileChange:
+    path: str
+    change: str  # created | modified | deleted
+    before: FileState | None
+    after: FileState | None
+
+
+@dataclass(frozen=True)
+class WorkspaceDelta:
+    """What changed in the workspace between two snapshots, as the runner computed it."""
+
+    changes: tuple[FileChange, ...] = ()
+
+    def paths(self, change: str) -> tuple[str, ...]:
+        return tuple(item.path for item in self.changes if item.change == change)
+
+    @property
+    def created(self) -> tuple[str, ...]:
+        return self.paths("created")
+
+    @property
+    def modified(self) -> tuple[str, ...]:
+        return self.paths("modified")
+
+    @property
+    def deleted(self) -> tuple[str, ...]:
+        return self.paths("deleted")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "changes": [
+                {
+                    "path": item.path,
+                    "change": item.change,
+                    "before": None if item.before is None else item.before.digest,
+                    "after": None if item.after is None else item.after.digest,
+                }
+                for item in self.changes
+            ]
+        }
+
+
+@dataclass(frozen=True)
+class Violation:
+    """A change in the delta the policy would not have allowed."""
+
+    path: str
+    change: str
+    reason_code: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class DelegationResult:
+    """The outcome of one delegated session.
+
+    An adapter returns what it knows: status, summary, session, usage, error, structured output,
+    and the ``control`` / ``observation`` it can claim for the session that ran. The runner then
+    completes it from its own records (counts of observed actions by kind, what it refused, the
+    violations its delta check found) and lowers each label to what the agent's static
+    capabilities and the runner's own evidence support. It never raises a label.
+    """
+
+    status: str
+    summary: str = ""
+    session: str | None = None
+    usage: DelegateUsage = UNKNOWN_USAGE
+    actions: Mapping[str, int] = field(default_factory=dict)
+    control: str = CONTROL_ENVIRONMENT_ONLY
+    observation: str = OBSERVATION_FINAL_ONLY
+    refused: tuple[Refusal, ...] = ()
+    violations: tuple[Violation, ...] = ()
+    error: DelegateError | None = None
+    structured_output: Any = None
+    agent: str = ""
+    model: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in STATUSES:
+            raise ValueError("a delegation status must be completed, failed or interrupted")
+        if self.control not in CONTROL_LABELS:
+            raise ValueError("control must be per_action, escalations_only or environment_only")
+        if self.observation not in OBSERVATION_LABELS:
+            raise ValueError("observation must be per_action or final_only")
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
+class DelegationOutcome:
+    """What :func:`run_delegation` returns: the result, the delta the runner computed, the log."""
+
+    result: DelegationResult
+    delta: WorkspaceDelta
+    events: tuple[EventRecord, ...]
+
+
+# --------------------------------------------------------------------------- the adapter seam
+
+
+@dataclass(frozen=True)
+class AgentCapabilities:
+    """What an adapter's harness offers, independent of any one session.
+
+    ``approvals``: which actions the host can decide (``per_action``, ``escalations_only`` or
+    ``none``); ``action_events``: whether individual actions are observed as they happen;
+    ``changed_input``: whether an allowed action may run with input the host changed."""
+
+    guidance: bool = False
+    interrupt: bool = False
+    resume: bool = False
+    approvals: str = APPROVALS_NONE
+    changed_input: bool = False
+    action_events: bool = False
+    host_tools: bool = False
+    structured_output: bool = False
+
+    def __post_init__(self) -> None:
+        if self.approvals not in APPROVALS:
+            raise ValueError("approvals must be per_action, escalations_only or none")
+
+    @property
+    def control_ceiling(self) -> str:
+        """The strongest ``control`` label a session of this agent can truthfully carry."""
+        if self.approvals == APPROVALS_PER_ACTION:
+            return CONTROL_PER_ACTION
+        if self.approvals == APPROVALS_ESCALATIONS_ONLY:
+            return CONTROL_ESCALATIONS_ONLY
+        return CONTROL_ENVIRONMENT_ONLY
+
+    @property
+    def observation_ceiling(self) -> str:
+        """The strongest ``observation`` label a session of this agent can truthfully carry."""
+        return OBSERVATION_PER_ACTION if self.action_events else OBSERVATION_FINAL_ONLY
+
+
+class DelegateSession(Protocol):
+    """A running delegated session. Every method may be called from any thread.
+
+    ``send_guidance`` hands a person's text to the running delegate or raises
+    :class:`GuidanceRefused`; ``interrupt`` asks it to stop its current work (the session then
+    finishes ``interrupted``); ``wait`` returns the result, or ``None`` once ``timeout`` seconds
+    pass first; ``close`` ends the harness process (``wait`` then returns promptly).
+    """
+
+    def send_guidance(self, text: str) -> None: ...
+
+    def interrupt(self) -> None: ...
+
+    def wait(self, timeout: float | None = None) -> DelegationResult | None: ...
+
+    def close(self) -> None: ...
+
+
+class ExternalAgent(Protocol):
+    """An external agent harness behind an adapter.
+
+    ``start`` begins one session for the request. ``decide`` is the host's callback for each
+    action the harness is about to take: an adapter that cannot ask must not claim it did.
+    ``emit`` receives the session's events. ``environment`` is the only part of the parent
+    environment the harness's tools may receive. ``invoke`` routes a call of an offered host
+    capability back to the host. Provider authentication and session state stay inside the
+    adapter."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def capabilities(self) -> AgentCapabilities: ...
+
+    def start(
+        self,
+        request: DelegationRequest,
+        decide: Decide,
+        emit: Emit,
+        *,
+        environment: Mapping[str, str],
+        invoke: Invoke,
+    ) -> DelegateSession: ...
+
+
+# --------------------------------------------------------------------------- redaction
+
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"xox[abposr]-[A-Za-z0-9\-]{10,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
+)
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|token|secret|password|passwd|authorization|"
+    r"credential)[A-Za-z0-9_\-]*)(\s*[:=]\s*)(bearer\s+|basic\s+)?(\"[^\"]*\"|'[^']*'|\S+)"
+)
+REDACTED: Final = "[redacted]"
+
+
+def redact(text: object, limit: int) -> str:
+    """``text`` with credential-shaped values replaced and bounded to ``limit`` characters (a
+    clipped text ends with ``…``). A best effort for logs and never a boundary: the environment
+    keeps credentials away from the delegate in the first place."""
+    value = text if isinstance(text, str) else str(text)
+    for pattern in _SECRET_PATTERNS:
+        value = pattern.sub(REDACTED, value)
+    value = _SECRET_ASSIGNMENT.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}{match.group(3) or ''}{REDACTED}", value
+    )
+    if len(value) > limit:
+        value = value[: max(limit - 1, 0)] + "…"
+    return value
+
+
+def _sanitized(event: DelegateEvent) -> DelegateEvent:
+    if isinstance(event, ProgressEvent):
+        return replace(event, text=redact(event.text, MAX_PROGRESS))
+    if isinstance(event, ActionEvent | ApprovalRequestedEvent | DecisionEvent):
+        return replace(event, summary=redact(event.summary, MAX_SUMMARY))
+    if isinstance(event, FinishedEvent):
+        return replace(event, text=redact(event.text, MAX_FINAL_TEXT))
+    if isinstance(event, FailedEvent):
+        message = redact(event.error.message, MAX_ERROR_TEXT)
+        return replace(event, error=replace(event.error, message=message))
+    if isinstance(event, GuidanceEvent):
+        return replace(event, text=redact(event.text, MAX_GUIDANCE))
+    return event
+
+
+# --------------------------------------------------------------------------- the policy
+
+
+def _join(names: Collection[str]) -> str:
+    return ", ".join(sorted(names))
+
+
+def authority_summary(mandate: Mandate, capabilities: Sequence[HostCapability] = ()) -> str:
+    """The plain-language authority a delegate works under, rendered from the mandate that
+    :class:`DelegatePolicy` enforces, for the delegate's instructions."""
+    scope = mandate.scope
+    lines = [
+        (
+            "You work only inside the delegated workspace (your working directory). Reading or "
+            "writing outside it is refused."
+        ),
+        (
+            "Name paths exactly: inside the workspace, with no '.', '..' or empty segment, and "
+            "not through a symbolic link."
+        ),
+    ]
+    if scope.file_globs:
+        lines.append(f"You may change files matching: {_join(scope.file_globs)}.")
+    else:
+        lines.append("You may not change any file without a person's approval.")
+    if scope.protected_paths:
+        lines.append(f"Never change these protected paths: {_join(scope.protected_paths)}.")
+    if "*" in scope.allowed_commands:
+        lines.append("You may run commands.")
+    elif scope.allowed_commands:
+        lines.append(
+            "You may run only commands that start with: "
+            + "; ".join(sorted(scope.allowed_commands))
+            + " (no shell syntax such as pipes, redirection or ';')."
+        )
+    else:
+        lines.append("You may not run commands.")
+    if scope.destinations:
+        lines.append(f"Network destinations you may reach: {_join(scope.destinations)}.")
+    else:
+        lines.append("You may not reach the network (no web fetch, no web search).")
+    if capabilities:
+        names = ", ".join(capability.name for capability in capabilities)
+        lines.append(f"Host capabilities offered to you: {names}.")
+    if mandate.auto_level is None:
+        lines.append("Every action needs a person's approval.")
+    lines.append(
+        "The host checks each action. A refused action returns its reason: do not try to work "
+        "around a refusal; finish and explain what you could not do."
+    )
+    return "\n".join(lines)
+
+
+_KIND_LEVEL: Mapping[str, EffectLevel] = {
+    READ: EffectLevel.L0,
+    INTERNAL: EffectLevel.L0,
+    SUBAGENT: EffectLevel.L0,
+    WEB: EffectLevel.L1,
+    TOOL_CALL: EffectLevel.L1,
+    COMMAND: EffectLevel.L2,
+    FILE_CHANGE: EffectLevel.L2,
+}
+
+
+def _reason(code: str) -> str:
+    return _POLICY_TEXT.get(code) or reason_text(code)
+
+
+def _refuse(code: str, text: str = "") -> ActionDecision:
+    return ActionDecision.deny(text or _reason(code), code)
+
+
+class DelegatePolicy:
+    """The host's decision for each action a delegate is about to take, derived from a mandate.
+
+    Pass the mandate already capped by the run's stored policy (:meth:`Mandate.effective`). For
+    each action, in order:
+
+    1. **refuse** what cannot be classified (``other``, an unknown kind, a missing claim); a path
+       outside the workspace, reads included, whatever the write scope; a path that is not in its
+       exact canonical form or that passes through a symbolic link; a host capability that was
+       not offered or whose arguments do not match its schema; a subagent when they are refused;
+    2. **ask** by the engine's rule for each kind of claim: a written file through
+       :meth:`Mandate.write_verdict` (out of scope, protected), a command through
+       :func:`~slimx_agent.actions.command_allowed`, a destination through the scope's
+       destinations; then the effect level through :func:`~slimx_agent.mandate.level_gate`
+       (reads, bookkeeping and subagents L0, web L1, commands and file changes L2, a host
+       capability its declared level);
+    3. **allow** everything else.
+
+    An ask is a refusal the delegate can read (``needs a person's approval: ...``) unless the
+    host supplied an ``asker``, whose decision then stands; files a person approved this way are
+    remembered, so the post-run delta check accepts them. A subagent's own actions are decided one
+    by one like any other.
+
+    Limits: paths are matched literally and case-sensitively, as in the engine. The symbolic-link
+    check is made when the action is decided, so a link swapped in afterwards is caught only by
+    the delta check (a link left in the workspace that points outside it is a violation). A
+    command's own reads and writes are invisible here.
+    """
+
+    def __init__(
+        self,
+        mandate: Mandate,
+        workspace: str | os.PathLike[str],
+        *,
+        capabilities: Sequence[HostCapability] = (),
+        asker: Asker | None = None,
+        allow_subagents: bool = True,
+    ) -> None:
+        root = os.path.realpath(os.fspath(workspace))
+        if not os.path.isdir(root):
+            raise DelegationError("the delegated workspace must be an existing directory")
+        if root == os.path.dirname(root):
+            raise DelegationError("the delegated workspace may not be a filesystem root")
+        self.mandate = mandate
+        self.root = root
+        self._capabilities = {capability.name: capability for capability in capabilities}
+        self._asker = asker
+        self._allow_subagents = allow_subagents
+        self._approved_writes: set[str] = set()
+        self._lock = threading.Lock()
+
+    @property
+    def approved_writes(self) -> frozenset[str]:
+        """Workspace-relative files a person approved writing during this delegation."""
+        with self._lock:
+            return frozenset(self._approved_writes)
+
+    def relative(self, path: object) -> tuple[str | None, str | None]:
+        """``(relative path, None)`` for a path inside the workspace in its exact canonical form
+        (``""`` for the workspace itself), else ``(None, reason code)``."""
+        if not isinstance(path, str) or not path:
+            return None, REASON_NOT_CANONICAL
+        if path.startswith("/"):
+            if path == self.root:
+                return "", None
+            prefix = self.root + "/"
+            if not path.startswith(prefix):
+                return None, REASON_OUTSIDE_WORKSPACE
+            relative = path[len(prefix) :]
+        else:
+            relative = path
+        if path_problem(relative) is not None:
+            return None, REASON_NOT_CANONICAL
+        full = f"{self.root}/{relative}"
+        if os.path.realpath(full) != full:
+            return None, REASON_SYMBOLIC_LINK
+        return relative, None
+
+    def decide(self, action: DelegateAction) -> ActionDecision:
+        """The decision for one action (see the class docstring). Never raises: an action the
+        policy cannot evaluate is refused."""
+        try:
+            return self._decide(action)
+        except Exception:  # noqa: BLE001 - an action the policy cannot evaluate is refused
+            return _refuse(REASON_HOST_ERROR)
+
+    def _decide(self, action: DelegateAction) -> ActionDecision:
+        kind: object = action.kind
+        if not isinstance(kind, str) or kind not in ACTION_KINDS or kind == OTHER:
+            return _refuse(REASON_UNCLASSIFIED)
+        if (
+            (kind == READ and not action.reads)
+            or (kind == FILE_CHANGE and not action.writes)
+            or (kind == COMMAND and not (isinstance(action.command, str) and action.command))
+            or (kind == WEB and not action.destinations)
+            or (kind == TOOL_CALL and not action.capability)
+        ):
+            return _refuse(REASON_UNCLASSIFIED)
+        for path in action.reads:
+            problem = self.relative(path)[1]
+            if problem is not None:
+                return _refuse(problem)
+        written: list[str] = []
+        for path in action.writes:
+            relative, problem = self.relative(path)
+            if problem is not None or not relative:
+                return _refuse(problem or REASON_NOT_CANONICAL)
+            written.append(relative)
+        if kind == SUBAGENT and not self._allow_subagents:
+            return _refuse(REASON_SUBAGENTS_REFUSED)
+        level = _KIND_LEVEL[kind]
+        if kind == TOOL_CALL:
+            capability = self._capabilities.get(str(action.capability))
+            if capability is None:
+                return _refuse(REASON_CAPABILITY_NOT_OFFERED)
+            arguments: object = {} if action.arguments is None else action.arguments
+            if schema_error(capability.input_schema, arguments, "arguments") is not None:
+                return _refuse(REASON_INVALID_ARGUMENTS, "Its arguments do not match the schema.")
+            level = capability.level
+        ask = self._ask_reason(action, written, level)
+        if ask is None:
+            return ActionDecision.allow()
+        if self._asker is None:
+            return ActionDecision.deny(ASK_PREFIX + reason_text(ask), ask)
+        decision: object = self._asker(action, reason_text(ask))  # a host callable, unchecked
+        if not isinstance(decision, ActionDecision):
+            return _refuse(REASON_HOST_ERROR)
+        if not decision.allowed:
+            return ActionDecision.deny(
+                decision.reason or _reason(REASON_ASKER_DENIED), REASON_ASKER_DENIED
+            )
+        if decision.updated_input is None:
+            with self._lock:
+                self._approved_writes.update(written)
+        return decision
+
+    def _ask_reason(
+        self, action: DelegateAction, written: Sequence[str], level: EffectLevel
+    ) -> str | None:
+        scope = self.mandate.scope
+        if written:
+            reason = self.mandate.write_verdict(written)
+            if reason is not None:
+                return reason
+        if action.command is not None and not command_allowed(
+            action.command, scope.allowed_commands
+        ):
+            return REASON_COMMAND_NOT_IN_SCOPE
+        if any(destination not in scope.destinations for destination in action.destinations):
+            return REASON_DESTINATION_NOT_IN_SCOPE
+        return _level_reason(self.mandate, level)
+
+    def check_delta(self, delta: WorkspaceDelta) -> tuple[Violation, ...]:
+        """Every change in ``delta`` the policy would not have allowed: a path that is not
+        canonical; something that is neither a file nor a symbolic link; a symbolic link that
+        points outside the workspace; and, unless a person approved that file during the run, a
+        change the file rule (:meth:`Mandate.write_verdict`) or the level gate for a file change
+        would have asked about."""
+        approved = self.approved_writes
+        level_reason = _level_reason(self.mandate, EffectLevel.L2)
+        found: list[Violation] = []
+        for item in delta.changes:
+            after = item.after
+            code: str | None
+            if path_problem(item.path) is not None:
+                code = REASON_NOT_CANONICAL
+            elif after is not None and after.kind == "other":
+                code = REASON_SPECIAL_FILE
+            elif (
+                after is not None
+                and after.kind == "symlink"
+                and _link_escapes(self.root, item.path, after.target)
+            ):
+                code = REASON_SYMLINK_ESCAPES
+            elif item.path in approved:
+                code = None
+            else:
+                code = self.mandate.write_verdict([item.path]) or level_reason
+            if code is not None:
+                found.append(Violation(item.path, item.change, code, _reason(code)))
+        return tuple(found)
+
+
+def _level_reason(mandate: Mandate, level: EffectLevel) -> str | None:
+    return level_gate(
+        level,
+        auto_level=mandate.auto_level,
+        per_use_consent=False,
+        consented=False,
+        review_mark=False,
+    )
+
+
+def _link_escapes(root: str, path: str, target: str) -> bool:
+    if os.path.isabs(target):
+        resolved = os.path.normpath(target)
+    else:
+        resolved = os.path.normpath(os.path.join(root, os.path.dirname(path), target))
+    return not (bool(target) and (resolved == root or resolved.startswith(root + "/")))
+
+
+# --------------------------------------------------------------------------- snapshots
+
+
+def _file_digest(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
+def _walk(root: str, prefix: str, states: dict[str, FileState]) -> None:
+    try:
+        with os.scandir(f"{root}/{prefix}" if prefix else root) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except OSError:
+        states[prefix] = FileState("other", "unlistable")
+        return
+    for entry in entries:
+        relative = f"{prefix}/{entry.name}" if prefix else entry.name
+        info = entry.stat(follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            _walk(root, relative, states)
+        elif stat.S_ISLNK(info.st_mode):
+            target = os.readlink(entry.path)
+            text = target.encode("utf-8", "surrogateescape")
+            states[relative] = FileState(
+                "symlink", "sha256:" + hashlib.sha256(text).hexdigest(), target=target
+            )
+        elif stat.S_ISREG(info.st_mode):
+            try:
+                digest = _file_digest(entry.path)
+            except OSError:
+                digest = f"unreadable:{info.st_size}:{info.st_mtime_ns}"
+            states[relative] = FileState("file", digest, bool(info.st_mode & 0o111))
+        else:
+            states[relative] = FileState("other", f"mode:{stat.S_IFMT(info.st_mode)}")
+
+
+def snapshot_workspace(workspace: str | os.PathLike[str]) -> dict[str, FileState]:
+    """Every path under ``workspace`` that is not a directory (relative, ``/``-separated), with
+    its state. Directories are walked without following symbolic links; ``.git`` and everything
+    else is included, so a change anywhere is seen. Empty directories are not tracked."""
+    states: dict[str, FileState] = {}
+    _walk(os.path.realpath(os.fspath(workspace)), "", states)
+    return states
+
+
+def workspace_delta(
+    before: Mapping[str, FileState], after: Mapping[str, FileState]
+) -> WorkspaceDelta:
+    """The created, modified and deleted paths between two snapshots, sorted by path."""
+    changes: list[FileChange] = []
+    for path in sorted(set(before) | set(after)):
+        old, new = before.get(path), after.get(path)
+        if old is None:
+            changes.append(FileChange(path, "created", None, new))
+        elif new is None:
+            changes.append(FileChange(path, "deleted", old, None))
+        elif old != new:
+            changes.append(FileChange(path, "modified", old, new))
+    return WorkspaceDelta(tuple(changes))
+
+
+# --------------------------------------------------------------------------- the runner
+
+
+def delegation_environment(
+    allowlist: Collection[str] = DEFAULT_ENV_ALLOWLIST,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """The part of the parent environment an adapter may pass to its harness's tools: the names
+    in ``allowlist`` that are set, and nothing else. A credential-like name in the allowlist is
+    refused: the adapter owns its own authentication."""
+    source = os.environ if environ is None else environ
+    for name in allowlist:
+        if not isinstance(name, str) or not _ENV_NAME.match(name):
+            raise DelegationError(f"{name!r} is not an environment variable name")
+        if _CREDENTIAL_NAME.search(name):
+            raise DelegationError(
+                f"{name} looks like a credential; credentials never reach a delegate's tools "
+                "(the adapter owns its own authentication)"
+            )
+    return {name: source[name] for name in allowlist if name in source}
+
+
+def _capped[N: (int, float)](own: N | None, parent: N | None) -> N | None:
+    if own is None:
+        return parent
+    if parent is None:
+        return own
+    return min(own, parent)
+
+
+def effective_budget(budget: DelegationBudget, mandate: Mandate) -> DelegationBudget:
+    """``budget`` capped by the mandate's: a delegate never gets more wall time, tokens or cost
+    than the run it belongs to allows."""
+    limits = mandate.budgets
+    wall = limits.max_wall_seconds
+    return DelegationBudget(
+        max_turns=budget.max_turns,
+        max_wall_seconds=_capped(budget.max_wall_seconds, None if wall is None else float(wall)),
+        max_tokens=_capped(budget.max_tokens, limits.max_tokens),
+        max_cost=_capped(budget.max_cost, limits.max_cost),
+    )
+
+
+def _weaker(claimed: str, ceiling: str, order: Sequence[str]) -> str:
+    return order[min(order.index(claimed), order.index(ceiling))]
+
+
+class DelegationRun:
+    """One running delegation, from :func:`start_delegation`. :meth:`send_guidance`,
+    :meth:`interrupt` and :meth:`close` may be called from any thread while another thread waits
+    in :meth:`wait`."""
+
+    def __init__(
+        self,
+        agent: ExternalAgent,
+        request: DelegationRequest,
+        policy: DelegatePolicy,
+        *,
+        environment: Mapping[str, str],
+        handlers: Mapping[str, CapabilityHandler],
+        on_event: Callable[[EventRecord], None] | None,
+        interrupt_grace: float,
+    ) -> None:
+        self.agent = agent
+        self.request = request
+        self.policy = policy
+        self.capabilities = agent.capabilities
+        self._handlers = dict(handlers)
+        self._offered = {capability.name: capability for capability in request.capabilities}
+        self._on_event = on_event
+        self._grace = interrupt_grace
+        self._lock = threading.Lock()
+        self._events: list[EventRecord] = []
+        self._refused: list[Refusal] = []
+        self._decided: set[str] = set()
+        self._usage: DelegateUsage | None = None
+        self._budget_stop: BudgetEvent | None = None
+        self._finished = False
+        self._outcome: DelegationOutcome | None = None
+        self._started = time.monotonic()
+        self._before = snapshot_workspace(policy.root)
+        self._session: DelegateSession | None = None
+        self._start_error: DelegateError | None = None
+        try:
+            self._session = agent.start(
+                request,
+                self._decide,
+                self._emit,
+                environment=dict(environment),
+                invoke=self._invoke,
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed start is a failed delegation
+            message = redact(f"{type(exc).__name__}: {exc}", MAX_ERROR_TEXT)
+            self._start_error = DelegateError(ERROR_START, message)
+            self._emit(FailedEvent(self._start_error))
+
+    # -- callbacks the adapter calls, from any thread -------------------------------------
+
+    def _emit(self, event: DelegateEvent) -> None:
+        if not isinstance(event, EVENT_CLASSES):
+            return
+        clean = _sanitized(event)
+        with self._lock:
+            record = EventRecord(len(self._events) + 1, time.monotonic() - self._started, clean)
+            self._events.append(record)
+            if isinstance(clean, UsageEvent):
+                self._usage = clean.usage
+                self._note_usage(clean.usage)
+        if self._on_event is not None:
+            try:
+                self._on_event(record)
+            except Exception:  # noqa: BLE001, S110 - an observer cannot break the run
+                pass
+
+    def _note_usage(self, usage: DelegateUsage) -> None:
+        budget = self.request.budget
+        if self._budget_stop is not None:
+            return
+        tokens, cost = usage.tokens, usage.cost
+        if budget.max_tokens is not None and tokens is not None and tokens > budget.max_tokens:
+            self._budget_stop = BudgetEvent("tokens", tokens, budget.max_tokens)
+        elif budget.max_cost is not None and cost is not None and cost > budget.max_cost:
+            self._budget_stop = BudgetEvent("cost", cost, budget.max_cost)
+
+    def _decide(self, action: DelegateAction) -> ActionDecision:
+        decision = self.policy.decide(action)
+        summary = action.describe()
+        with self._lock:
+            if not decision.allowed:
+                self._refused.append(
+                    Refusal(
+                        action.kind,
+                        action.tool,
+                        summary,
+                        decision.reason_code,
+                        decision.reason,
+                        action.action_id,
+                    )
+                )
+            elif action.action_id:
+                self._decided.add(action.action_id)
+        self._emit(
+            DecisionEvent(
+                action.kind,
+                action.tool,
+                summary,
+                decision.allowed,
+                decision.reason_code,
+                decision.reason,
+                action.action_id,
+            )
+        )
+        return decision
+
+    def _invoke(self, name: str, arguments: Mapping[str, Any]) -> CapabilityResult:
+        capability = self._offered.get(name)
+        handler = self._handlers.get(name)
+        if capability is None or handler is None:
+            return CapabilityResult(_reason(REASON_CAPABILITY_NOT_OFFERED), is_error=True)
+        problem = schema_error(capability.input_schema, dict(arguments), "arguments")
+        if problem is not None:
+            return CapabilityResult(problem, is_error=True)
+        try:
+            value = handler(arguments)
+        except Exception as exc:  # noqa: BLE001 - a failing capability is an error result
+            return CapabilityResult(f"the host capability failed ({type(exc).__name__})", True)
+        if isinstance(value, CapabilityResult):
+            return value
+        if isinstance(value, str):
+            return CapabilityResult(value)
+        return CapabilityResult(json.dumps(value, sort_keys=True, default=str))
+
+    # -- host controls --------------------------------------------------------------------
+
+    def send_guidance(self, text: str) -> None:
+        """Hand a person's guidance to the running delegate. When the agent cannot take guidance
+        while it runs, or the session has ended, the refusal is recorded and
+        :class:`GuidanceRefused` raised: guidance is never silently dropped."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("guidance must be non-empty text")
+        if len(text) > MAX_GUIDANCE:
+            raise ValueError(f"guidance is limited to {MAX_GUIDANCE} characters")
+        session = self._session
+        reason = ""
+        if not self.capabilities.guidance:
+            reason = "this agent cannot take guidance while it runs"
+        elif session is None or self._finished:
+            reason = "the delegated session has ended"
+        else:
+            try:
+                session.send_guidance(text)
+            except GuidanceRefused as exc:
+                reason = str(exc) or "the agent refused the guidance"
+            except Exception as exc:  # noqa: BLE001 - reported as refused, never dropped
+                reason = f"the agent could not take the guidance ({type(exc).__name__})"
+        self._emit(GuidanceEvent(text, delivered=not reason, reason=reason))
+        if reason:
+            raise GuidanceRefused(reason)
+
+    def interrupt(self) -> None:
+        """Ask the delegate to stop its current work, where the agent supports it."""
+        if not self.capabilities.interrupt:
+            raise DelegationUnsupported(f"{self.agent.name} cannot be interrupted; close it")
+        if self._session is not None and not self._finished:
+            self._session.interrupt()
+
+    def close(self) -> None:
+        """End the harness process now."""
+        if self._session is not None:
+            self._session.close()
+
+    # -- completion -----------------------------------------------------------------------
+
+    def _limit_reached(self) -> BudgetEvent | None:
+        with self._lock:
+            if self._budget_stop is not None:
+                return self._budget_stop
+        wall = self.request.budget.max_wall_seconds
+        elapsed = time.monotonic() - self._started
+        if wall is not None and elapsed >= wall:
+            return BudgetEvent("wall_seconds", round(elapsed, 3), wall)
+        return None
+
+    def _stop(self, session: DelegateSession) -> None:
+        try:
+            if self.capabilities.interrupt:
+                session.interrupt()
+            else:
+                session.close()
+        except Exception:  # noqa: BLE001, S110 - the close below still ends it
+            pass
+
+    def _await_result(self) -> tuple[DelegationResult, BudgetEvent | None]:
+        session = self._session
+        if session is None:
+            error = self._start_error or DelegateError(ERROR_START, "the session did not start")
+            return DelegationResult(FAILED, summary=error.message, error=error), None
+        stop: BudgetEvent | None = None
+        stopped_at = 0.0
+        closed_at: float | None = None
+        while True:
+            try:
+                result = session.wait(timeout=_POLL_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - a failing session is a failed delegation
+                error = DelegateError(ERROR_INTERNAL, f"{type(exc).__name__}: {exc}")
+                return DelegationResult(FAILED, summary="the session failed", error=error), stop
+            if result is not None:
+                return result, stop
+            now = time.monotonic()
+            if stop is None:
+                stop = self._limit_reached()
+                if stop is not None:
+                    self._emit(stop)
+                    self._stop(session)
+                    stopped_at = now
+            elif closed_at is None:
+                if now - stopped_at >= self._grace:
+                    try:
+                        session.close()
+                    except Exception:  # noqa: BLE001, S110 - judged by the next wait
+                        pass
+                    closed_at = now
+            elif now - closed_at >= self._grace:
+                error = DelegateError(ERROR_DID_NOT_STOP, "the session did not stop when asked")
+                return DelegationResult(FAILED, summary=error.message, error=error), stop
+
+    def wait(self) -> DelegationOutcome:
+        """Wait for the session, enforcing the wall-clock, token and cost budgets; then compute
+        the delta from the workspace, check it against the policy, and return the outcome."""
+        if self._outcome is not None:
+            return self._outcome
+        raw, stop = self._await_result()
+        self._finished = True
+        delta = workspace_delta(self._before, snapshot_workspace(self.policy.root))
+        violations = self.policy.check_delta(delta)
+        with self._lock:
+            events = tuple(self._events)
+            refused = tuple(self._refused)
+            decided = set(self._decided)
+            last_usage = self._usage
+        counts: dict[str, int] = {}
+        undecided = False
+        for record in events:
+            event = record.event
+            if isinstance(event, ActionEvent):
+                counts[event.kind] = counts.get(event.kind, 0) + 1
+                undecided = undecided or not (event.decided and event.action_id in decided)
+        control = _weaker(raw.control, self.capabilities.control_ceiling, CONTROL_LABELS)
+        if control == CONTROL_PER_ACTION and undecided:
+            control = CONTROL_ENVIRONMENT_ONLY
+        observation = _weaker(
+            raw.observation, self.capabilities.observation_ceiling, OBSERVATION_LABELS
+        )
+        usage = raw.usage
+        if usage == UNKNOWN_USAGE and last_usage is not None:
+            usage = last_usage
+        status, error = raw.status, raw.error
+        if stop is not None and status == INTERRUPTED:
+            error = DelegateError(
+                ERROR_BUDGET, f"the {stop.limit} budget ({stop.maximum:g}) was reached"
+            )
+        if violations:
+            status = FAILED
+            error = DelegateError(
+                ERROR_POLICY_VIOLATION,
+                f"{len(violations)} change(s) outside what the delegation allowed",
+            )
+        result = replace(
+            raw,
+            status=status,
+            summary=redact(raw.summary, MAX_FINAL_TEXT),
+            usage=usage,
+            actions=counts,
+            control=control,
+            observation=observation,
+            refused=refused,
+            violations=violations,
+            error=error,
+            agent=raw.agent or self.agent.name,
+        )
+        self._outcome = DelegationOutcome(result, delta, events)
+        return self._outcome
+
+
+def start_delegation(
+    agent: ExternalAgent,
+    request: DelegationRequest,
+    mandate: Mandate,
+    *,
+    asker: Asker | None = None,
+    handlers: Mapping[str, CapabilityHandler] | None = None,
+    env_allowlist: Collection[str] = DEFAULT_ENV_ALLOWLIST,
+    environ: Mapping[str, str] | None = None,
+    on_event: Callable[[EventRecord], None] | None = None,
+    allow_subagents: bool = True,
+    interrupt_grace: float = 30.0,
+) -> DelegationRun:
+    """Start one delegation and return its :class:`DelegationRun`.
+
+    ``mandate`` is the (effective) authority the delegate works under: the request's
+    ``authority`` and ``mandate_digest`` are set from it, and its budget is capped by it. Every
+    offered capability needs a host ``handler``. ``environ`` (default ``os.environ``) is read
+    only through ``env_allowlist``. The workspace is snapshotted before the agent starts."""
+    root = os.path.realpath(request.workspace)
+    if not os.path.isdir(root):
+        raise DelegationError("the delegated workspace must be an existing directory")
+    bound = dict(handlers or {})
+    missing = [
+        capability.name for capability in request.capabilities if capability.name not in bound
+    ]
+    if missing:
+        raise DelegationError(f"no host handler for offered capabilities: {', '.join(missing)}")
+    capabilities = agent.capabilities
+    if request.resume is not None and not capabilities.resume:
+        raise DelegationUnsupported(f"{agent.name} cannot resume a session")
+    if request.output_schema is not None and not capabilities.structured_output:
+        raise DelegationUnsupported(f"{agent.name} cannot return structured output")
+    if request.capabilities and not capabilities.host_tools:
+        raise DelegationUnsupported(f"{agent.name} cannot call host capabilities")
+    environment = delegation_environment(env_allowlist, environ)
+    policy = DelegatePolicy(
+        mandate,
+        root,
+        capabilities=request.capabilities,
+        asker=asker,
+        allow_subagents=allow_subagents,
+    )
+    prepared = replace(
+        request,
+        workspace=root,
+        authority=authority_summary(mandate, request.capabilities),
+        mandate_digest=mandate.digest(),
+        budget=effective_budget(request.budget, mandate),
+    )
+    return DelegationRun(
+        agent,
+        prepared,
+        policy,
+        environment=environment,
+        handlers=bound,
+        on_event=on_event,
+        interrupt_grace=interrupt_grace,
+    )
+
+
+def run_delegation(
+    agent: ExternalAgent,
+    request: DelegationRequest,
+    mandate: Mandate,
+    *,
+    asker: Asker | None = None,
+    handlers: Mapping[str, CapabilityHandler] | None = None,
+    env_allowlist: Collection[str] = DEFAULT_ENV_ALLOWLIST,
+    environ: Mapping[str, str] | None = None,
+    on_event: Callable[[EventRecord], None] | None = None,
+    allow_subagents: bool = True,
+    interrupt_grace: float = 30.0,
+) -> DelegationOutcome:
+    """Run one delegation to its end (:func:`start_delegation`, then
+    :meth:`DelegationRun.wait`): the result (``failed``, with the violations listed, when the
+    delta holds a change the policy would not have allowed), the delta the runner computed from
+    the workspace, and the event log."""
+    return start_delegation(
+        agent,
+        request,
+        mandate,
+        asker=asker,
+        handlers=handlers,
+        env_allowlist=env_allowlist,
+        environ=environ,
+        on_event=on_event,
+        allow_subagents=allow_subagents,
+        interrupt_grace=interrupt_grace,
+    ).wait()
+
+
+def path_inside(root: str | os.PathLike[str], path: str | os.PathLike[str]) -> bool:
+    """Whether ``path``, after resolving symbolic links, is ``root`` or lies beneath it."""
+    base = os.path.realpath(os.fspath(root))
+    target = os.path.realpath(os.fspath(path))
+    return target == base or target.startswith(base.rstrip("/") + "/")

@@ -48,6 +48,8 @@ MODULE_FLOORS: dict[str, float] = {
     "slimx_agent/host_client.py": 95.0,
     "slimx_agent/service.py": 93.0,
     "slimx_agent/planning.py": 97.0,
+    # Delegation to external agents: what a delegate may do, and what the host may claim.
+    "slimx_agent/delegation.py": 98.0,
 }
 
 

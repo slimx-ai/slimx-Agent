@@ -250,6 +250,7 @@ def _module_level_imports(module_name: str) -> set[str]:
         ("host_client", set()),
         ("http_store", set()),
         ("http_tools", set()),
+        ("delegation", set()),
         ("planning", {"pydantic"}),
         ("service", {"fastapi", "pydantic"}),
     ],
