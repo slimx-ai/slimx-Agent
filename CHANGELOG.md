@@ -120,7 +120,16 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     completes a run while proposed actions have not run (it pauses with `open_actions`).
 - **Typed budgets and stopping** (AGENT-LIMIT): actions (default 60), wall-clock per drive
   (default 1,800 s), decisions, tokens and cost when the host reports usage, under engine
-  ceilings a mandate cannot remove (100 decisions and 250 actions per drive). Two unchanged
+  ceilings a mandate cannot remove (100 decisions and 250 actions per drive). A usage report is
+  a cumulative total: tokens a non-negative integer no larger than 2**63 - 1, cost a number
+  that is finite as a float and non-negative, or null. A negative total would sit below every
+  budget and keep the run going, so it is refused, like a boolean, a numeric string, NaN, an
+  infinity or an integer too large for a float (`10**400`, which used to escape as an
+  `OverflowError`): `Usage` refuses it at construction, the wire parser treats it as a
+  malformed answer, and the engine checks the report again, so either path pauses with
+  `host_error` (callback `usage`). One helper (`actions.finite_number`) owns the numeric check,
+  so a mandate's `max_cost` and a schema's `minimum`/`maximum` refuse an oversized integer the
+  same way (an invalid mandate; an incomplete descriptor). Two unchanged
   progress signatures in a row pause with `no_progress`; a decision that only proposes actions
   that already ran under the same signature pauses with `repeated_action`; three rejected finishes
   in a row pause with `finish_rejected`; an accepted finish over actions that have not run pauses

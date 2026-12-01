@@ -23,7 +23,6 @@ objective seam is a host callback too. Every answer is parsed strictly at this t
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -45,6 +44,7 @@ from slimx_agent.objective import (
     ProtocolMismatch,
     Usage,
     decision_problem,
+    usage_problem,
 )
 from slimx_agent.runtime import ProfileView
 
@@ -153,15 +153,12 @@ class RemoteObjectiveHost:
     def usage(self, run: RunSnapshot, /) -> Usage | None:
         data = self._client.usage(run.id)
         tokens, cost = data.get("tokens"), data.get("cost")
-        if tokens is not None and (isinstance(tokens, bool) or not isinstance(tokens, int)):
-            raise HostProtocolError("usage tokens must be an integer or null")
-        if cost is not None and (
-            isinstance(cost, bool) or not isinstance(cost, int | float) or not math.isfinite(cost)
-        ):
-            raise HostProtocolError("usage cost must be a finite number or null")
+        problem = usage_problem(tokens, cost)
+        if problem is not None:
+            raise HostProtocolError(problem)
         if tokens is None and cost is None:
             return None
-        return Usage(tokens, None if cost is None else float(cost))
+        return Usage(tokens, cost)
 
     def verify_finish(self, run: RunSnapshot, decision: Decision[StepSnapshot], /) -> FinishVerdict:
         data = self._client.finish(run.id, decision.decision_id)

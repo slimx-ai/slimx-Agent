@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,7 +20,7 @@ from slimx_agent.actions import (
     ResourceClaims,
     action_digest,
 )
-from slimx_agent.mandate import Budgets, Mandate, ResourceScope, Verdict
+from slimx_agent.mandate import Budgets, Mandate, MandateInvalid, ResourceScope, Verdict
 from slimx_agent.objective import (
     ACT,
     BLOCKED,
@@ -36,6 +37,7 @@ from slimx_agent.objective import (
     Observation,
     ProgressSignature,
     Usage,
+    usage_problem,
 )
 from slimx_agent.store import UNSET
 from slimx_agent.tools import (
@@ -1751,3 +1753,124 @@ def test_prepared_is_null_when_the_host_resolved_an_unknown_outcome():
     host2.guidance = [Guidance("g2", "stop")]
     _drive(store2, host2, decider2)
     assert store2.payloads(contracts.STEP_SKIPPED)[0]["prepared"] is False
+
+
+# --------------------------------------------------------------------------- usage reports
+
+BAD_USAGE = [
+    (-1, None),
+    (None, -0.5),
+    (3, -1),
+    (True, None),
+    (None, False),
+    (1.5, None),
+    ("5", None),
+    (None, "1"),
+    (None, float("nan")),
+    (None, float("inf")),
+    (None, float("-inf")),
+    (None, 10**400),
+    (None, -(10**400)),
+    (2**63, None),
+]
+
+
+@pytest.mark.parametrize(("tokens", "cost"), BAD_USAGE)
+def test_usage_is_a_non_negative_total_or_nothing(tokens, cost):
+    assert usage_problem(tokens, cost) is not None
+    with pytest.raises(ValueError, match="usage"):
+        Usage(tokens=tokens, cost=cost)
+
+
+def test_usage_accepts_zero_and_holds_cost_as_a_float():
+    assert Usage(tokens=0, cost=0) == Usage(0, 0.0)
+    assert isinstance(Usage(cost=2).cost, float)
+    assert usage_problem(None, None) is None
+    # Large but representable: an exact token total up to 2**63 - 1, an integer cost a float holds.
+    assert Usage(tokens=2**63 - 1, cost=10**300) == Usage(2**63 - 1, 1e300)
+
+
+def test_large_representable_usage_still_pauses_at_its_budget():
+    store, host, decider = _setup([("finish",)])
+    host.mandate_value = _mandate(budgets=Budgets(max_cost=1.0))
+    host.usage_value = Usage(cost=10**300)
+    _drive(store, host, decider)
+    assert _paused_on(store)["limit"] == "cost"
+
+
+@pytest.mark.parametrize("cost", [10**400, -(10**400)])
+def test_an_oversized_budget_cost_is_an_invalid_mandate_not_an_overflow(cost):
+    with pytest.raises(MandateInvalid, match="max_cost"):
+        Budgets(max_cost=cost)
+    assert Budgets(max_cost=10**300).max_cost == 1e300
+
+
+def test_an_oversized_schema_bound_is_refused_at_registration_not_an_overflow():
+    bounded = {
+        "type": "object",
+        "properties": {"n": {"type": "integer", "maximum": 10**400}},
+        "additionalProperties": False,
+    }
+    with pytest.raises(IncompleteDescriptor, match="maximum"):
+        _host_catalog(
+            ActionDescriptor(
+                "host_read",
+                "Host read",
+                "host",
+                actions.READ,
+                EffectLevel.L0,
+                Idempotency.REPLAY_SAFE,
+                arguments_schema=bounded,
+            )
+        )
+    assert actions.finite_number(10**400) is None and actions.finite_number(-(10**400)) is None
+    assert actions.finite_number(10**300) == 1e300 and actions.finite_number(True) is None
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "altered",
+        "altered_oversized",
+        "duck_typed",
+        "constructed_in_the_seam",
+        "oversized_cost",
+        "oversized_negative_cost",
+    ],
+)
+def test_a_bad_in_process_usage_report_pauses_with_a_host_error(report):
+    store, host, decider = _setup([("finish",)])
+    host.mandate_value = _mandate(budgets=Budgets(max_tokens=100, max_cost=1.0))
+    if report.startswith("altered"):
+        usage = Usage(tokens=1)
+        # A host that bypassed the type's check.
+        if report == "altered":
+            object.__setattr__(usage, "tokens", -5)
+        else:
+            object.__setattr__(usage, "cost", 10**400)
+        host.usage_value = usage
+    elif report == "duck_typed":
+        host.usage_value = SimpleNamespace(tokens=-5, cost=None)  # type: ignore[assignment]
+    elif report == "constructed_in_the_seam":
+        host.usage = lambda run: Usage(cost=-1.0)
+    elif report == "oversized_cost":
+        host.usage = lambda run: Usage(cost=10**400)
+    else:
+        host.usage = lambda run: Usage(cost=-(10**400))
+    _drive(store, host, decider)
+    paused = _paused_on(store)
+    assert paused["reason_code"] == "host_error" and paused["callback"] == "usage"
+    assert store.run.status == "paused" and host.finish_calls == 0
+
+
+def test_honest_usage_still_pauses_at_the_budget_and_zero_does_not():
+    store, host, decider = _setup([("finish",)])
+    host.mandate_value = _mandate(budgets=Budgets(max_tokens=100))
+    host.usage_value = Usage(tokens=100)
+    _drive(store, host, decider)
+    assert _paused_on(store)["limit"] == "tokens"
+    store2, host2, decider2 = _setup([("finish",)])
+    host2.mandate_value = _mandate(budgets=Budgets(max_tokens=100, max_cost=1.0))
+    host2.usage_value = Usage(tokens=0, cost=0.0)
+    _drive(store2, host2, decider2)
+    assert store2.run.status == "completed"

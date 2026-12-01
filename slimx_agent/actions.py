@@ -417,8 +417,21 @@ def _is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def finite_number(value: object) -> float | None:
+    """``value`` as a finite float, or ``None`` when it is not one: not a number (a boolean is
+    not), an integer too large for a float (``10**400`` overflows; it is never an error here),
+    NaN or an infinity. The one numeric check for schema bounds, mandate budgets and usage."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _is_finite_number(value: object) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    return finite_number(value) is not None
 
 
 def unsupported_schema_keywords(schema: Mapping[str, Any]) -> list[str]:

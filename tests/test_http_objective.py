@@ -14,7 +14,7 @@ from slimx_agent.actions import EffectLevel, Idempotency, ResourceClaims, action
 from slimx_agent.host_client import PROTOCOL_HEADER, HostClient, HostProtocolError
 from slimx_agent.http_objective import RemoteDecider, RemoteObjectiveHost
 from slimx_agent.http_store import HttpRunStore, RunSnapshot, StepSnapshot
-from slimx_agent.mandate import Mandate, ResourceScope, Verdict
+from slimx_agent.mandate import Budgets, Mandate, ResourceScope, Verdict
 from slimx_agent.objective import (
     AdmissionRefused,
     Decision,
@@ -596,6 +596,7 @@ def test_a_malformed_progress_signature_is_a_protocol_error(progress):
         ({"tokens": None, "cost": None}, None),
         ({"tokens": 5}, (5, None)),
         ({"cost": 2}, (None, 2.0)),
+        ({"tokens": 0, "cost": 0}, (0, 0.0)),
     ],
 )
 def test_usage_is_parsed_strictly(answer, expected):
@@ -606,15 +607,94 @@ def test_usage_is_parsed_strictly(answer, expected):
     assert (None if usage is None else (usage.tokens, usage.cost)) == expected
 
 
-@pytest.mark.parametrize(
-    "answer", [{"tokens": True}, {"tokens": 1.5}, {"cost": "1"}, {"cost": [1]}]
-)
+# Every report that is not a cumulative total, as JSON can carry it.
+BAD_USAGE = [
+    {"tokens": -1},
+    {"tokens": True},
+    {"tokens": 1.5},
+    {"tokens": "5"},
+    {"cost": -0.01},
+    {"cost": "1"},
+    {"cost": [1]},
+    {"cost": False},
+    {"tokens": 3, "cost": -1},
+    # Integers JSON carries exactly but a float cannot hold: refused, never an OverflowError.
+    {"cost": 10**400},
+    {"cost": -(10**400)},
+    {"tokens": 2**63},
+]
+# NaN and the infinities: Python's JSON decoder accepts them (NaN, Infinity, -Infinity).
+NON_FINITE_USAGE = [{"cost": float("nan")}, {"cost": float("inf")}, {"cost": float("-inf")}]
+
+
+class _UsageClient:
+    """A host client whose usage answer is already decoded, non-finite numbers included."""
+
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self.answer = answer
+
+    def usage(self, run_id: str) -> dict[str, Any]:
+        return self.answer
+
+
+@pytest.mark.parametrize("answer", BAD_USAGE + NON_FINITE_USAGE)
 def test_malformed_usage_is_a_protocol_error(answer):
-    host = _objective_host()
-    host.usage_answer = answer
-    remote, run = _remote(host)
-    with pytest.raises(HostProtocolError):
+    remote = RemoteObjectiveHost(_UsageClient(answer))  # type: ignore[arg-type]
+    run = RunSnapshot.from_wire(_objective_host().runs["r1"])
+    with pytest.raises(HostProtocolError, match="usage"):
         remote.usage(run)
+
+
+@pytest.mark.parametrize("answer", BAD_USAGE)
+def test_a_bad_usage_report_pauses_the_drive_with_a_host_error(answer):
+    host = _objective_host()
+    host.mandate_wire = Mandate(
+        brief_digest="sha256:brief",
+        actor="member-1",
+        auto_level=EffectLevel.L2,
+        grants=frozenset({"code_write"}),
+        scope=ResourceScope(file_globs=("src/**",)),
+        budgets=Budgets(max_tokens=100, max_cost=1.0),
+    ).to_wire()
+    host.usage_answer = answer
+    host.decisions = [{"kind": "finish", "decision_id": "d1"}]
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.json()["status"] == "paused"
+    paused = [e for e in host.events["r1"] if e["type"] == contracts.RUN_PAUSED][-1]
+    assert paused["payload_json"]["reason_code"] == "host_error"
+    assert paused["payload_json"]["callback"] == "usage"
+    assert contracts.DECISION_MADE not in host.event_types("r1")
+
+
+def test_large_but_representable_usage_still_reaches_its_budget():
+    host = _objective_host()
+    host.mandate_wire = Mandate(
+        brief_digest="sha256:brief",
+        actor="member-1",
+        auto_level=EffectLevel.L2,
+        grants=frozenset({"code_write"}),
+        scope=ResourceScope(file_globs=("src/**",)),
+        budgets=Budgets(max_tokens=2**63 - 1, max_cost=1.0),
+    ).to_wire()
+    host.usage_answer = {"tokens": 2**63 - 1, "cost": 10**300}
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.json()["status"] == "paused"
+    paused = [e for e in host.events["r1"] if e["type"] == contracts.RUN_PAUSED][-1]
+    assert paused["payload_json"]["reason_code"] == "budget_exhausted"
+    assert paused["payload_json"]["limit"] == "tokens"
+    remote = RemoteObjectiveHost(_UsageClient({"cost": 10**300}))  # type: ignore[arg-type]
+    usage = remote.usage(RunSnapshot.from_wire(host.runs["r1"]))
+    assert usage is not None and usage.cost == 1e300
+
+
+def test_an_oversized_budget_cost_in_the_mandate_answer_is_a_protocol_error():
+    wire = MANDATE.to_wire()
+    wire["budgets"]["max_cost"] = 10**400
+    host = _objective_host()
+    host.mandate_wire = wire
+    remote, run = _remote(host)
+    with pytest.raises(HostProtocolError, match="max_cost"):
+        remote.mandate(run)
 
 
 def test_finish_admit_retry_observe_and_lease_seams():

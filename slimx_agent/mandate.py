@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Final
@@ -59,6 +58,7 @@ from slimx_agent.actions import (
     action_digest,
     command_allowed,
     file_protected,
+    finite_number,
     path_matches,
     path_problem,
     tree_in_scope,
@@ -204,14 +204,10 @@ class Budgets:
                 raise MandateInvalid(f"mandate budget {name} must be a positive integer or null")
         cost: object = self.max_cost
         if cost is not None:
-            if (
-                isinstance(cost, bool)
-                or not isinstance(cost, int | float)
-                or not math.isfinite(cost)
-                or cost < 0
-            ):
+            number = finite_number(cost)  # an integer too large for a float is refused, not raised
+            if number is None or number < 0:
                 raise MandateInvalid("mandate budget max_cost must be a finite non-negative number")
-            object.__setattr__(self, "max_cost", float(cost))
+            object.__setattr__(self, "max_cost", number)
         limit: object = self.no_progress_limit
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise MandateInvalid("mandate budget no_progress_limit must be a positive integer")
