@@ -53,6 +53,12 @@ LEASE_JOB_ID_HEADER = "X-SlimX-Agent-Lease-Job-Id"
 LEASE_TOKEN_HEADER = "X-SlimX-Agent-Lease-Token"
 LEASE_GENERATION_HEADER = "X-SlimX-Agent-Lease-Generation"
 
+# Host-wire protocol version (docs/service-contract.md). Protocol 1 is the plan-mode callback set,
+# byte-for-byte unchanged; protocol 2 adds the objective-mode callbacks, which carry this header
+# so a host can refuse a version it does not implement.
+PROTOCOL_VERSION = 2
+PROTOCOL_HEADER = "X-SlimX-Agent-Protocol"
+
 
 def bounded_detail(text: str, limit: int = MAX_DETAIL_CHARS) -> str:
     """``text`` clipped to ``limit`` characters; an ellipsis marks a cut."""
@@ -241,6 +247,7 @@ class HostClient:
         params: Mapping[str, object] | None = None,
         timeout: float | None = None,
         allow_404: bool = False,
+        protocol: int | None = None,
     ) -> object:
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -249,10 +256,13 @@ class HostClient:
             kwargs["params"] = dict(params)
         if timeout is not None and self._per_request_timeouts:
             kwargs["timeout"] = timeout
-        if self._request_headers:
+        headers = dict(self._request_headers)
+        if protocol is not None:
+            headers[PROTOCOL_HEADER] = str(protocol)
+        if headers:
             # Pass a fresh mapping so neither httpx nor an injected test/client adapter can
             # mutate the wrapper's immutable-by-convention request context.
-            kwargs["headers"] = dict(self._request_headers)
+            kwargs["headers"] = headers
         try:
             response = self._client.request(method, f"{_BASE_PATH}{path}", **kwargs)
         except Exception as exc:
@@ -377,6 +387,76 @@ class HostClient:
             json={"status": status, "profile": profile_wire(profile)},
             timeout=INVOKE_TIMEOUT_SECONDS,
         )
+
+    # --- objective mode (protocol 2) ------------------------------------------------------
+    # Parsing of these answers lives in ``http_objective``; this client checks only the JSON
+    # shape class (object / array) and never retries.
+
+    def get_mandate(self, run_id: HostId) -> dict[str, Any]:
+        data = self._request("GET", f"/runs/{_segment(run_id)}/mandate", protocol=PROTOCOL_VERSION)
+        return _expect_object(data, "mandate")
+
+    def decide(
+        self, run_id: HostId, context: Mapping[str, object], profile: ProfileView
+    ) -> dict[str, Any]:
+        """Ask the HOST's decider for the next decision (it holds the model credentials). The
+        host persists proposed actions as pending steps before answering."""
+        data = self._request(
+            "POST",
+            f"/runs/{_segment(run_id)}/decide",
+            json={"context": dict(context), "profile": profile_wire(profile)},
+            timeout=INVOKE_TIMEOUT_SECONDS,
+            protocol=PROTOCOL_VERSION,
+        )
+        return _expect_object(data, "decision")
+
+    def pending_guidance(self, run_id: HostId) -> list[dict[str, Any]]:
+        data = self._request("GET", f"/runs/{_segment(run_id)}/guidance", protocol=PROTOCOL_VERSION)
+        return _expect_object_list(data, "guidance list")
+
+    def guidance_applied(self, run_id: HostId, guidance_ids: list[str], decision_id: str) -> None:
+        self._request(
+            "POST",
+            f"/runs/{_segment(run_id)}/guidance/applied",
+            json={"guidance_ids": guidance_ids, "decision_id": decision_id},
+            protocol=PROTOCOL_VERSION,
+        )
+
+    def progress_signature(self, run_id: HostId) -> dict[str, Any]:
+        data = self._request("GET", f"/runs/{_segment(run_id)}/progress", protocol=PROTOCOL_VERSION)
+        return _expect_object(data, "progress signature")
+
+    def usage(self, run_id: HostId) -> dict[str, Any]:
+        data = self._request("GET", f"/runs/{_segment(run_id)}/usage", protocol=PROTOCOL_VERSION)
+        return _expect_object(data, "usage")
+
+    def finish(self, run_id: HostId, decision_id: str) -> dict[str, Any]:
+        data = self._request(
+            "POST",
+            f"/runs/{_segment(run_id)}/finish",
+            json={"decision_id": decision_id},
+            timeout=INVOKE_TIMEOUT_SECONDS,
+            protocol=PROTOCOL_VERSION,
+        )
+        return _expect_object(data, "finish verdict")
+
+    def admit(self, run_id: HostId, step_id: HostId, verdict: Mapping[str, object]) -> None:
+        """Bind an automatic verdict on the host (its receipt). A refusal is a non-2xx answer."""
+        self._request(
+            "POST",
+            f"/runs/{_segment(run_id)}/steps/{_segment(step_id)}/admit",
+            json={"verdict": dict(verdict)},
+            protocol=PROTOCOL_VERSION,
+        )
+
+    def retry_step(self, run_id: HostId, step_id: HostId) -> dict[str, Any]:
+        data = self._request(
+            "POST",
+            f"/runs/{_segment(run_id)}/steps/{_segment(step_id)}/retry",
+            json={"reason_code": "outcome_unknown"},
+            protocol=PROTOCOL_VERSION,
+        )
+        return _expect_object(data, "step snapshot")
 
 
 def profile_from_wire(data: Mapping[str, object]) -> RunProfile:

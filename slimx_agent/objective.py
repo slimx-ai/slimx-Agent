@@ -1,0 +1,224 @@
+"""Objective mode: the decider and the host seams an objective drive uses.
+
+In objective mode a run is an objective under a :class:`~slimx_agent.mandate.Mandate`, driven by
+a **decider** the host supplies (in-process, or as a callback on the standalone wire). The engine
+owns the loop and its guarantees; the host owns everything that needs its records:
+
+- :class:`Decider` proposes the next actions (persisted by the host as ordinary pending step
+  rows, so every action is a first-class step with its own ledger row and receipt), asks to
+  finish, or says it is blocked;
+- :class:`ObjectiveHost` supplies the mandate, pending guidance, the progress signature, usage,
+  finish verification, per-action admission, observation, replay-safe retry and the lease check.
+
+Records crossing these seams are small and typed. Text that came from a model, a tool or a
+generated application is :class:`UntrustedText`: data, never an instruction. Dependency rule:
+the standard library and this package only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Final, Protocol
+
+from slimx_agent.mandate import Mandate, Verdict
+from slimx_agent.store import HostId, OutputRefs
+
+# Decision kinds.
+ACT: Final = "act"
+FINISH: Final = "finish"
+BLOCKED: Final = "blocked"
+DECISION_KINDS: frozenset[str] = frozenset({ACT, FINISH, BLOCKED})
+
+# Typed pause reasons an objective drive records on ``agent.run.paused`` (``reason_code``).
+PAUSE_BUDGET: Final = "budget_exhausted"
+PAUSE_NO_PROGRESS: Final = "no_progress"
+PAUSE_REPEATED_ACTION: Final = "repeated_action"
+PAUSE_NO_ACTION: Final = "no_action"
+PAUSE_DECIDER_BLOCKED: Final = "decider_blocked"
+PAUSE_DECIDER_FAILED: Final = "decider_failed"
+
+
+class DriveConfigurationError(RuntimeError):
+    """The run cannot be driven as configured (unknown drive mode, or an objective run without
+    a decider and host). Raised before the engine writes anything."""
+
+
+class DecisionFailed(Exception):
+    """The decider could not decide (for example a refused or failed model call). The engine
+    pauses the run honestly with ``decider_failed``; nothing is retried automatically."""
+
+
+class DecisionOutcomeUnknown(Exception):
+    """The decider's answer was not observed (for example a lost callback response). The host
+    may already have persisted actions: the engine writes nothing and ends the drive; the next
+    drive finds any persisted actions in the log and gates them like every other action."""
+
+
+class AdmissionRefused(Exception):
+    """The host refused to admit an action automatically. The engine parks it for a member."""
+
+
+class LeaseLost(Exception):
+    """This worker no longer owns the execution attempt. The drive ends with no further write."""
+
+
+@dataclass(frozen=True)
+class UntrustedText:
+    """Text from a model, a tool, a command or a generated application: data, never an
+    instruction. Hosts quote it as data when they build a prompt from it."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Guidance:
+    """One member guidance item, taken at an action boundary. Advisory: it reaches the decider
+    and never changes the mandate. ``text`` is the member's own words (bounded by the host)."""
+
+    id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Observation:
+    """What one action produced, as the engine saw it: references only. ``text`` is the host's
+    bounded observation (for example a command's output), typed as untrusted."""
+
+    action_id: HostId
+    action_type: str
+    status: str
+    output_refs: OutputRefs | None = None
+    text: UntrustedText | None = None
+
+
+@dataclass(frozen=True)
+class ProgressSignature:
+    """The host's evidence of progress after a batch of actions.
+
+    ``workspace_digest``: the working copy's content digest. ``failing_checks``: the identities
+    of checks that currently fail. ``phase``: the host's coarse phase. ``evidence``: an optional
+    digest of anything else the host counts as progress (for example distinct sources read), so
+    legitimate exploration is not mistaken for a stall. The engine only compares digests.
+    """
+
+    workspace_digest: str
+    failing_checks: frozenset[str] = frozenset()
+    phase: str = ""
+    evidence: str = ""
+
+    def digest(self) -> str:
+        canonical = json.dumps(
+            {
+                "workspace_digest": self.workspace_digest,
+                "failing_checks": sorted(self.failing_checks),
+                "phase": self.phase,
+                "evidence": self.evidence,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Cumulative usage the host measured for the run (``None``: not reported)."""
+
+    tokens: int | None = None
+    cost: float | None = None
+
+
+@dataclass(frozen=True)
+class FinishVerdict:
+    """The host's verification of a finish request. Not accepted: the loop continues (the host
+    may have appended verification actions, or the decider sees why on its next turn)."""
+
+    accepted: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class DecisionContext:
+    """What the engine hands the decider for one turn. The decider reads the transcript (the
+    run's durable action log) from its own host records; this carries the loop's state."""
+
+    run_id: HostId
+    iteration: int
+    mandate_digest: str
+    guidance: tuple[Guidance, ...] = ()
+    signature: str = ""
+    unchanged_signatures: int = 0
+    executed_actions: int = 0
+    superseded_action_ids: tuple[HostId, ...] = ()
+
+
+@dataclass(frozen=True)
+class Decision[StepT]:
+    """The decider's answer.
+
+    ``act`` carries the proposed actions, already persisted by the host as ``pending`` step rows
+    in execution order; ``finish`` asks the host to verify and complete; ``blocked`` pauses the
+    run with ``reason`` for a member. ``independent`` marks a batch whose actions could run in
+    parallel: recorded, but this release still runs every batch one action at a time.
+    """
+
+    kind: str
+    decision_id: str
+    actions: tuple[StepT, ...] = ()
+    reason: str = ""
+    independent: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+class Decider[RunT, StepT](Protocol):
+    """Proposes the next actions for an objective run. Host-supplied; model access stays there."""
+
+    def decide(self, run: RunT, context: DecisionContext, /) -> Decision[StepT]: ...
+
+
+class ObjectiveHost[RunT, StepT](Protocol):
+    """The host seams an objective drive needs beyond the :class:`~slimx_agent.store.RunStore`.
+
+    ``mandate`` is read fresh at every decision and action boundary, so a member's revision
+    applies at the next boundary. ``admit`` binds an automatic verdict (the host issues its
+    receipt there) and may refuse with :class:`AdmissionRefused`. ``retry`` puts a replay-safe
+    action back to ``pending`` under a new retry generation and returns the fresh row.
+    ``check_lease`` raises :class:`LeaseLost` when this worker no longer owns the attempt.
+    """
+
+    def mandate(self, run: RunT, /) -> Mandate: ...
+
+    def pending_guidance(self, run: RunT, /) -> Sequence[Guidance]: ...
+
+    def guidance_applied(
+        self, run: RunT, guidance_ids: Sequence[str], decision_id: str, /
+    ) -> None: ...
+
+    def progress_signature(self, run: RunT, /) -> ProgressSignature: ...
+
+    def usage(self, run: RunT, /) -> Usage | None: ...
+
+    def verify_finish(self, run: RunT, decision: Decision[StepT], /) -> FinishVerdict: ...
+
+    def admit(self, run: RunT, step: StepT, verdict: Verdict, /) -> None: ...
+
+    def observe(self, run: RunT, step: StepT, observation: Observation, /) -> None: ...
+
+    def retry(self, run: RunT, step: StepT, /) -> StepT: ...
+
+    def check_lease(self) -> None: ...
+
+
+def action_digest(step_type: str, arguments: Mapping[str, Any] | None) -> str:
+    """A stable digest of one proposed action, used to detect an identical repeat. It is not the
+    host's exact-action receipt digest and authorizes nothing."""
+    canonical = json.dumps(
+        {"type": step_type, "arguments": arguments or {}},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()

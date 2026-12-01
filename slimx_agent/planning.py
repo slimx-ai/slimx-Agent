@@ -38,10 +38,18 @@ MAX_STEPS = 12
 
 # Step types the portable prompt never advertises, even when granted: they need structured
 # params a free-form plan cannot carry reliably (mcp_call, plugin_tool), must never be invented
-# by a model (netops writes), or need a run mode this prompt does not know (research_iterate).
-# They enter plans through templates or APIs instead.
+# by a model (netops writes), need a run mode this prompt does not know (research_iterate), or
+# are objective-mode actions a decider proposes with typed arguments (run_command).
+# They enter plans through templates, APIs or a decider instead.
 NEVER_ADVERTISED_STEP_TYPES: frozenset[str] = frozenset(
-    {"mcp_call", "plugin_tool", "netops_apply", "netops_auto_apply", "research_iterate"}
+    {
+        "mcp_call",
+        "plugin_tool",
+        "netops_apply",
+        "netops_auto_apply",
+        "research_iterate",
+        "run_command",
+    }
 )
 
 

@@ -1,10 +1,16 @@
-# SlimX-Agent service contract (v1)
+# SlimX-Agent service contract (protocol 2)
 
 This is the HTTP surface of the standalone agent service, and the host callback API that service
 drives. The service owns the engine loop only. It has no database or provider credentials, and it
-drives the host's `/internal/agent-host/*` callback API for persistence and tool execution.
-Version 0.20.0 tightens validation and failure semantics without changing any successful wire
-shape.
+drives the host's `/internal/agent-host/*` callback API for persistence, tool execution and, for
+objective runs, decisions.
+
+**Protocol versions.** Protocol 1 is the plan-mode callback set below, byte-for-byte as in
+0.21.0. Protocol 2 (0.22.0) adds the [objective-mode callbacks](#objective-mode-protocol-2),
+each sent with `X-SlimX-Agent-Protocol: 2`, and two optional snapshot fields (`drive_mode`,
+`arguments`). A host that implements only protocol 1 keeps working for plan runs: the service
+makes no protocol-2 call unless a run snapshot says `drive_mode: "objective"`. `/health` reports
+the service's `protocol`.
 
 ## Auth
 
@@ -16,7 +22,6 @@ shape.
   a non-ASCII token can never match; it fails closed with 401.
 - **No token.** Leaving it empty turns execute auth off. This is the documented local-first
   compatibility mode.
-- **Run-check.** `/internal/run-check` has no tokenless mode.
 - **Health.** `GET /health` is open and reports `auth_enabled`, so the host's deep health can
   flag one-sided configuration. It never returns the token.
 
@@ -28,10 +33,11 @@ ambient proxy environment variables and honor a CA bundle configured through `SS
 
 | Endpoint | Body | Semantics |
 | --- | --- | --- |
-| `GET /health` | — | `{status: "ok", service: "slimx-agent", version, mode: "standalone", auth_enabled}`; `version` equals the installed distribution version |
+| `GET /health` | — | `{status: "ok", service: "slimx-agent", version, mode: "standalone", protocol, auth_enabled}`; `version` equals the installed distribution version |
 | `POST /agent/runs/{id}/execute` | execute body (below) | Drive an **already-claimed** run to its next stop; `200 {run_id, status}` |
 | `POST /agent/runs/{id}/execute/stream` | same | Same drive, streamed as server-sent events (below) |
-| `POST /internal/run-check` | run-check body (below) | Absent (404) unless `SLIMX_AGENT_ENABLE_RUN_CHECK` is set; see [Run-check](#run-check) |
+
+The former `POST /internal/run-check` was retired in 0.22.0 (see [Command execution](#command-execution)).
 
 `{id}` must be a plain identifier: `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`.
 
@@ -59,8 +65,9 @@ with its own authoritative routing and re-resolves everything else from its reco
 | 404 | The host has no such run |
 | 409, other 4xx | The host refused a callback (for example a stale execution lease); its status and bounded detail are relayed |
 | 409 | From 0.21.0, also: a step an interrupted drive left `running` no longer holds its tool grant. The step is neither re-entered nor skipped, and no callback writes anything for it |
+| 409 | From 0.22.0, also: the run snapshot names an unknown `drive_mode` (nothing is written) |
 | 422 | Invalid body or run id, or missing/incomplete execution lease; no callback was made |
-| 502 | The host returned 5xx, a transport failure left no observed response, the host answered outside the wire shape, or a step outcome was not observed |
+| 502 | The host returned 5xx, a transport failure left no observed response, the host answered outside the wire shape, or a step outcome or decision was not observed |
 | 503 | `SLIMX_AGENT_HOST_URL` is not configured |
 
 Error details are bounded to 500 characters.
@@ -107,7 +114,8 @@ A **run snapshot** has these fields:
 - `approval_policy`: a string or null;
 - `auto_approve`: a boolean or null (null means false);
 - `allowed_tools_json` and `preapproved_tools`: arrays of strings, or null;
-- `budget_max_steps` and `budget_max_wall_seconds`: integers or null.
+- `budget_max_steps` and `budget_max_wall_seconds`: integers or null;
+- `drive_mode` (protocol 2): `"plan"`, `"objective"`, or null/absent (a plan run).
 
 A **step snapshot** has these fields:
 
@@ -115,7 +123,9 @@ A **step snapshot** has these fields:
 - `status`: one of `pending`, `awaiting_approval`, `approved`, `running`, `completed`, `failed`,
   or `skipped`. Anything else is a protocol error, and the step is never dispatched;
 - `title`: a string or null;
-- `requires_approval`: a boolean or null.
+- `requires_approval`: a boolean or null;
+- `arguments` (protocol 2): an object or null. The effect-level policy evaluates it; an action
+  whose level depends on its arguments receives its strictest level when they are absent.
 
 An **event** is an object with an integer `sequence`.
 
@@ -147,6 +157,66 @@ and ends the drive. The host's durable invocation record owns resolution.
 
 The service never replays a callback. A lost response to a mutating callback may or may not have
 been applied, and only the host can tell. A failed read ends the drive without side effects.
+The one engine-level retry is in objective mode: an action whose descriptor is `replay_safe` and
+whose outcome was not observed is put back to `pending` through the `retry` callback (the host
+opens a new retry generation) and dispatched once more, with `agent.action.retried` recorded.
+
+## Objective mode (protocol 2)
+
+A run whose snapshot says `drive_mode: "objective"` is driven by the host's own decider: the
+service holds no model credentials. Every callback below carries the lease headers and
+`X-SlimX-Agent-Protocol: 2`.
+
+| Callback | Request | Response |
+| --- | --- | --- |
+| `GET /runs/{run}/mandate` | — | The run's mandate (below), read at every decision and action boundary |
+| `POST /runs/{run}/decide` | `{context, profile}` | A decision (below). The host persists proposed actions as `pending` steps before answering |
+| `GET /runs/{run}/guidance` | — | Array of `{id, text}` pending member guidance (text clipped to 4,000 characters) |
+| `POST /runs/{run}/guidance/applied` | `{guidance_ids, decision_id}` | Any 2xx; the host marks them applied |
+| `GET /runs/{run}/progress` | — | `{workspace_digest, failing_checks?: [string], phase?: string, evidence?: string}` |
+| `GET /runs/{run}/usage` | — | `{tokens: integer or null, cost: number or null}`; read only when a token or cost budget is set |
+| `POST /runs/{run}/finish` | `{decision_id}` | `{accepted: boolean, reason?: string}` |
+| `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else ends the drive |
+| `POST /runs/{run}/steps/{step}/retry` | `{reason_code: "outcome_unknown"}` | The step snapshot, back to `pending` under a new retry generation |
+
+**Decision context** sent to `/decide`: `iteration`, `mandate_digest`, `guidance_ids`,
+`signature` (the progress-signature digest), `unchanged_signatures`, `executed_actions`,
+`superseded_action_ids`. The decider reads the transcript from the host's own records.
+
+**Decision** answer: `{decision_id, kind, actions?, reason?, independent?}`.
+
+| `kind` | Meaning |
+| --- | --- |
+| `act` | `actions` is an array of step snapshots, already persisted as `pending`, in order |
+| `finish` | the host verifies through `/finish`; accepted completes the run, rejected continues |
+| `blocked` | the run pauses with `reason_code: "decider_blocked"` for a member |
+| `failed` | the decider could not decide; the run pauses with `decider_failed` |
+
+Any other answer, a host error or a transport failure is an **unobserved decision**: the drive
+ends with no write (502). Proposed actions the host already persisted are found in the log on the
+next drive and gated like any other action. `independent: true` is recorded; batches still run
+one action at a time.
+
+**Mandate** shape (unknown fields at any level are a protocol error):
+`{brief_digest, actor, auto_level: 0|1|2|null, grants: [string],
+scope: {sandbox, file_globs, protected_paths, allowed_commands, destinations},
+budgets: {max_actions, max_decisions, max_wall_seconds, max_tokens, max_cost,
+no_progress_limit}, consented: [string], honor_review_marks}`. Omitted budgets default to 60
+actions and 1,800 seconds per drive; `null` clears a limit.
+
+**Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
+`limit`), `no_progress`, `repeated_action`, `no_action`, `decider_blocked`, `decider_failed`. An
+action the mandate asks about parks at `awaiting_approval` with `agent.mandate.asked`; a refused
+one is skipped with `agent.mandate.refused`.
+
+## Command execution
+
+This service executes no command. `run_check` and `run_command` are ordinary actions: the host
+supplies their handlers through an isolated runner it attests, and the mandate governs their
+effect class. The former `/internal/run-check` endpoint ran commands in a mutable directory on a
+shared workspace mount, beside the service's token, and could never bind a result to an exact
+snapshot; it was retired in 0.22.0. Starting the service with `SLIMX_AGENT_ENABLE_RUN_CHECK` set
+now fails with that explanation. Remove the flag and the workspace mount.
 
 ## Streaming
 
@@ -166,38 +236,6 @@ The stream observes; it does not own the run:
 - **Process exit.** Stopping the service process stops a running drive. The host's
   execution-lease reclaim path owns that case.
 
-## Run-check
-
-`POST /internal/run-check` runs one command that the host has already allowlisted, in the run's
-workspace directory under `AGENT_WORKSPACE_ROOT`.
-
-- **Enabling it.** The endpoint is registered only when `SLIMX_AGENT_ENABLE_RUN_CHECK` is `1`,
-  `true`, `yes`, or `on`. Even then it returns 503 without a configured token and 401 without
-  the right one.
-- **Body.** Unknown fields are refused.
-
-  | Field | Rule |
-  | --- | --- |
-  | `argv` | 1–64 non-empty strings, each ≤4096 characters, no NUL bytes |
-  | `run_id` | Plain identifier; the resolved directory must be a direct child of the resolved workspace root |
-  | `timeout_seconds` | Optional JSON number (not a string or boolean); finite, >0 and ≤600; default 120 |
-  | `output_cap` | Optional; JSON integer from 1 to 100000; default 20000 |
-
-- **Enforced.**
-  - no shell;
-  - an environment of only `PATH` and `HOME`;
-  - closed stdin;
-  - output bounded while it is read (the excess is drained and discarded);
-  - a wall-clock timeout;
-  - SIGKILL of the whole process group on every exit path.
-- **Response.** `{ok, exit_code, timed_out, output, output_truncated}`. A command that cannot
-  start returns `ok: false` with a short reason.
-- **Not enforced.** Filesystem, network, CPU, and memory containment. A descendant that starts
-  its own session escapes the group kill. The workspace is mutable, so a result is **not bound
-  to an exact snapshot**, and hosts must not treat it as digest-bound check evidence. ControlRoom
-  refuses service-mode checks for that reason. An isolated exact-snapshot runner is separate
-  future work.
-
 ## Boundary rules
 
 - **Egress.** The host resolves provider profiles and enforces cloud egress before any request
@@ -206,5 +244,6 @@ workspace directory under `AGENT_WORKSPACE_ROOT`.
   mutations.
 - **Events.** Events are append-only with a per-run monotonic `sequence`. Payloads carry small
   references, never content (see `slimx_agent.contracts.EVENT_TYPES`).
-- **Host-side work.** Planning and system-map extraction remain host-side because they require
-  host-shaped context. This service only executes already-planned runs.
+- **Host-side work.** Planning, decisions and system-map extraction remain host-side because
+  they require host-shaped context and model credentials. This service drives plan runs and,
+  through the decider callback, objective runs.

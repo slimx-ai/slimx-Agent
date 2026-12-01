@@ -62,6 +62,9 @@ EXPECTED: dict[str, tuple[str, str | None]] = {
     "data_catalog": (R, "data_read"),
     "data_query": (R, "data_read"),
     "analyze_data": (A, "data_read"),
+    # 0.22.0: general command execution. Without visible arguments it gets its strictest
+    # profile (a dependency fetch leaves the machine), so its type-only tier is a hard gate.
+    "run_command": (H, "code_write"),
 }
 
 # (tier, planner flag, pre-approved) -> stops?  Written out, not derived.
@@ -80,6 +83,8 @@ _CHECKPOINT_TABLE: dict[tuple[str, bool, bool], bool] = {
     (H, True, True): True,
 }
 STOP_TABLE: dict[str, dict[tuple[str, bool, bool], bool]] = {
+    # 0.22.0 (AGENT-POLICY-001): no automatic level, so every step stops.
+    "every_action": dict.fromkeys(_CHECKPOINT_TABLE, True),
     "auto_complete": {
         (A, False, False): False,
         (A, True, False): False,  # the planner flag does not stop auto_complete
@@ -109,9 +114,9 @@ def _run(grants: object) -> SimpleNamespace:
 
 
 def test_the_reviewed_table_covers_exactly_the_contract_vocabulary():
-    assert len(ALLOWED_STEP_TYPES) == len(set(ALLOWED_STEP_TYPES)) == 41
+    assert len(ALLOWED_STEP_TYPES) == len(set(ALLOWED_STEP_TYPES)) == 42
     assert set(EXPECTED) == set(ALLOWED_STEP_TYPES)
-    assert APPROVAL_POLICIES == ("manual", "review_checkpoints", "auto_complete")
+    assert APPROVAL_POLICIES == ("manual", "review_checkpoints", "auto_complete", "every_action")
     assert set(STOP_TABLE) == set(APPROVAL_POLICIES)
 
 
@@ -138,6 +143,7 @@ REVIEWED_REASON_WORDS: dict[str, tuple[str, ...]] = {
     "plugin_tool": ("plugin code", "always requires approval"),
     "web_search": ("external web-search service", "always asks first"),
     "web_fetch": ("public web page", "always asks first"),
+    "run_command": ("command", "isolated runner"),
 }
 MODEL_FAN_OUT_TYPES = {"compare_models", "join_runs"}
 
@@ -306,7 +312,12 @@ def test_preapproval_lowers_only_the_auto_complete_hard_gate(step_type):
         )[2]
         for policy in APPROVAL_POLICIES
     }
-    assert stops == {"auto_complete": False, "review_checkpoints": True, "manual": True}
+    assert stops == {
+        "auto_complete": False,
+        "review_checkpoints": True,
+        "manual": True,
+        "every_action": True,
+    }
     # Without it — or with a junk non-list value — the hard gate stops everywhere.
     for stored in (None, [], step_type, {step_type: True}):
         for policy in APPROVAL_POLICIES:

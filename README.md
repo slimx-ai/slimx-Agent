@@ -2,9 +2,11 @@
 
 The portable agent core of the SlimX platform:
 
-- the step, grant, policy, and event **contracts**;
-- the deterministic **permission and approval policies**;
-- a typed **execution engine** that drives runs through a host-supplied store and tool registry;
+- the **action descriptors**, grant, policy, and event **contracts**;
+- **mandates** and the effect-level policy (auto / ask / refuse) behind the permission and
+  approval gates;
+- a typed **execution engine** with one drive loop for **plan runs** (the next planned step) and
+  **objective runs** (a host-supplied decider proposes actions under a mandate);
 - portable **planning** primitives;
 - an optional **standalone service** that runs the same engine in its own container.
 
@@ -66,14 +68,30 @@ ceiling to match the other.
     because the earlier attempt may already have run. The standalone service answers 409.
   - Whether a still-permitted `running` step may be re-entered stays the store's decision, at
     the `running` transition.
-- **Risk tiers × policies.** The table lives in `policies.py` and is written out as finite
-  tests in `tests/test_policy_matrix.py`.
-  - `manual` and `review_checkpoints` currently share one predicate.
+- **Descriptors, not a closed list.** Every dispatchable tool is a complete `ActionDescriptor`
+  (effect level fixed or derived from its arguments, grant, idempotency class, resource claims,
+  argument schema, label, reason) in `contracts.BUILTIN_ACTIONS` or a host catalog extended from
+  it. An incomplete descriptor cannot be registered; an objective run dispatches only actions
+  with a descriptor and a handler; a plan step of an unknown type still fails honestly.
+- **One effect-level predicate.** `mandate.level_gate` decides every stop: L3 and above always
+  stop, a per-use read stops without consent, and above the automatic level stops.
+  - Plan mode: each stored policy is an automatic level — `manual` and `review_checkpoints` L0
+    with planner review marks honored (they share one predicate, as before), `auto_complete`
+    L2, `every_action` none. A step's tier is derived from its descriptor. The answers are
+    written out as finite tests in `tests/test_policy_matrix.py`.
+  - Objective mode: `mandate.evaluate` adds grants (a missing one is refused, never asked) and
+    the resource scope (writable globs, protected paths, allowed commands, destinations).
   - Legacy runs with `approval_policy` null consult only the planner flag; hosts must hard-gate
     them at their own dispatch boundary.
-  - A strictly distinct approve-every-step policy would be a new, versioned contract.
-- **Pre-approval.** Only `web_search` and `web_fetch` can be pre-approved, only under
-  `auto_complete`, and only from a real list; a junk stored value pre-approves nothing.
+- **Pre-approval.** Only `web_search` and `web_fetch` (the L1 per-use reads) can be
+  pre-approved, only under `auto_complete`, and only from a real list; a junk stored value
+  pre-approves nothing.
+- **Objective runs.** The loop checks its stop conditions (typed budgets, the host's progress
+  signature: two unchanged in a row, or a repeated action, pause), takes pending member
+  guidance, asks the decider, records the decision, then evaluates, admits (the host binds its
+  receipt), invokes and observes each proposed action, one at a time, checking the lease before
+  every decision and dispatch. Every stop is a pause with a typed reason. `finish` is a request
+  the host verifies. Guidance is advisory and never changes the mandate.
 - **Outcomes.**
   - `completed`, `skipped`, and `failed` are the only terminal step states the engine writes.
   - What a handler raises decides which. This is the whole contract, and
@@ -95,7 +113,10 @@ ceiling to match the other.
   - A prepared action generation re-enters the gates, and an earlier approval never carries
     over.
   - An unknown outcome (`StepOutcomeUnknown`) ends the drive with no terminal write and no
-    retry; the host's durable invocation record decides what happened.
+    retry; the host's durable invocation record decides what happened. The one exception is an
+    objective-mode action whose descriptor is `replay_safe` (a read, model reasoning, offline
+    execution on a snapshot): it is retried once, under a new retry generation the host opens,
+    and recorded as `agent.action.retried`.
 - **Run completion.** A drive writes a terminal run status exactly when it appends that
   status's terminal event (`agent.run.completed` or `agent.run.failed`) and calls `on_run_end`
   once. Pause, cancel, an approval stop, a budget pause and an unknown outcome write none of the
@@ -110,12 +131,11 @@ ceiling to match the other.
   `completed` or `skipped` without a stop. It is not a verified deliverable. Criterion-level
   acceptance, checked artifacts, and exact-snapshot executable checks are host
   responsibilities.
-- **The check runner is not an isolation boundary.** `/internal/run-check` is absent unless
-  explicitly enabled. It runs a host-allowlisted command in a run's mutable workspace, bounded
-  by timeout, output cap, and process-group kill. It does not contain the filesystem, network,
-  CPU, or memory, and it cannot back an exact-snapshot check receipt: ControlRoom refuses
-  service-mode checks for exactly that reason. An isolated exact-snapshot runner is a separate,
-  future deliverable.
+- **This package executes no command.** Execution is an action (`run_check`, `run_command`)
+  whose effect class the mandate governs (`run_command`: `sandbox_compute`,
+  `working_copy_write` or `egress`, derived from its parameters) and whose handler the host
+  supplies through an isolated runner it must attest. The former `/internal/run-check`
+  endpoint, which ran commands in a mutable shared workspace, was retired in 0.22.0.
 
 ## Static contracts
 
