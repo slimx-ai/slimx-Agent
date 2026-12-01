@@ -87,7 +87,8 @@ ceiling to match the other.
     adds grants (a missing one is refused, never asked) and the resource scope (writable globs,
     protected paths, allowed commands, destinations), and asks whenever an action's claims
     cannot be established — arguments absent or invalid, a required claim kind missing, or an
-    indirect write the host cannot resolve.
+    indirect write the host cannot resolve. Scope fails closed: the host states it, and an
+    omitted or empty scope puts nothing in scope, so every write and command asks.
   - Legacy runs with `approval_policy` null consult only the planner flag in plan mode; hosts
     must hard-gate them at their own dispatch boundary. In objective mode a null policy caps the
     mandate like `manual`.

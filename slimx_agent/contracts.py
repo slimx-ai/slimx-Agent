@@ -474,7 +474,9 @@ _BUILTIN: tuple[ActionDescriptor, ...] = (
     # Objective-only (not in the plan vocabulary): one command in the host's isolated runner.
     # Its effect class derives from its parameters: sandbox_compute (offline, results only),
     # working_copy_write (offline, file delta applied) or egress (dependency fetch, admitted
-    # only by an explicit scope).
+    # only by an explicit scope). The engine derives the effect class; the host owns what an
+    # environment may carry: its runner contract refuses credential and loader names (such as
+    # LD_PRELOAD), and the engine keeps no environment denylist of its own.
     ActionDescriptor(
         name="run_command",
         label="Run command",

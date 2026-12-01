@@ -761,6 +761,7 @@ def test_the_digest_covers_authority_and_not_budgets():
         ({"grants": frozenset({1})}, "only strings"),
         ({"consented": None}, "collection of names"),
         ({"scope": "src/**"}, "ResourceScope"),
+        ({"scope": None}, "ResourceScope"),
         ({"budgets": {"max_actions": 1}}, "Budgets"),
         ({"honor_review_marks": "yes"}, "honor_review_marks"),
     ],
@@ -816,6 +817,71 @@ def test_the_wire_shape_round_trips():
     assert parsed == mandate
     defaulted = Mandate.from_wire({"brief_digest": "b", "actor": "a", "auto_level": None})
     assert defaulted.budgets == Budgets()
+    assert defaulted.scope == ResourceScope()
+
+
+# --------------------------------------------------------------------------- scope fails closed
+
+_SCOPED_ACTIONS = [
+    ("write_file", {"path": "src/a.py"}, "out_of_scope"),
+    ("stage_files", {"paths": ["README.md"]}, "out_of_scope"),
+    ("run_command", {"argv": ["pytest"]}, "command_not_in_scope"),
+    ("run_command", {"argv": ["pytest"], "apply": True}, "command_not_in_scope"),
+    ("run_check", {"command": "pytest"}, "command_not_in_scope"),
+]
+
+
+def test_an_empty_scope_is_empty_and_has_no_implicit_glob():
+    empty = ResourceScope()
+    assert empty.file_globs == () and empty.protected_paths == ()
+    assert empty.allowed_commands == () and empty.destinations == ()
+
+
+def test_an_in_process_mandate_requires_a_scope():
+    with pytest.raises(TypeError):
+        Mandate(  # type: ignore[call-arg]
+            brief_digest="b", actor="a", auto_level=L2, grants=frozenset({"code_write"})
+        )
+
+
+@pytest.mark.parametrize(("name", "arguments", "code"), _SCOPED_ACTIONS)
+def test_an_empty_in_process_scope_asks_for_every_write_and_command(name, arguments, code):
+    mandate = _mandate(scope=ResourceScope())
+    verdict = evaluate(_get(name), arguments, mandate, run_grants=contracts.GRANTABLE_TOOLS)
+    assert (verdict.decision, verdict.reason_code) == (ASK, code)
+    # Stating the whole working copy and the command explicitly admits the same action.
+    explicit = _mandate(scope=ResourceScope(file_globs=("**",), allowed_commands=("pytest",)))
+    assert (
+        evaluate(_get(name), arguments, explicit, run_grants=contracts.GRANTABLE_TOOLS).decision
+        == AUTO
+    )
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        None,
+        {},
+        {"file_globs": [], "allowed_commands": [], "destinations": []},
+        {"sandbox": "run-1", "protected_paths": ["tests/**"]},
+    ],
+)
+@pytest.mark.parametrize(("name", "arguments", "code"), _SCOPED_ACTIONS)
+def test_a_wire_mandate_that_omits_scope_asks_for_every_write_and_command(
+    scope, name, arguments, code
+):
+    body: dict[str, object] = {
+        "brief_digest": "b",
+        "actor": "a",
+        "auto_level": 2,
+        "grants": sorted(contracts.GRANTABLE_TOOLS),
+    }
+    if scope is not None:
+        body["scope"] = scope
+    mandate = Mandate.from_wire(body)
+    assert mandate.scope.file_globs == () and mandate.scope.allowed_commands == ()
+    verdict = evaluate(_get(name), arguments, mandate, run_grants=contracts.GRANTABLE_TOOLS)
+    assert (verdict.decision, verdict.reason_code) == (ASK, code)
 
 
 @pytest.mark.parametrize(

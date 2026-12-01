@@ -590,8 +590,11 @@ def run_command_profile(arguments: ArgumentMap | None) -> ActionProfile:
 
 def run_command_arguments_error(arguments: ArgumentMap) -> str | None:
     """``run_command`` takes exactly one of ``argv`` or ``command``, a working directory inside
-    the sandbox, and an environment of plain string names and values (the host runner owns which
-    names it accepts)."""
+    the sandbox, and an environment of plain string names and values.
+
+    Environment policy has one owner: the host's runner contract, which refuses credential and
+    loader names (such as ``LD_PRELOAD``). The engine derives the effect class
+    (:func:`run_command_profile`) and checks only the shape here; it keeps no denylist."""
     if ("argv" in arguments) == ("command" in arguments):
         return "arguments must name exactly one of argv or command"
     parts = arguments.get("argv") or [arguments.get("command")]

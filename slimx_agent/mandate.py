@@ -6,6 +6,10 @@ scope (sandbox, writable file globs, protected paths, allowed commands, off-mach
 destinations), the pre-approved per-use reads, and typed budgets. Guidance never changes it; a
 change is a revision the host records under a member's decision.
 
+Scope fails closed: an omitted or empty scope puts nothing in scope, so every write and every
+claimed command or destination asks. A host that wants the whole working copy states
+``file_globs=("**",)`` explicitly, together with its protected paths.
+
 The run's stored ``approval_policy`` caps it: the **effective** automatic level is the lower of
 the mandate's and the policy's (:meth:`Mandate.effective`), so an ``every_action`` run is never
 admitted automatically, whatever its mandate says.
@@ -35,7 +39,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from slimx_agent.actions import (
@@ -124,10 +128,13 @@ class ResourceScope:
     (checks, tests, their configuration). ``allowed_commands`` are argv prefixes, or ``"*"`` for
     any command in the host's attested isolated runner. ``destinations`` are the off-machine
     destinations admitted without asking.
+
+    Every field defaults to empty, and empty means nothing: ``ResourceScope()`` admits no write,
+    no command and no destination without asking. There is no implicit ``"**"``.
     """
 
     sandbox: str | None = None
-    file_globs: tuple[str, ...] = ("**",)
+    file_globs: tuple[str, ...] = ()
     protected_paths: tuple[str, ...] = ()
     allowed_commands: tuple[str, ...] = ()
     destinations: tuple[str, ...] = ()
@@ -187,13 +194,14 @@ DEFAULT_BUDGETS: Final = Budgets()
 @dataclass(frozen=True)
 class Mandate:
     """What a member authorized an objective run to do. See the module docstring. Validated at
-    construction exactly like :meth:`from_wire`."""
+    construction exactly like :meth:`from_wire`. ``scope`` is required: a caller states it, and
+    an empty :class:`ResourceScope` puts nothing in scope."""
 
     brief_digest: str
     actor: str
     auto_level: EffectLevel | None
     grants: frozenset[str]
-    scope: ResourceScope = field(default_factory=ResourceScope)
+    scope: ResourceScope
     budgets: Budgets = DEFAULT_BUDGETS
     consented: frozenset[str] = frozenset()
     honor_review_marks: bool = False
@@ -275,7 +283,8 @@ class Mandate:
     @classmethod
     def from_wire(cls, data: object) -> Mandate:
         """Parse a mandate strictly. Unknown fields are refused: a field this engine does not
-        understand could be a restriction it would otherwise ignore."""
+        understand could be a restriction it would otherwise ignore. An omitted ``scope``, or an
+        omitted field inside it, is empty: nothing is in scope, so every write and command asks."""
         body = _object(data, "mandate")
         _known(body, "mandate", _MANDATE_FIELDS)
         level = body.get("auto_level")
@@ -295,7 +304,7 @@ class Mandate:
             grants=frozenset(_texts(body.get("grants", []), "grants")),
             scope=ResourceScope(
                 sandbox=_optional_text(scope.get("sandbox"), "scope sandbox"),
-                file_globs=tuple(_texts(scope.get("file_globs", ["**"]), "file_globs")),
+                file_globs=tuple(_texts(scope.get("file_globs", []), "file_globs")),
                 protected_paths=tuple(_texts(scope.get("protected_paths", []), "protected")),
                 allowed_commands=tuple(_texts(scope.get("allowed_commands", []), "commands")),
                 destinations=tuple(_texts(scope.get("destinations", []), "destinations")),

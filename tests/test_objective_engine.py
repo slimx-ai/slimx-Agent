@@ -421,6 +421,18 @@ def test_a_parked_action_is_asked_again_when_the_mandate_changes_but_still_asks(
 
 @pytest.mark.parametrize(
     ("action", "code"),
+    [(WRITE, "out_of_scope"), (("run_command", {"argv": ["pytest"]}), "command_not_in_scope")],
+)
+def test_an_empty_in_process_scope_asks_for_every_write_and_command(action, code):
+    store, host, decider = _setup([("act", [action])], mandate=_mandate(scope=ResourceScope()))
+    _drive(store, host, decider)
+    assert store.run.status == "awaiting_approval"
+    assert host.admitted == []
+    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == code
+
+
+@pytest.mark.parametrize(
+    ("action", "code"),
     [
         (("run_command", {"argv": ["pytest"]}), "grant_missing"),
         (("data_query", {}), "unregistered"),

@@ -40,11 +40,15 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   (offline, file delta applied: L2; the host checks the delta with `Mandate.write_verdict`),
   `egress` (`network: "fetch"`: claims `package_registries`, which only an explicit mandate scope
   admits). It requires exactly one of `argv` / `command`, a working directory inside the sandbox,
-  a string environment, and at most 1,800 s of wall time.
+  a string environment, and at most 1,800 s of wall time. The engine checks only the
+  environment's shape; the host's runner contract owns which names it may carry (it refuses
+  credential and loader names such as `LD_PRELOAD`).
 - **Mandates and the effect-level policy** (`slimx_agent.mandate`). `Mandate` (brief digest,
   actor, highest automatic level L0–L2 or none, grants, `ResourceScope`, consented per-use reads,
   review-mark handling, typed `Budgets`), validated at construction and on the wire alike (unknown
-  wire fields refused), with a digest over its authority (budgets excluded). The run's stored
+  wire fields refused), with a digest over its authority (budgets excluded). Scope is required
+  in process and fails closed on the wire: an omitted or empty scope puts nothing in scope, so
+  every write and command asks; there is no implicit `"**"`. The run's stored
   `approval_policy` caps it (`Mandate.effective`: the lower automatic level of the two; a legacy
   or unknown policy caps like `manual`). `evaluate` answers exactly one of `auto` / `ask` /
   `refuse` per action: a missing grant (run or mandate) is refused, and approval never supplies
@@ -131,6 +135,16 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - Every callback now carries `X-SlimX-Agent-Protocol: 2`. **A host must serve an objective run
   only to callbacks carrying it**: a 0.21.0 engine ignores `drive_mode` and would drive the run
   as a plan, without the mandate.
+
+### Host adoption (objective mode)
+
+- **The host must state scope and protected paths; omission asks for everything.** A mandate
+  without `scope`, or with empty `file_globs` / `allowed_commands` / `destinations`, admits no
+  write, command or destination automatically. To let a run change the whole working copy, send
+  `file_globs: ["**"]` together with the protected paths (checks, tests and their
+  configuration).
+- The host's runner contract owns `run_command`'s environment policy: it refuses credential and
+  loader names. The engine derives the effect class and keeps no denylist.
 
 ## 0.21.0 — unreleased (not tagged or published)
 

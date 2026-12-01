@@ -221,6 +221,11 @@ no_progress_limit}, consented: [string], honor_review_marks}`. Omitted budgets d
 actions and 1,800 seconds per drive; `null` clears a mandate limit, but the engine's own ceilings
 (100 decisions and 250 actions per drive) always apply.
 
+**Scope fails closed.** The host must state the scope and its protected paths. An omitted or
+empty `scope`, or an omitted field inside it, is empty, and empty means nothing is in scope:
+every write, claimed command and destination asks. There is no implicit `"**"`; a host that
+wants the whole working copy sends `file_globs: ["**"]` with its `protected_paths`.
+
 **Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
 `limit`), `engine_ceiling` (with `limit`), `no_progress`, `repeated_action`, `finish_rejected`,
 `no_action`, `decider_blocked`, `decider_failed`, `decider_error`, `decision_unobserved`. An
@@ -233,7 +238,10 @@ admission whose digests no longer match is evaluated again. A refused action is 
 
 This service executes no command. `run_check` and `run_command` are ordinary actions: the host
 supplies their handlers through an isolated runner it attests, and the mandate governs their
-effect class. The former `/internal/run-check` endpoint ran commands in a mutable directory on a
+effect class. For `run_command` the engine derives the effect class from the arguments and checks
+their shape (an `env` of string names and values); the host owns what an environment may carry,
+and its runner contract refuses credential and loader names such as `LD_PRELOAD`. The engine
+keeps no environment denylist. The former `/internal/run-check` endpoint ran commands in a mutable directory on a
 shared workspace mount, beside the service's token, and could never bind a result to an exact
 snapshot; it was retired in 0.22.0. Starting the service while `SLIMX_AGENT_ENABLE_RUN_CHECK` is
 set to any value now fails with that explanation. Remove the variable and the workspace mount.

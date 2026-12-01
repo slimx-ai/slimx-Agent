@@ -38,7 +38,8 @@ Rules for coding agents and contributors working in this repository.
 
   The policy tables are derived from descriptors; never add a second table beside them.
 - **Fail closed where a claim cannot be established.** An action whose claims are unseen,
-  invalid or missing a required kind asks; it is never admitted automatically.
+  invalid or missing a required kind asks; it is never admitted automatically. Scope fails
+  closed too: an omitted or empty mandate scope puts nothing in scope, never an implicit `"**"`.
 - **Never weaken the gates or the boundary:**
   - permission-before-approval, including re-checking approved and running steps;
   - L3 and above always ask, and an automatic decision never clears them;

@@ -305,6 +305,37 @@ def test_a_staged_write_is_checked_against_host_resolved_claims_over_the_wire():
     assert asked["payload_json"]["reason_code"] == "protected_path"
 
 
+@pytest.mark.parametrize("scope", [None, {}, {"file_globs": [], "allowed_commands": []}])
+@pytest.mark.parametrize(
+    ("step_type", "arguments", "code"),
+    [
+        ("write_file", {"path": "src/a.py"}, "out_of_scope"),
+        ("run_command", {"argv": ["pytest"]}, "command_not_in_scope"),
+    ],
+)
+def test_a_host_mandate_that_omits_scope_asks_for_every_write_and_command(
+    scope, step_type, arguments, code
+):
+    host = _objective_host()
+    wire: dict[str, Any] = {
+        "brief_digest": "sha256:brief",
+        "actor": "member-1",
+        "auto_level": 2,
+        "grants": ["code_write"],
+    }
+    if scope is not None:
+        wire["scope"] = scope
+    host.mandate_wire = wire
+    host.decisions = [
+        {"kind": "act", "decision_id": "d1", "actions": [_action("a1", step_type, arguments)]}
+    ]
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.json()["status"] == "awaiting_approval"
+    assert host.admitted == []
+    asked = [e for e in host.events["r1"] if e["type"] == contracts.MANDATE_ASKED][-1]
+    assert asked["payload_json"]["reason_code"] == code
+
+
 @pytest.mark.parametrize("claims", [{"writes": "a"}, {"commands": [1]}, {"destinations": None}])
 def test_malformed_claims_are_a_protocol_error(claims):
     host = _objective_host()
