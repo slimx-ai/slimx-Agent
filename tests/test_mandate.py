@@ -221,7 +221,14 @@ def test_a_descriptor_that_raises_while_evaluating_is_refused_never_an_abort():
             {"arguments_schema": {"type": "object", "properties": {"p": {"pattern": "^a"}}}},
             "pattern",
         ),
-        ({"arguments_schema": {"type": "object", "additionalProperties": {}}}, "must be a boolean"),
+        (
+            {"arguments_schema": {"type": "object", "additionalProperties": 3}},
+            "must be a boolean or a schema",
+        ),
+        (
+            {"arguments_schema": {"type": "object", "additionalProperties": {"oneOf": []}}},
+            "oneOf",
+        ),
         ({"arguments_schema": {"type": ["object", "null"]}}, "JSON object"),
         (
             {"arguments_schema": {"type": "object", "properties": {"p": {"type": ["string"]}}}},
@@ -366,7 +373,7 @@ def test_unseen_run_command_arguments_are_its_unestablished_ceiling():
         ({"argv": ["a"], "cwd": "src/"}, "end with '/'"),
         ({"argv": ["a"], "cwd": " src"}, "whitespace"),
         ({"argv": ["a"], "env": {"LD PRELOAD": "x"}}, "variable names"),
-        ({"argv": ["a"], "env": {"A": 1}}, "variable names"),
+        ({"argv": ["a"], "env": {"A": 1}}, "arguments.env.A must be string"),
         (["argv"], "must be object"),
     ],
 )
@@ -544,7 +551,7 @@ def test_path_claims_read_the_conventional_arguments():
 def test_path_claims_never_drop_what_they_cannot_read(arguments):
     with pytest.raises(actions.ClaimError):
         actions.path_claims(arguments)
-    # A host descriptor with a loose (but closed) schema: refused, never admitted.
+    # Evaluated with untyped positions (which the catalog would not register): still refused.
     loose = {
         "type": "object",
         "properties": {"path": {}, "paths": {}, "new_files": {}},
@@ -559,7 +566,8 @@ def test_path_claims_never_drop_what_they_cannot_read(arguments):
         claim_kinds=frozenset({"writes"}),
         arguments_schema=loose,
     )
-    ActionCatalog(contracts.GRANTABLE_TOOLS, [descriptor])
+    with pytest.raises(IncompleteDescriptor, match="every depth"):
+        ActionCatalog(contracts.GRANTABLE_TOOLS, [descriptor])
     whole = _mandate(scope=ResourceScope(file_globs=("**",)))
     verdict = evaluate(descriptor, arguments, whole, run_grants=[])
     assert (verdict.decision, verdict.reason_code) == (REFUSE, "invalid_arguments")
@@ -574,6 +582,88 @@ def test_a_descriptor_that_claims_from_its_arguments_must_close_its_schema():
             )
     # Host-resolved claims do not come from the arguments: no such requirement.
     ActionCatalog(contracts.GRANTABLE_TOOLS, [_probe_descriptor(host_claims=True)])
+
+
+_PATH_ONLY = {"path": {"type": "string"}}
+
+
+@pytest.mark.parametrize(
+    ("properties", "open_position"),
+    [
+        ({**_PATH_ONLY, "opts": {"type": "object"}}, "arguments.opts"),
+        ({**_PATH_ONLY, "meta": {}}, "arguments.meta"),
+        ({**_PATH_ONLY, "paths": {"type": "array"}}, "arguments.paths[]"),
+        (
+            {**_PATH_ONLY, "paths": {"type": "array", "items": {"type": "object"}}},
+            "arguments.paths[]",
+        ),
+        (
+            {**_PATH_ONLY, "env": {"type": "object", "additionalProperties": {"type": "object"}}},
+            "arguments.env.*",
+        ),
+        (
+            {
+                **_PATH_ONLY,
+                "opts": {
+                    "type": "object",
+                    "properties": {"inner": {"type": "object"}},
+                    "additionalProperties": False,
+                },
+            },
+            "arguments.opts.inner",
+        ),
+    ],
+)
+def test_a_claims_descriptor_must_close_its_schema_at_every_depth(properties, open_position):
+    schema = {"type": "object", "properties": properties, "additionalProperties": False}
+    assert open_position in actions.open_schema_positions(schema)
+    descriptor = _probe_descriptor(
+        level=L2,
+        idempotency=Idempotency.MANUAL,
+        claims=actions.path_claims,
+        claim_kinds=frozenset({"writes"}),
+        arguments_schema=schema,
+    )
+    with pytest.raises(IncompleteDescriptor, match="every depth") as caught:
+        ActionCatalog(contracts.GRANTABLE_TOOLS, [descriptor])
+    assert open_position in str(caught.value)
+
+
+def test_closed_nesting_and_a_map_of_strings_register_and_every_builtin_still_registers():
+    schema = {
+        "type": "object",
+        "properties": {
+            **_PATH_ONLY,
+            "opts": {
+                "type": "object",
+                "properties": {"dest": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            "env": {"type": "object", "additionalProperties": {"type": "string"}},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "additionalProperties": False,
+    }
+    assert actions.open_schema_positions(schema) == []
+    ActionCatalog(
+        contracts.GRANTABLE_TOOLS,
+        [
+            _probe_descriptor(
+                level=L2,
+                idempotency=Idempotency.MANUAL,
+                claims=actions.path_claims,
+                claim_kinds=frozenset({"writes"}),
+                arguments_schema=schema,
+            )
+        ],
+    )
+    rebuilt = ActionCatalog(contracts.GRANTABLE_TOOLS, contracts.BUILTIN_ACTIONS.descriptors)
+    assert rebuilt.names == contracts.BUILTIN_ACTIONS.names
+    # A schema for a map's values is enforced, not only accepted.
+    assert schema_error(schema, {"env": {"A": 1}}, "arguments") == "arguments.env.A must be string"
+    assert schema_error(schema, {"env": {"A": "1"}}, "arguments") is None
+    run_command = _get("run_command")
+    assert run_command.check_arguments({"argv": ["pytest"], "env": {"A": 1}}) is not None
 
 
 def test_action_digests_distinguish_unseen_from_empty_arguments():
@@ -1364,3 +1454,54 @@ def test_host_resolved_trees_follow_the_tree_rule_and_are_part_of_the_digest():
         resolve(ResourceClaims(writes=("src",))).action_digest
         != resolve(ResourceClaims(trees=("src",))).action_digest
     )
+
+
+@pytest.mark.parametrize(
+    ("path", "pattern"),
+    [
+        (".git/hooks/pre-commit", "**/.git"),
+        (".git/config", "**/.git"),
+        ("vendor/.git/config", "**/.git"),
+        (".git/config", ".git"),
+        ("src/secrets/key", "src/**/secrets"),
+        ("tests/x.py", "[t]ests"),
+        ("secrets/key", "secret?"),
+        ("keys.d/id", "*.d"),
+        ("a/b/x", "a/**/b"),
+        ("a/c/b/x", "a/**/b"),
+        ("a/b/x", "a/***/b"),
+        ("src/checks.py/x", "src/checks.py"),
+    ],
+)
+def test_a_file_below_a_protected_directory_is_protected(path, pattern):
+    assert actions.file_protected(path, [pattern]) is True
+    whole = _mandate(scope=ResourceScope(file_globs=("**",), protected_paths=(pattern,)))
+    verdict = evaluate(_get("write_file"), {"path": path}, whole, run_grants=[])
+    assert verdict.reason_code == "protected_path"
+    assert whole.write_verdict([path]) == "protected_path"
+
+
+@pytest.mark.parametrize(
+    ("path", "pattern"),
+    [
+        ("src/main.py", "**/.git"),
+        (".github/workflows/ci.yml", "**/.git"),
+        ("src/secrets.py", "src/**/secrets"),
+        ("tests2/x.py", "[t]ests"),
+        ("keys.dx/id", "*.d"),
+        ("a/x/y", "a/**/b"),
+    ],
+)
+def test_a_file_beside_a_protected_directory_is_not_protected(path, pattern):
+    assert actions.file_protected(path, [pattern]) is False
+
+
+def test_optional_segments_and_the_fail_closed_ceiling():
+    assert actions._protected_variants("a/***/b") == ("a/***/b", "a/b")
+    many = "/".join(["**"] * 9 + ["x"])
+    assert actions._protected_variants(many) == ("*",)
+    assert actions.file_protected("anything.txt", [many]) is True
+    # The tree rule is unchanged by the file rule's ancestor reading.
+    assert actions.tree_protected("src", ["src/*.lock"]) is True
+    assert actions.tree_protected("src/main.py", ["**/.env*"]) is True
+    assert actions.tree_protected("docs", ["tests/**"]) is False

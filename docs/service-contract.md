@@ -210,9 +210,11 @@ its ask or admission binding is dropped, and whatever status a host writes on it
 approval, say) it is never dispatched again — it is skipped once more with
 `agent.mandate.refused` (`reason_code: "superseded"`). An approval never carries over to a
 re-proposed action, which is a new step. An action already dispatched (`running`) is never
-superseded. `prepared: true` marks a two-stage action whose generation was dispatched, prepared
-its effect and was re-parked before its commit: the commit never runs, and the host discards
-the prepared effect.
+superseded. `prepared` reports what the log shows about the step's current generation: `true`
+for a two-stage action dispatched, prepared and re-parked before its commit (the commit never
+runs, and the host discards the prepared effect); `false` when it never started or was retried
+since; `null` when its last dispatch had an unknown outcome that the host resolved back to a
+waiting status, because the log alone cannot tell whether anything was prepared.
 
 **Decision** answer: `{decision_id, kind, actions?, reason?, independent?}`.
 
@@ -251,8 +253,11 @@ action is refused (`invalid_arguments`). A `/claims` answer naming such a path i
 (`invalid_claims`). `file_globs` and `protected_paths` must be canonical patterns by the same
 rule, or the mandate is malformed. Unicode look-alikes of `/` and `.` are ordinary characters to
 the matcher, as they are to POSIX. A path that `path`, `paths` or `new_files` names in any
-other shape (a non-string entry, say) refuses the action; nothing is dropped, and a descriptor
-that claims from its arguments must close its schema (`additionalProperties: false`).
+other shape (a non-string entry, say) refuses the action; nothing is dropped. A descriptor that
+claims from its arguments must close its schema at every depth (every position typed, every
+object `additionalProperties: false` or a schema for a map's values, every array with `items`),
+and its extractor must claim every property that names a path, nested ones and map keys
+included.
 
 **Two kinds of write claim.** The descriptor (or, for an indirect write, the host) says which
 kind each written path is, and each kind has one rule, used by the policy and by
@@ -260,10 +265,12 @@ kind each written path is, and each kind has one rule, used by the policy and by
 
 - A **file** claim names the path that changes: what `write_file` names (`path`, `new_files`),
   `files` in a `/claims` answer, and the observed file delta a host passes to
-  `Mandate.write_verdict`. It is protected (`protected_path`) when it matches a protected
-  pattern, or lies below a fully literal protected path (`src/checks.py/x` under
-  `src/checks.py`). Nothing else: `src/main.py` is not protected by `**/.env*`, `*.lock` or
-  `src/*.lock`. It is in scope when it matches a `file_globs` pattern.
+  `Mandate.write_verdict`. It is protected (`protected_path`) when the path itself, or any
+  directory above it (each `/`-prefix), matches a protected pattern: `.git/hooks/pre-commit`
+  under `**/.git`, `src/secrets/key` under `src/**/secrets`, `keys.d/id` under `*.d`,
+  `src/checks.py/x` under `src/checks.py`. Nothing else: `src/main.py` is not protected by
+  `**/.env*`, `*.lock`, `src/*.lock` or `tests/**`. It is in scope when it matches a
+  `file_globs` pattern.
 - A **tree** claim names a path that may be a directory whose contents change: what
   `stage_files` stages, `trees` (and the kind-less `writes`) in a `/claims` answer. It is
   protected when a protected pattern could match it or anything beneath it: it matches the
@@ -277,8 +284,10 @@ kind each written path is, and each kind has one rule, used by the policy and by
   only `*`s (`src/**`, `src/*`) when the tree is that directory or lies below it. Any other tree
   claim asks `out_of_scope`.
 
-In protected patterns a `**/` segment may also match no directory (`**/.env*` protects `.env`);
-`file_globs` keep plain matching, so neither rule ever widens scope. A `run_command` `cwd` is
+In protected patterns a segment made only of `*` (`**`, `***` …) followed by `/` may also match
+no directory (`**/.env*` protects `.env`, `a/**/b` protects `a/b/x`); a pattern with more than
+eight such segments protects every path. `file_globs` keep plain matching, so neither rule ever
+widens scope. A `run_command` `cwd` is
 where the command runs, not a claim: the command's writes are judged by the host's observed file
 delta through `Mandate.write_verdict` (the file rule).
 
@@ -290,6 +299,10 @@ delta through `Mandate.write_verdict` (the file rule).
   treat paths literally: no shell, no git pathspec magic, `--` before paths.
 - Reads are not path-checked; scope governs effects.
 - Bidirectional-control and zero-width characters are not refused.
+- Tree scope admits the directory path itself under `dir/**` (staging `src` under `src/**`).
+- A replay-safe step guidance closed, which a host then rewrites to `running`, reaches the
+  host's `retry` once (an unknown outcome) before the engine refuses it; it is never
+  dispatched.
 
 **Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
 `limit`), `engine_ceiling` (with `limit`), `no_progress`, `repeated_action`, `finish_rejected`,

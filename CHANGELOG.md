@@ -61,21 +61,25 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   (`invalid_arguments`, `invalid_claims`); nothing is rewritten, so scope is checked against the
   very string the handler receives, and scope globs and protected paths must be canonical
   patterns too; a path argument the extractor cannot read (a non-string entry, say) is refused,
-  never dropped, and a descriptor that claims from its arguments must close its schema
-  (`additionalProperties: false`) to be registered; L3 and above ask; claims that cannot be
+  never dropped, and a descriptor that claims from its arguments must close its schema at every
+  depth (every position typed, every object `additionalProperties: false` or a schema for a
+  map's values, which the subset now enforces; every array with `items`) to be registered, its
+  extractor claiming every property that names a path; L3 and above ask; claims that cannot be
   established (arguments not visible, a required claim kind missing from an extractor's or a
   profile function's claims, an indirect write the host cannot resolve) ask; a write outside the
   scope or touching something protected asks, by the rule of its kind, which the descriptor
   (or the host) states: a **file** claim (`ResourceClaims.writes`: `write_file`, a host's
-  `files`, a command's file delta through `Mandate.write_verdict`) is protected when it matches
-  a protected pattern or lies below a fully literal protected path, and is in scope when it
-  matches a glob, so `src/main.py` stays automatic beside `**/.env*` or `*.lock`; a **tree**
+  `files`, a command's file delta through `Mandate.write_verdict`) is protected when the path
+  or any directory above it matches a protected pattern (`.git/config` under `**/.git`), and is
+  in scope when it matches a glob, so `src/main.py` stays automatic beside `**/.env*` or
+  `*.lock`; a **tree**
   claim (`ResourceClaims.trees`: `stage_files`, a host's `trees` or kind-less `writes`) may be a
   directory, so it is protected when a protected pattern could match it or anything beneath it
   (it agrees with the pattern's literal prefix as far as both go where a glob follows or the
   lengths differ; a pattern starting with a glob protects every tree), and is in scope only
-  under `**` or a literal `dir/**`; a protected `**/` may match no directory, while scope is
-  never widened; claimed commands or destinations outside the scope ask; a per-use read asks
+  under `**` or a literal `dir/**`; in a protected pattern an all-`*` segment (`**/`, `***/`)
+  may match no directory (past eight such segments a pattern protects every path), while scope
+  is never widened; claimed commands or destinations outside the scope ask; a per-use read asks
   without consent at its fixed L1; above the effective automatic level asks. Every verdict carries
   the effective mandate's digest and the action's digest, which for an indirect write covers the
   claims the host resolved.
@@ -104,7 +108,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   - pending guidance taken at an action boundary supersedes every action that has not started —
     `pending`, parked on an ask, or `approved` — with `agent.step.skipped` recording the status
     it superseded and whether a two-stage action had already prepared its effect
-    (`prepared: true`: the commit never runs and the host discards it); a superseded step is
+    (`prepared: true`: the commit never runs and the host discards it; `null` when the step's
+    last dispatch had an unknown outcome the host resolved, which the log cannot tell); a
+    superseded step is
     closed, its binding dropped, and it is never dispatched again whatever status a host later
     writes on it (refused with `superseded`); an approval never carries over to a re-proposal (a
     new step, bound to nothing); an action already dispatched is never superseded; guidance
@@ -208,8 +214,10 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   could hold a match), never an unrelated file. Mark the paths a `/claims` answer resolves as
   `files` or `trees`: kind-less `writes` are read as trees.
 - An action superseded by guidance stays closed: a host must not re-open it by writing a status
-  on it (the engine refuses it with `superseded`). A `prepared: true` skip leaves a prepared
-  effect for the host to discard.
+  on it (the engine refuses it with `superseded`; a replay-safe one rewritten to `running`
+  reaches `retry` once first, and is never dispatched). A `prepared: true` skip leaves a
+  prepared effect for the host to discard; `prepared: null` means the host's own records must
+  tell. Tree scope admits the directory itself under `dir/**`.
 
 ## 0.21.0 — unreleased (not tagged or published)
 

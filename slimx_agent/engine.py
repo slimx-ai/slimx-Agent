@@ -139,6 +139,15 @@ _SETTLED_OBJECTIVE: Final = ("completed", "skipped", "failed")
 _NOT_STARTED: Final = ("pending", "awaiting_approval", "approved")
 # ``reason_code`` of the skip that closes an action guidance superseded.
 SUPERSEDED_BY_GUIDANCE: Final = "superseded_by_guidance"
+_GENERATION_STARTED: Final = "started"
+_GENERATION_UNKNOWN: Final = "unknown"
+_SUPERSEDED_REASON: Final[dict[bool | None, str]] = {
+    False: "Superseded: member guidance arrived before this action started.",
+    True: "Superseded: member guidance arrived after this action prepared its effect and before "
+    "it was committed; the host discards the prepared generation.",
+    None: "Superseded: member guidance arrived after this action's outcome was left unknown and "
+    "the host resolved it; whether it had prepared an effect is not in the log.",
+}
 
 
 class UnknownStepStatus(RuntimeError):
@@ -620,9 +629,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # Steps guidance superseded: never evaluated or dispatched again, whatever status a host
         # later writes on them.
         self.closed: set[str] = set()
-        # Steps whose current generation was dispatched (``agent.step.started``) and has not been
-        # retried since: re-parked after a prepare, such a step holds a prepared effect.
-        self.started: set[str] = set()
+        # What the log says about each step's current generation: ``started`` (dispatched and
+        # neither settled nor reset since: re-parked after a prepare, it holds a prepared effect)
+        # or ``unknown`` (its outcome was left unknown, so whatever the host resolved it to, the
+        # log cannot tell whether it prepared anything). A retry or a settled outcome clears it.
+        self.generation: dict[str, str] = {}
 
     # --- setup --------------------------------------------------------------------------
 
@@ -641,13 +652,21 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             step_id = event.get("agent_step_id")
             if kind == contracts.DECISION_MADE:
                 self._restore_decision(payload, status)
+            elif kind == contracts.RUN_PAUSED and payload.get("reason_code") == (
+                PAUSE_OUTCOME_UNKNOWN
+            ):
+                paused_step = payload.get("step_id")
+                if isinstance(paused_step, str):
+                    self.generation[paused_step] = _GENERATION_UNKNOWN
             elif step_id is None:
                 continue
             elif kind == contracts.ACTION_RETRIED:
                 self.retried.add(str(step_id))
-                self.started.discard(str(step_id))
+                self.generation.pop(str(step_id), None)
             elif kind == contracts.STEP_STARTED:
-                self.started.add(str(step_id))
+                self.generation[str(step_id)] = _GENERATION_STARTED
+            elif kind in (contracts.STEP_COMPLETED, contracts.STEP_FAILED):
+                self.generation.pop(str(step_id), None)
             elif (
                 kind == contracts.STEP_SKIPPED
                 and payload.get("reason_code") == SUPERSEDED_BY_GUIDANCE
@@ -994,7 +1013,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 return _Control.STOP
         self.host.check_lease()
         self.drive_actions += 1
-        self.started.add(str(step.id))
+        self.generation[str(step.id)] = _GENERATION_STARTED
         try:
             ran = run_step(
                 self.store,
@@ -1013,6 +1032,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             if proposed is not None:
                 self.ran.add(f"{proposed[0]}|{proposed[1]}")
         if ran.status in ("completed", "failed", "skipped"):
+            self.generation.pop(str(ran.id), None)
             refs = getattr(ran, "output_refs", None)
             observation = Observation(
                 ran.id, ran.type, ran.status, refs if isinstance(refs, dict) else None
@@ -1031,7 +1051,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         whatever becomes of the call (it may take effect and still fail to answer)."""
         if self._replay_safe(descriptor, arguments) and str(step.id) not in self.retried:
             self.retried.add(str(step.id))
-            self.started.discard(str(step.id))  # the retry generation has not started
+            self.generation.pop(str(step.id), None)  # the retry generation has not started
             self.store.append_event(
                 run.id,
                 contracts.ACTION_RETRIED,
@@ -1040,6 +1060,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             )
             self._call("retry", lambda: self.host.retry(run, step))
             return _Control.CONTINUE
+        self.generation[str(step.id)] = _GENERATION_UNKNOWN
         return self._pause(
             run,
             PAUSE_OUTCOME_UNKNOWN,
@@ -1090,15 +1111,25 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         (the event records the status it was superseded from) and its binding is dropped, so the
         step is never dispatched again. A running action is untouched.
 
-        A generation that was dispatched and then re-parked by a two-stage handler (``prepared``)
-        holds a prepared effect the commit stage will now never apply: the event says so
-        (``prepared: true``) so the host can discard it."""
+        ``prepared`` says what the log shows about the step's current generation: ``true`` when it
+        was dispatched and then re-parked by a two-stage handler, so it holds a prepared effect
+        the commit stage will now never apply and the host discards it; ``false`` when it never
+        started (or was retried, which opens a fresh generation); ``null`` when its last dispatch
+        had an unknown outcome the host then resolved back here, because the log alone cannot
+        tell whether anything was prepared."""
         for waiting in steps:
             status = waiting.status
             if status not in _NOT_STARTED:
                 continue
             step_id = str(waiting.id)
-            prepared = step_id in self.started
+            generation = self.generation.get(step_id)
+            prepared: bool | None = (
+                True
+                if generation == _GENERATION_STARTED
+                else None
+                if generation == _GENERATION_UNKNOWN
+                else False
+            )
             self.store.set_step_state(waiting.id, "skipped", error=None)
             self.store.append_event(
                 run.id,
@@ -1106,13 +1137,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 step_id=waiting.id,
                 payload={
                     "type": waiting.type,
-                    "reason": (
-                        "Superseded: member guidance arrived after this action prepared its "
-                        "effect and before it was committed; the host discards the prepared "
-                        "generation."
-                        if prepared
-                        else "Superseded: member guidance arrived before this action started."
-                    ),
+                    "reason": _SUPERSEDED_REASON[prepared],
                     "reason_code": SUPERSEDED_BY_GUIDANCE,
                     "superseded_status": status,
                     "prepared": prepared,

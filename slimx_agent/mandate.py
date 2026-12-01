@@ -144,8 +144,9 @@ class ResourceScope:
     (``*`` and ``**`` both cross ``/``); a tree claim is in scope only under a glob that covers
     everything beneath it (``**``, or a literal directory followed by ``/**``). Writes that
     ``protected_paths`` cover always ask, even inside the globs (checks, tests, their
-    configuration); there a ``**/`` segment may also match no directory, and a tree claim asks
-    whenever a protected pattern could reach anything beneath it. ``allowed_commands`` are argv
+    configuration); there an all-``*`` segment (``**/``) may also match no directory, a file
+    claim asks when it or any directory above it matches, and a tree claim asks whenever a
+    protected pattern could reach anything beneath it. ``allowed_commands`` are argv
     prefixes, or ``"*"`` for any command in the host's attested isolated runner.
     ``destinations`` are the off-machine destinations admitted without asking.
 

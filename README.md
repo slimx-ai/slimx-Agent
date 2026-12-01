@@ -102,8 +102,8 @@ ceiling to match the other.
     rewritten one (`actions.path_problem`). It asks whenever an action's claims cannot be
     established — arguments not visible, a required claim kind missing, or an indirect write the
     host cannot resolve — and whenever a write is out of scope or protected by the rule of its
-    kind: a **file** claim (`write_file`) only when a protected pattern matches it
-    (`actions.file_protected`), a **tree** claim that may be a directory (`stage_files`)
+    kind: a **file** claim (`write_file`) only when a protected pattern matches it or a directory
+    above it (`actions.file_protected`), a **tree** claim that may be a directory (`stage_files`)
     whenever a protected pattern could match anything beneath it, and in scope only under `**`
     or a literal `dir/**` (`actions.tree_protected`, `actions.tree_in_scope`). Scope fails
     closed: the host states it, and an omitted or empty scope puts nothing in scope, so every

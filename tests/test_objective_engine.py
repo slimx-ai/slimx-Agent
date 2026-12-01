@@ -1727,3 +1727,27 @@ def test_a_superseded_action_records_whether_it_had_prepared_an_effect():
     _drive(store3, host3, decider3)
     skipped3 = store3.payloads(contracts.STEP_SKIPPED)[0]
     assert skipped3["prepared"] is False and skipped3["superseded_status"] == "pending"
+
+
+def test_prepared_is_null_when_the_host_resolved_an_unknown_outcome():
+    def lost(ctx, run, step, profile):
+        raise StepOutcomeUnknown("lost")
+
+    store, host, decider = _setup([("act", [WRITE])])
+    _drive(store, host, decider, registry=_registry(write_file=lost))
+    assert _paused_on(store)["reason_code"] == "outcome_unknown"
+    store.steps[0].status = "pending"  # the host resolves it from its own records
+    host.guidance = [Guidance("g1", "change of plan")]
+    store.run.status = "planned"
+    _drive(store, host, decider)
+    skipped = store.payloads(contracts.STEP_SKIPPED)[0]
+    assert skipped["prepared"] is None
+    assert "not in the log" in skipped["reason"]
+    # A step that never started is false, a re-parked prepared one true (tested above).
+    store2, host2, decider2 = _setup([])
+    store2.steps.append(Step("x1", "write_file", arguments={"path": "src/a.py"}))
+    store2.append_event("r", contracts.STEP_STARTED, step_id="x1", payload={"type": "write_file"})
+    store2.append_event("r", contracts.STEP_COMPLETED, step_id="x1", payload={})
+    host2.guidance = [Guidance("g2", "stop")]
+    _drive(store2, host2, decider2)
+    assert store2.payloads(contracts.STEP_SKIPPED)[0]["prepared"] is False

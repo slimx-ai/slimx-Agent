@@ -11,10 +11,13 @@ policy can evaluate without trusting the model that proposed it:
 - the **idempotency class** that decides recovery after an unobserved outcome;
 - the **resources** it claims (files it writes, commands it runs, destinations it reaches), from
   its own arguments or, for an indirect write, from the host at admission;
-- a JSON-schema subset for its **arguments** (unsupported keywords are refused; a descriptor
-  that claims resources from its arguments must close its schema with
-  ``additionalProperties: false``, because only the keys its extractor knows are claimed), and a
-  display **label**;
+- a JSON-schema subset for its **arguments** (unsupported keywords are refused) and a display
+  **label**. A descriptor that claims resources from its arguments must close its schema at
+  every depth — every position typed, every object ``additionalProperties: false`` (or, for a
+  map, a schema for its values), every array with ``items``: :func:`open_schema_positions` —
+  because only the keys its extractor knows are claimed. Its extractor must claim every
+  property that names a path, nested properties and map keys included; a declared string the
+  extractor ignores cannot be detected mechanically;
 - for the 0.21.0 plan vocabulary only, the **legacy plan tier** and the plan-mode approval
   **reason**, carried explicitly so plan mode never moves when an effect level is corrected.
 
@@ -33,6 +36,7 @@ from __future__ import annotations
 
 import enum
 import fnmatch
+import functools
 import hashlib
 import json
 import math
@@ -362,12 +366,17 @@ def _incompleteness(descriptor: ActionDescriptor, grants: frozenset[str]) -> str
             faulty = True
         if faulty:
             return "a profile function must return the declared level, unestablished, for unseen arguments"
-    if (descriptor.claims is not None or descriptor.derive is not None) and schema.get(
-        "additionalProperties"
-    ) is not False:
-        # Only the keys an extractor knows are claimed: an open schema would let any other key
-        # carry a resource past the policy unseen.
-        return "a descriptor that claims from its arguments must close its schema (additionalProperties: false)"
+    if descriptor.claims is not None or descriptor.derive is not None:
+        # Only the keys an extractor knows are claimed: an open position anywhere in the schema
+        # would let another key carry a resource past the policy unseen.
+        if schema.get("additionalProperties") is not False:
+            return "a descriptor that claims from its arguments must close its schema (additionalProperties: false)"
+        open_positions = open_schema_positions(schema)
+        if open_positions:
+            return (
+                "a descriptor that claims from its arguments must close its schema at every "
+                f"depth; open: {', '.join(open_positions[:8])}"
+            )
     return None
 
 
@@ -429,7 +438,11 @@ def unsupported_schema_keywords(schema: Mapping[str, Any]) -> list[str]:
         elif key == "description" and not isinstance(value, str):
             found.append("description (must be a string)")
         elif key == "additionalProperties" and not isinstance(value, bool):
-            found.append("additionalProperties (must be a boolean)")
+            found.extend(
+                unsupported_schema_keywords(value)
+                if isinstance(value, Mapping)
+                else ["additionalProperties (must be a boolean or a schema)"]
+            )
         elif key == "properties":
             if not isinstance(value, Mapping):
                 found.append("properties (must be an object)")
@@ -505,14 +518,47 @@ def schema_error(schema: Mapping[str, Any], value: object, where: str) -> str | 
         for key in schema.get("required") or ():
             if key not in value:
                 return f"{where}.{key} is required"
+        extra = schema.get("additionalProperties")
         for key, item in value.items():
             if key in properties:
                 problem = schema_error(properties[key], item, f"{where}.{key}")
-                if problem is not None:
-                    return problem
-            elif schema.get("additionalProperties") is False:
-                return f"{where}.{key} is not an accepted argument"
+            elif extra is False:
+                problem = f"{where}.{key} is not an accepted argument"
+            elif isinstance(extra, Mapping):
+                problem = schema_error(extra, item, f"{where}.{key}")
+            else:
+                problem = None
+            if problem is not None:
+                return problem
     return None
+
+
+def open_schema_positions(schema: Mapping[str, Any], where: str = "arguments") -> list[str]:
+    """Every position in ``schema`` that could hold an object the schema does not describe: an
+    untyped position (it accepts anything), an object without ``additionalProperties: false``
+    or a schema for its extra values, or an array without ``items``. A descriptor that claims
+    from its arguments must have none, at any depth, because its extractor claims only the
+    keys it knows. A map whose extra values have a schema (``env``: names to strings) is
+    allowed; its keys are not claimed, so an extractor must claim any key that names a path."""
+    kind = schema.get("type")
+    if kind is None:
+        return [where]
+    found: list[str] = []
+    if kind == "object":
+        extra = schema.get("additionalProperties")
+        if isinstance(extra, Mapping):
+            found.extend(open_schema_positions(extra, f"{where}.*"))
+        elif extra is not False:
+            found.append(where)
+        for name, sub in (schema.get("properties") or {}).items():
+            found.extend(open_schema_positions(sub, f"{where}.{name}"))
+    elif kind == "array":
+        items = schema.get("items")
+        if isinstance(items, Mapping):
+            found.extend(open_schema_positions(items, f"{where}[]"))
+        else:
+            found.append(f"{where}[]")
+    return found
 
 
 def action_digest(
@@ -592,44 +638,49 @@ def path_matches(path: str, patterns: Sequence[str]) -> bool:
 _GLOB_CHARACTERS: frozenset[str] = frozenset("*?[")
 
 
-def _protected_variants(pattern: str) -> set[str]:
-    """A protected pattern and the forms in which any ``**/`` segment matches no directory, so
-    ``**/.env*`` also protects ``.env`` and ``src/**/x`` also protects ``src/x``. Only protection
-    reads patterns this way (it widens what is protected); scope globs keep plain matching."""
-    found = {pattern}
-    frontier = [pattern]
-    while frontier:
-        current = frontier.pop()
-        start = 0
-        while (index := current.find("**/", start)) != -1:
-            if index == 0 or current[index - 1] == "/":
-                shorter = current[:index] + current[index + 3 :]
-                if shorter and shorter not in found:
-                    found.add(shorter)
-                    frontier.append(shorter)
-            start = index + 1
-    return found
+# Past this many optional (all-``*``) segments a protected pattern protects every path: the
+# zero-directory forms grow as 2**n, and failing closed is cheaper than enumerating them.
+_MAX_OPTIONAL_SEGMENTS: Final = 8
+
+
+@functools.lru_cache(maxsize=1024)
+def _protected_variants(pattern: str) -> tuple[str, ...]:
+    """A protected pattern and the forms in which any segment made only of ``*`` (``**``,
+    ``***`` …) followed by ``/`` matches no directory, so ``**/.env*`` also protects ``.env`` and
+    ``src/**/x`` also protects ``src/x``. Only protection reads patterns this way (it widens what
+    is protected); scope globs keep plain matching."""
+    parts = pattern.split("/")
+    optional = [i for i, part in enumerate(parts[:-1]) if len(part) >= 2 and set(part) == {"*"}]
+    if len(optional) > _MAX_OPTIONAL_SEGMENTS:
+        return ("*",)
+    forms: set[str] = set()
+    for mask in range(1 << len(optional)):
+        dropped = {index for bit, index in enumerate(optional) if mask >> bit & 1}
+        forms.add("/".join(part for i, part in enumerate(parts) if i not in dropped))
+    return tuple(sorted(forms))
 
 
 def _protected_match(path: str, pattern: str) -> bool:
     return any(fnmatch.fnmatchcase(path, form) for form in _protected_variants(pattern))
 
 
+def file_protected(path: str, patterns: Sequence[str]) -> bool:
+    """Whether a **file** claim touches something protected: the path itself, or any directory
+    above it (each ``/``-prefix), matches a protected pattern, read with the zero-directory
+    forms above. So ``.git/hooks/pre-commit`` is protected by ``**/.git``, ``src/secrets/key`` by
+    ``src/**/secrets``, ``keys.d/id`` by ``*.d``, ``src/checks.py/x`` by ``src/checks.py``. Nothing
+    else: ``src/main.py`` is not protected by ``**/.env*``, ``*.lock``, ``src/*.lock`` or
+    ``tests/**``. Files are what ``write_file`` names, what a host resolves as ``files`` for an
+    indirect write, and what :meth:`~slimx_agent.mandate.Mandate.write_verdict` receives."""
+    segments = path.split("/")
+    candidates = ["/".join(segments[: end + 1]) for end in range(len(segments))]
+    return any(
+        _protected_match(candidate, pattern) for pattern in patterns for candidate in candidates
+    )
+
+
 def _is_literal(text: str) -> bool:
     return not (_GLOB_CHARACTERS & set(text))
-
-
-def file_protected(path: str, patterns: Sequence[str]) -> bool:
-    """Whether a **file** claim touches something protected: the path matches a protected
-    pattern (a ``**/`` segment may match no directory), or lies below a protected path that is
-    fully literal, in case that path is a directory (``src/checks.py/x`` under
-    ``src/checks.py``). Nothing else: ``src/main.py`` is not protected by ``**/.env*``,
-    ``*.lock`` or ``src/*.lock``. Files are what ``write_file`` names, what a host resolves for
-    an indirect write, and what :meth:`~slimx_agent.mandate.Mandate.write_verdict` receives."""
-    return any(
-        _protected_match(path, pattern) or (_is_literal(pattern) and path.startswith(pattern + "/"))
-        for pattern in patterns
-    )
 
 
 def tree_protected(path: str, patterns: Sequence[str]) -> bool:
@@ -640,7 +691,8 @@ def tree_protected(path: str, patterns: Sequence[str]) -> bool:
     Split a pattern into its **literal prefix** (the ``/``-separated segments before the first
     segment holding ``*``, ``?`` or ``[``) and the rest. The tree is protected when:
 
-    1. it matches the pattern (as :func:`file_protected` reads it); or
+    1. it matches the pattern (read with the zero-directory forms :func:`file_protected` uses);
+       or
     2. its segments and the literal prefix agree as far as both go, and either the pattern has a
        glob after its prefix or the two differ in length. That covers a directory above
        everything the pattern protects (``tests`` under ``tests/**``; ``tests`` and
@@ -769,7 +821,7 @@ RUN_COMMAND_SCHEMA: Mapping[str, Any] = {
         },
         "command": {"type": "string", "minLength": 1, "maxLength": 4096},
         "cwd": {"type": "string", "minLength": 1, "maxLength": 1024},
-        "env": {"type": "object"},
+        "env": {"type": "object", "additionalProperties": {"type": "string"}},
         "wall_seconds": {"type": "integer", "minimum": 1, "maximum": MAX_COMMAND_WALL_SECONDS},
         "network": {"type": "string", "enum": ["none", "fetch"]},
         "apply": {"type": "boolean"},
