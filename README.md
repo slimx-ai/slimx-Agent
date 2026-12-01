@@ -63,11 +63,13 @@ ceiling to match the other.
   - The permission gate precedes the budget gate because an honest skip does no work. An
     exhausted budget pauses the run before the next step that would work, never before one that
     would only be skipped.
-  - A step that an interrupted drive left `running` is re-checked too. If its grant is gone, the
-    engine raises `RunningStepNotPermitted` and writes nothing for the step. It does not skip it,
-    because the earlier attempt may already have run. The standalone service answers 409.
-  - Whether a still-permitted `running` step may be re-entered stays the store's decision, at
+  - Plan mode: a step that an interrupted drive left `running` is re-checked too. If its grant is
+    gone, the engine raises `RunningStepNotPermitted` and writes nothing for the step. It does not
+    skip it, because the earlier attempt may already have run. The standalone service answers
+    409. Whether a still-permitted `running` step may be re-entered stays the store's decision, at
     the `running` transition.
+  - Objective mode: the engine refuses re-entry itself. A step a drive finds `running` has an
+    unknown outcome (see **Outcomes**) and is never dispatched again on the engine's own account.
 - **Descriptors, two separate answers.** Every action objective mode may dispatch is a complete
   `ActionDescriptor` in `contracts.BUILTIN_ACTIONS` or a host catalog extended from it: its real
   effect level (fixed, or derived from its arguments and never above the declared level), grant,
@@ -85,10 +87,12 @@ ceiling to match the other.
     finite tests in `tests/test_policy_matrix.py`.
   - Objective mode: `mandate.evaluate` applies the run's mandate capped by its stored policy,
     adds grants (a missing one is refused, never asked) and the resource scope (writable globs,
-    protected paths, allowed commands, destinations), and asks whenever an action's claims
-    cannot be established — arguments absent or invalid, a required claim kind missing, or an
-    indirect write the host cannot resolve. Scope fails closed: the host states it, and an
-    omitted or empty scope puts nothing in scope, so every write and command asks.
+    protected paths, allowed commands, destinations). Visible arguments that do not match the
+    descriptor are refused before any ask, so no approval can make them dispatchable. It asks
+    whenever an action's claims cannot be established — arguments not visible, a required claim
+    kind missing, or an indirect write the host cannot resolve. Scope fails closed: the host
+    states it, and an omitted or empty scope puts nothing in scope, so every write and command
+    asks.
   - Legacy runs with `approval_policy` null consult only the planner flag in plan mode; hosts
     must hard-gate them at their own dispatch boundary. In objective mode a null policy caps the
     mandate like `manual`.
@@ -103,9 +107,11 @@ ceiling to match the other.
   decision, then evaluates, admits (the host binds its receipt to the verdict's mandate and
   action digests), invokes and observes each proposed action, one at a time. The lease is
   checked before every store write and host call, so `LeaseLost` means no further write. An
-  approved or admitted action whose recorded digests no longer match is evaluated again. Every
-  stop is a pause with a typed `reason_code`. `finish` is a request the host verifies. Guidance
-  is advisory and never changes the mandate.
+  approved or admitted action whose recorded digests no longer match — the mandate, its
+  arguments, or for an indirect write the claims the host resolves again before every dispatch —
+  is evaluated again. Every stop is a pause with a typed `reason_code`, a failing host seam
+  included (`host_error`, naming the callback). `finish` is a request the host verifies.
+  Guidance is advisory and never changes the mandate.
 - **Outcomes.**
   - `completed`, `skipped`, and `failed` are the only terminal step states the engine writes.
   - What a handler raises decides which. This is the whole contract, and
@@ -113,10 +119,10 @@ ceiling to match the other.
 
     | A handler raises | The engine | Meaning |
     | --- | --- | --- |
-    | `StepExecutionError` | writes `failed`, fails the run, calls the hook | a genuine failure |
+    | `StepExecutionError` | writes `failed`, fails the run, calls the hook (objective mode: an observation) | a genuine failure; the effect did not happen |
     | `StepNotApplicable` | writes `skipped`, continues | required inputs were absent |
     | `StepActionPrepared` | re-reads the step, re-enters the gates | the host prepared a new action generation |
-    | `StepOutcomeUnknown` | writes no terminal state or event, ends the drive, re-raises | the outcome was not observed |
+    | `StepOutcomeUnknown` | writes no terminal state or event; plan mode ends the drive and re-raises, objective mode retries or pauses (below) | the outcome was not observed, or the handler cannot know it |
     | any other `Exception` | rolls back, writes `failed`, fails the run (objective mode: an unknown outcome, as for `StepOutcomeUnknown`) | a bug in the handler |
     | a `BaseException` that is not an `Exception` | writes nothing further, propagates | a host control signal |
 
@@ -126,11 +132,14 @@ ceiling to match the other.
     and a guarantee that depends on the store refusing is not one the engine makes.
   - A prepared action generation re-enters the gates, and an earlier approval never carries
     over.
-  - An unknown outcome (`StepOutcomeUnknown`) ends the drive with no terminal write and no
-    retry; the host's durable invocation record decides what happened. The one exception is an
-    objective-mode action whose descriptor is `replay_safe` (a read, model reasoning, offline
-    execution on a snapshot): it is retried once per action, counted across drives, under a new
-    retry generation the host opens, and recorded as `agent.action.retried`.
+  - An unknown outcome (`StepOutcomeUnknown`) gets no terminal write; the host's durable
+    invocation record decides what happened. Plan mode ends the drive with no retry. Objective
+    mode retries an action whose descriptor is `replay_safe` (a read, model reasoning, offline
+    execution on a snapshot) once per action, counted across drives, under a new retry
+    generation the host opens, recorded as `agent.action.retried`; any other action pauses the
+    run with `outcome_unknown`, and every later drive that finds the step still `running` pauses
+    again without dispatching it, until the host moves it to a terminal state or back to
+    `pending` under a new generation.
 - **Run completion.** A drive writes a terminal run status exactly when it appends that
   status's terminal event (`agent.run.completed` or `agent.run.failed`) and calls `on_run_end`
   once. Pause, cancel, an approval stop, a budget pause and an unknown outcome write none of the

@@ -70,10 +70,10 @@ with its own authoritative routing and re-resolves everything else from its reco
 | 401 | Missing or invalid bearer token |
 | 404 | The host has no such run |
 | 409, other 4xx | The host refused a callback (for example a stale execution lease); its status and bounded detail are relayed |
-| 409 | From 0.21.0, also: a step an interrupted drive left `running` no longer holds its tool grant. The step is neither re-entered nor skipped, and no callback writes anything for it |
+| 409 | From 0.21.0, also: in a plan run, a step an interrupted drive left `running` no longer holds its tool grant. The step is neither re-entered nor skipped, and no callback writes anything for it. An objective run never re-enters such a step: it pauses (200) with `outcome_unknown` |
 | 409 | From 0.22.0, also: the run snapshot names an unknown `drive_mode`, or the host serves an objective run without the objective callbacks (`ProtocolMismatch`); nothing is written |
 | 422 | Invalid body or run id, or missing/incomplete execution lease; no callback was made |
-| 502 | The host returned 5xx, a transport failure left no observed response, the host answered outside the wire shape, or a step outcome was not observed |
+| 502 | The host returned 5xx, a transport failure left no observed response, the host answered outside the wire shape, or a step outcome was not observed. In an objective run, a failing objective callback or an unobserved action outcome is a typed pause instead (200 with `host_error` or `outcome_unknown`); a failing store callback still answers here |
 | 503 | `SLIMX_AGENT_HOST_URL` is not configured |
 
 Error details are bounded to 500 characters.
@@ -158,8 +158,12 @@ from "clear" (`true` with `null`).
 - a host 4xx or 5xx;
 - a transport failure after which the host may already have run the tool.
 
-In every one of these cases the engine writes no terminal step state or event, does not retry,
-and ends the drive. The host's durable invocation record owns resolution.
+In every one of these cases the engine writes no terminal step state or event. A plan drive does
+not retry and ends; an objective drive retries a `replay_safe` action once (below) and otherwise
+pauses with `outcome_unknown`, leaving the step `running`. The host's durable invocation record
+owns resolution: it moves the step to a terminal state, or back to `pending` under a new
+generation. In objective mode the engine never re-enters a `running` step on its own: every
+drive that finds one pauses again (or spends the one replay-safe retry).
 
 ### No automatic retries
 
@@ -185,8 +189,8 @@ service holds no model credentials. Every callback below carries the lease heade
 | `GET /runs/{run}/progress` | — | `{workspace_digest, failing_checks?: [string], phase?: string, evidence?: string}` |
 | `GET /runs/{run}/usage` | — | `{tokens: integer or null, cost: number or null}`; read only when a token or cost budget is set |
 | `POST /runs/{run}/finish` | `{decision_id}` | `{accepted: boolean, reason?: string}` |
-| `GET /runs/{run}/steps/{step}/claims` | — | For an indirect write (`apply_patch_sandbox`): `{writes?, commands?, destinations?}` (arrays of strings), or `null` when the host cannot tell — the action is then asked about |
-| `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class, mandate_digest, action_digest}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else ends the drive. The host binds its receipt to both digests and refuses one that no longer matches its current mandate or action |
+| `GET /runs/{run}/steps/{step}/claims` | — | For an indirect write (`apply_patch_sandbox`): `{writes?, commands?, destinations?}` (arrays of strings), or `null` when the host cannot tell — the action is then asked about. Read again before every dispatch; the answer is part of the action digest |
+| `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class, mandate_digest, action_digest}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else pauses the run with `host_error`. The host binds its receipt to both digests and refuses one that no longer matches its current mandate or action |
 | `POST /runs/{run}/steps/{step}/retry` | `{reason_code: "outcome_unknown"}` | The step snapshot, back to `pending` under a new retry generation |
 
 **Effective mandate.** The engine caps the host's mandate with the run's stored
@@ -228,11 +232,20 @@ wants the whole working copy sends `file_globs: ["**"]` with its `protected_path
 
 **Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
 `limit`), `engine_ceiling` (with `limit`), `no_progress`, `repeated_action`, `finish_rejected`,
-`no_action`, `decider_blocked`, `decider_failed`, `decider_error`, `decision_unobserved`. An
-action the mandate asks about parks at `awaiting_approval` with `agent.mandate.asked`, which
-records the mandate and action digests; a member's approval binds to them, and an approval or
-admission whose digests no longer match is evaluated again. A refused action is skipped with
+`no_action`, `decider_blocked`, `decider_failed`, `decider_error`, `decision_unobserved`,
+`host_error` (with `callback` and the error's type: any objective callback above other than
+`/decide` failed after the drive started — a 5xx, a transport failure, an answer outside its
+shape), `outcome_unknown` (with `step_id` and `type`). An action the mandate asks about parks at
+`awaiting_approval` with `agent.mandate.asked`, which records the mandate and action digests; a
+member's approval binds to them, and an approval or admission whose digests no longer match —
+the mandate changed, the arguments changed, or an indirect write's resolved claims changed — is
+evaluated again. Visible arguments that do not match the action's descriptor are refused before
+any ask, so an approval never makes them dispatchable. A refused action is skipped with
 `agent.mandate.refused`.
+
+**Handlers.** A handler that cannot know whether its effect happened answers with no observable
+outcome (or, in process, raises `StepOutcomeUnknown`); `failed` means the effect did not happen,
+and the decider sees it as an observation.
 
 ## Command execution
 
@@ -241,9 +254,9 @@ supplies their handlers through an isolated runner it attests, and the mandate g
 effect class. For `run_command` the engine derives the effect class from the arguments and checks
 their shape (an `env` of string names and values); the host owns what an environment may carry,
 and its runner contract refuses credential and loader names such as `LD_PRELOAD`. The engine
-keeps no environment denylist. The former `/internal/run-check` endpoint ran commands in a mutable directory on a
-shared workspace mount, beside the service's token, and could never bind a result to an exact
-snapshot; it was retired in 0.22.0. Starting the service while `SLIMX_AGENT_ENABLE_RUN_CHECK` is
+keeps no environment denylist. The former `/internal/run-check` endpoint ran commands in a
+mutable directory on a shared workspace mount, beside the service's token, and could never bind
+a result to an exact snapshot; it was retired in 0.22.0. Starting the service while `SLIMX_AGENT_ENABLE_RUN_CHECK` is
 set to any value now fails with that explanation. Remove the variable and the workspace mount.
 
 ## Streaming

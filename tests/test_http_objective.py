@@ -371,7 +371,7 @@ def test_a_failed_host_decision_pauses_honestly():
     assert response.json()["status"] == "paused"
 
 
-def test_a_refused_admission_parks_and_other_admission_errors_end_the_drive():
+def test_a_refused_admission_parks_and_other_admission_errors_pause_the_run():
     host = _objective_host()
     host.admit_status = 409
     host.decisions = [
@@ -393,7 +393,35 @@ def test_a_refused_admission_parks_and_other_admission_errors_end_the_drive():
             "actions": [_action("a1", "run_command", {"argv": ["pytest"]})],
         }
     ]
-    assert _service(host2).post("/agent/runs/r1/execute", json=execution_body()).status_code == 502
+    response2 = _service(host2).post("/agent/runs/r1/execute", json=execution_body())
+    assert response2.status_code == 200 and response2.json()["status"] == "paused"
+    paused = [e for e in host2.events["r1"] if e["type"] == contracts.RUN_PAUSED][-1]
+    assert paused["payload_json"]["reason_code"] == "host_error"
+    assert paused["payload_json"]["callback"] == "admit"
+    assert host2.steps["a1"]["status"] == "pending"
+
+
+def test_a_lost_action_outcome_pauses_over_the_wire_and_is_never_re_dispatched():
+    host = _objective_host()
+    host.decisions = [
+        {
+            "kind": "act",
+            "decision_id": "d1",
+            "actions": [_action("a1", "write_file", {"path": "src/a.py", "content": "x"})],
+        }
+    ]
+    host.behaviors["write_file"] = {"outcome": "teleported"}  # not an observable outcome
+    first = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert first.status_code == 200 and first.json()["status"] == "paused"
+    paused = [e for e in host.events["r1"] if e["type"] == contracts.RUN_PAUSED][-1]
+    assert paused["payload_json"]["reason_code"] == "outcome_unknown"
+    assert host.steps["a1"]["status"] == "running"
+    invocations = sum(1 for _m, path in host.callback_log if path.endswith("/invoke"))
+    assert invocations == 1
+    host.runs["r1"]["status"] = "planned"
+    second = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert second.json()["status"] == "paused"
+    assert sum(1 for _m, path in host.callback_log if path.endswith("/invoke")) == invocations
 
 
 def test_an_unknown_drive_mode_is_a_409_before_any_write():

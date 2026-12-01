@@ -16,9 +16,10 @@ policy can evaluate without trusting the model that proposed it:
 - for the 0.21.0 plan vocabulary only, the **legacy plan tier** and the plan-mode approval
   **reason**, carried explicitly so plan mode never moves when an effect level is corrected.
 
-Fail closed: when a descriptor declares claims and they cannot be established (arguments absent
-or invalid, a required kind of claim missing, the host unable to resolve an indirect write), the
-action is out of scope and asks a member; it is never admitted automatically.
+Fail closed: arguments that do not match the declared schema are refused, for every descriptor
+and whatever a member approved. When a descriptor declares claims and they cannot be established
+(arguments not visible, a required kind of claim missing, the host unable to resolve an indirect
+write), the action asks a member; it is never admitted automatically.
 
 The built-in descriptors live in :mod:`slimx_agent.contracts`; this module holds the machinery
 only. Dependency rule: the standard library only, like the rest of the core.
@@ -30,11 +31,12 @@ import enum
 import fnmatch
 import hashlib
 import json
+import math
 import posixpath
 import re
 import shlex
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 # --------------------------------------------------------------------------- vocabulary
@@ -71,9 +73,11 @@ class Idempotency(enum.StrEnum):
     ``replay_safe``: re-running it has no effect beyond the first run (reads, model reasoning,
     execution on an immutable snapshot); an objective-mode drive retries it once per action, under
     a new retry generation, with an explicit record. ``idempotency_keyed``: the host can make a
-    repeat harmless through its own key (for example a compare-and-swap write); the engine still
-    ends the drive and the host resolves it. ``manual``: anything with an external or persistent
-    effect; the drive ends and a member resolves it.
+    repeat harmless through its own key (for example a compare-and-swap write). ``manual``:
+    anything with an external or persistent effect. For both, an objective drive pauses with
+    ``outcome_unknown`` and the engine itself never dispatches the step again — not in that drive
+    and not in a later one, which finds it still ``running`` and pauses again — until the host
+    resolves it from its records (a terminal state, or a new generation back at ``pending``).
     """
 
     REPLAY_SAFE = "replay_safe"
@@ -213,11 +217,14 @@ class ActionDescriptor:
 
         ``None`` means not visible: a claims-declaring action is then unestablished. A derived
         level above the declared level is a descriptor fault and is reported unestablished at the
-        declared level."""
+        declared level. A derived profile missing a declared claim kind is unestablished, exactly
+        like an extractor's."""
         if self.derive is not None:
             derived = self.derive(arguments)
             if derived.level > self.level:
                 return ActionProfile(self.level, Idempotency.MANUAL, established=False)
+            if derived.established and derived.claims.lacks(self.claim_kinds):
+                return replace(derived, established=False)
             return derived
         if self.host_claims:
             return ActionProfile(self.level, self.idempotency, established=False)
@@ -326,8 +333,12 @@ def _incompleteness(descriptor: ActionDescriptor, grants: frozenset[str]) -> str
     if plan_tier in (REVIEW_RECOMMENDED, HARD_GATED) and not descriptor.reason.strip():
         return "a gated plan action needs its own approval reason"
     if descriptor.derive is not None:
-        ceiling = descriptor.derive(None)
-        if ceiling.level != level or ceiling.established:
+        try:
+            ceiling = descriptor.derive(None)
+            faulty = ceiling.level != level or ceiling.established
+        except Exception:  # noqa: BLE001 - a raising profile function is an incomplete descriptor
+            faulty = True
+        if faulty:
             return "a profile function must return the declared level, unestablished, for unseen arguments"
     return None
 
@@ -362,14 +373,33 @@ SUPPORTED_SCHEMA_KEYWORDS: frozenset[str] = frozenset(
 )
 
 
+_COUNT_KEYWORDS: frozenset[str] = frozenset({"minLength", "maxLength", "minItems", "maxItems"})
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def unsupported_schema_keywords(schema: Mapping[str, Any]) -> list[str]:
-    """Every keyword (or keyword shape) the subset does not enforce, anywhere in ``schema``."""
+    """Every keyword, keyword shape or keyword value the subset does not enforce, anywhere in
+    ``schema``. A value of the wrong type (``minLength: "x"``) is refused here, at registration,
+    so evaluation never meets it."""
     found: list[str] = []
     for key, value in schema.items():
         if key not in SUPPORTED_SCHEMA_KEYWORDS:
             found.append(key)
         elif key == "type" and (not isinstance(value, str) or value not in _JSON_TYPES):
             found.append("type (must name one JSON type)")
+        elif key in _COUNT_KEYWORDS and not _is_count(value):
+            found.append(f"{key} (must be a non-negative integer)")
+        elif key in ("minimum", "maximum") and not _is_finite_number(value):
+            found.append(f"{key} (must be a finite number)")
+        elif key == "description" and not isinstance(value, str):
+            found.append("description (must be a string)")
         elif key == "additionalProperties" and not isinstance(value, bool):
             found.append("additionalProperties (must be a boolean)")
         elif key == "properties":
@@ -457,15 +487,30 @@ def schema_error(schema: Mapping[str, Any], value: object, where: str) -> str | 
     return None
 
 
-def action_digest(action_type: str, arguments: Mapping[str, Any] | None) -> str:
-    """A stable digest of one action (type and arguments). Binds asks and admissions to the exact
-    action and detects identical repeats; it is not the host's exact-action receipt digest."""
-    canonical = json.dumps(
-        {"type": action_type, "arguments": arguments if arguments is not None else None},
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
+def action_digest(
+    action_type: str,
+    arguments: Mapping[str, Any] | None,
+    *,
+    host_claims: bool = False,
+    resolved: ResourceClaims | None = None,
+) -> str:
+    """A stable digest of one action. Binds asks and admissions to the exact action and detects
+    identical repeats; it is not the host's exact-action receipt digest.
+
+    It covers the type and the arguments and, for an indirect write (``host_claims``), the claims
+    the host resolved (``None``: unresolved). So a staged write whose resolved files change after
+    an ask or an admission is a different action, evaluated again like changed arguments."""
+    body: dict[str, Any] = {"type": action_type, "arguments": arguments}
+    if host_claims:
+        body["claims"] = (
+            None
+            if resolved is None
+            else {
+                kind: sorted(str(item) for item in getattr(resolved, kind))
+                for kind in sorted(CLAIM_KINDS)
+            }
+        )
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

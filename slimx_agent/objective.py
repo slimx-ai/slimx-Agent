@@ -48,6 +48,11 @@ PAUSE_DECIDER_BLOCKED: Final = "decider_blocked"
 PAUSE_DECIDER_FAILED: Final = "decider_failed"
 PAUSE_DECIDER_ERROR: Final = "decider_error"
 PAUSE_DECISION_UNOBSERVED: Final = "decision_unobserved"
+# A host callback (other than the decider) raised: the payload names the callback.
+PAUSE_HOST_ERROR: Final = "host_error"
+# An action's outcome was not observed and the engine may not retry it: the step stays
+# ``running`` and is never dispatched again by the engine until the host resolves it.
+PAUSE_OUTCOME_UNKNOWN: Final = "outcome_unknown"
 
 
 class DriveConfigurationError(RuntimeError):
@@ -204,12 +209,18 @@ class ObjectiveHost[RunT, StepT](Protocol):
 
     ``mandate`` is read fresh at every decision and action boundary, so a member's revision
     applies at the next boundary. ``resolve_claims`` returns what an indirect write (a descriptor
-    with ``host_claims``) would change, or ``None`` when it cannot tell (the action then asks).
-    ``admit`` binds an automatic verdict, whose mandate and action digests the host must check
-    against its current state; it may refuse with :class:`AdmissionRefused`. ``retry`` puts a
-    replay-safe action back to ``pending`` under a new retry generation and returns the fresh
-    row. ``check_lease`` raises :class:`LeaseLost` when this worker no longer owns the attempt;
-    the engine calls it before every store write and host call of an objective drive.
+    with ``host_claims``) would change, or ``None`` when it cannot tell; it is called again before
+    every dispatch, the result is part of the action digest, and a host without it (or answering
+    ``None``) makes the action ask. ``admit`` binds an automatic verdict, whose mandate and action
+    digests the host must check against its current state; it may refuse with
+    :class:`AdmissionRefused`. ``retry`` puts a replay-safe action back to ``pending`` under a new
+    retry generation and returns the fresh row. ``check_lease`` raises :class:`LeaseLost` when
+    this worker no longer owns the attempt; the engine calls it before every store write and host
+    call of an objective drive.
+
+    Any other exception from a seam pauses the run with ``host_error`` (the payload names the
+    callback), except while the drive starts: a mandate that cannot be read then ends the drive
+    before anything is written.
     """
 
     def mandate(self, run: RunT, /) -> Mandate: ...

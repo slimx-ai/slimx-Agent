@@ -52,12 +52,15 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   `approval_policy` caps it (`Mandate.effective`: the lower automatic level of the two; a legacy
   or unknown policy caps like `manual`). `evaluate` answers exactly one of `auto` / `ask` /
   `refuse` per action: a missing grant (run or mandate) is refused, and approval never supplies
-  it; invalid arguments of an action that claims nothing are refused; L3 and above ask; claims that
-  cannot be established (arguments absent or invalid, a required claim kind missing, an indirect
-  write the host cannot resolve) ask; writes outside the globs or to protected paths, claimed
-  commands or destinations outside the scope ask; a per-use read asks without consent at its
-  fixed L1; above the effective automatic level asks. Every verdict carries the effective
-  mandate's digest and the action's digest.
+  it; visible arguments that do not match the descriptor are refused, for every descriptor and
+  before any ask, so no approval can make them dispatchable; a descriptor that raises while
+  evaluating is refused (`descriptor_error`); L3 and above ask; claims that cannot be established
+  (arguments not visible, a required claim kind missing from an extractor's or a profile
+  function's claims, an indirect write the host cannot resolve) ask; writes outside the globs or
+  to protected paths, claimed commands or destinations outside the scope ask; a per-use read asks
+  without consent at its fixed L1; above the effective automatic level asks. Every verdict carries
+  the effective mandate's digest and the action's digest, which for an indirect write covers the
+  claims the host resolved.
 - **Objective drive** (`slimx_agent.objective`, `engine`). `Decider`, `Decision`,
   `DecisionContext`, `ObjectiveHost`, `Observation`, `UntrustedText`, `Guidance`,
   `ProgressSignature`, `Usage`, `FinishVerdict`. Before any write a drive checks the lease, reads
@@ -69,13 +72,17 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   - the lease is checked before every store write and host call and after the decider returns,
     so `LeaseLost` means no further write;
   - every ask records the mandate and action digests; an approved or admitted action whose
-    recorded digests differ from the current ones (the mandate or the action changed) is
-    evaluated again and asked again when it is no longer automatic; a parked ask is re-evaluated
-    on every drive and re-recorded when its digests change;
+    recorded digests differ from the current ones (the mandate changed, its arguments changed, or
+    for an indirect write the files the host resolves — again before every dispatch — changed)
+    is evaluated again and asked again when it is no longer automatic; a parked ask is
+    re-evaluated on every drive and re-recorded when its digests change;
   - one action is in flight at a time (a batch marked `independent` is recorded, still run
     sequentially);
-  - only failures the handler declares (`StepExecutionError`) are observations; any other
-    exception from an action is an unknown outcome that ends the drive;
+  - only failures the handler declares (`StepExecutionError`, which means the effect did not
+    happen) are observations; `StepOutcomeUnknown` (the handler cannot know) and any undeclared
+    exception are unknown outcomes;
+  - an objective-host seam that raises after the drive started pauses the run with `host_error`
+    (naming the callback); a host without `resolve_claims` makes an indirect write ask;
   - pending guidance taken at an action boundary supersedes the actions that have not started;
     guidance resets the stall state and never changes the mandate.
 - **Typed budgets and stopping** (AGENT-LIMIT): actions (default 60), wall-clock per drive
@@ -84,13 +91,20 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   progress signatures in a row pause with `no_progress`; a decision that only proposes actions
   that already ran under the same signature pauses with `repeated_action`; three rejected finishes
   in a row pause with `finish_rejected`. A decider exception pauses with `decider_failed`,
-  `decider_error` or `decision_unobserved`. Every stop is a typed pause on `agent.run.paused`;
+  `decider_error` or `decision_unobserved`; a failing host seam with `host_error`; an unknown
+  action outcome the engine may not retry with `outcome_unknown`. Every stop is a typed pause on
+  `agent.run.paused`;
   after a budget pause the host raises the budget and executes again. Loop state survives a resume
   through the run's own events.
 - **Recovery by idempotency class.** In objective mode a `replay_safe` action whose outcome was
   not observed is retried once per action (counted across drives), under a new retry generation
-  the host opens, and recorded (`agent.action.retried`). Every other class ends the drive for the
-  host's records.
+  the host opens, and recorded (`agent.action.retried`). Every other class pauses the run with
+  `outcome_unknown` and the step stays `running`. The engine itself refuses re-entry: a step a
+  drive finds `running` was left by an earlier drive, so it is an unknown outcome too (the same
+  one retry for `replay_safe`, otherwise the same pause, drive after drive) and is never
+  dispatched again until the host resolves it from its records — a terminal state, or a new
+  generation back at `pending`. This no longer depends on the store refusing the `running`
+  transition.
 - **`every_action` approval policy** (AGENT-POLICY-001): no automatic level; every step stops, in
   plan and objective mode.
 - **Events:** `agent.decision.made`, `agent.guidance.applied`, `agent.mandate.asked`,
@@ -145,6 +159,13 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   configuration).
 - The host's runner contract owns `run_command`'s environment policy: it refuses credential and
   loader names. The engine derives the effect class and keeps no denylist.
+- A handler that cannot know whether its effect happened (a timeout after sending, a lost
+  response) must raise `StepOutcomeUnknown`, not `StepExecutionError`: a declared failure is an
+  observation the decider may answer by repeating the action.
+- An `outcome_unknown` pause names the step. The host resolves it from its own records by moving
+  the step to a terminal state, or back to `pending` under a new generation; until then every
+  drive pauses again without dispatching it.
+- A `host_error` pause names the failing callback; the host repairs it and executes again.
 
 ## 0.21.0 — unreleased (not tagged or published)
 

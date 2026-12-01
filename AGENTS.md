@@ -37,16 +37,21 @@ Rules for coding agents and contributors working in this repository.
   - a host handler, coordinated with the host.
 
   The policy tables are derived from descriptors; never add a second table beside them.
-- **Fail closed where a claim cannot be established.** An action whose claims are unseen,
-  invalid or missing a required kind asks; it is never admitted automatically. Scope fails
+- **Fail closed where a claim cannot be established.** Visible arguments that do not match the
+  descriptor are refused before any ask, whatever was approved. An action whose claims are unseen,
+  missing a required kind (from an extractor or a profile function) or, for an indirect write,
+  unresolved by the host asks; it is never admitted automatically. Scope fails
   closed too: an omitted or empty mandate scope puts nothing in scope, never an implicit `"**"`.
 - **Never weaken the gates or the boundary:**
   - permission-before-approval, including re-checking approved and running steps;
   - L3 and above always ask, and an automatic decision never clears them;
   - a missing grant is refused, and approval never supplies it;
   - the stored approval policy caps an objective mandate;
-  - an ask or admission is bound to the mandate and action digests; a mismatch is evaluated
-    again;
+  - an ask or admission is bound to the mandate and action digests (an indirect write's digest
+    covers the claims the host resolves before every dispatch); a mismatch is evaluated again;
+  - in objective mode the engine never re-enters a step left `running`: it is an unknown
+    outcome (one recorded retry if `replay_safe`, else an `outcome_unknown` pause) until the host
+    resolves it; a failing host seam pauses with `host_error`;
   - the read-only (fixed L1 per-use) pre-approval allowlist;
   - no terminal step state without an authoritative outcome (objective mode: an undeclared
     exception from an action is an unknown outcome);

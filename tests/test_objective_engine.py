@@ -9,8 +9,16 @@ from typing import Any
 
 import pytest
 
-from slimx_agent import contracts, engine
-from slimx_agent.actions import EffectLevel, ResourceClaims, action_digest
+from slimx_agent import actions, contracts, engine
+from slimx_agent.actions import (
+    ActionDescriptor,
+    ActionProfile,
+    EffectLevel,
+    Idempotency,
+    IncompleteDescriptor,
+    ResourceClaims,
+    action_digest,
+)
 from slimx_agent.mandate import Budgets, Mandate, ResourceScope, Verdict
 from slimx_agent.objective import (
     ACT,
@@ -261,7 +269,7 @@ def _registry(**handlers: Any) -> ToolRegistry[Any, Any, Any, Any]:
     return registry
 
 
-def _drive(store, host, decider, registry=None, ends=None):
+def _drive(store, host, decider, registry=None, ends=None, catalog=None):
     yielded = list(
         engine.execute_run_events(
             store,
@@ -271,6 +279,7 @@ def _drive(store, host, decider, registry=None, ends=None):
             decider=decider,
             host=host,
             on_run_end=(lambda run, status: ends.append(status)) if ends is not None else None,
+            catalog=catalog,
         )
     )
     return [payload["type"] for _kind, payload in yielded]
@@ -437,6 +446,8 @@ def test_an_empty_in_process_scope_asks_for_every_write_and_command(action, code
         (("run_command", {"argv": ["pytest"]}), "grant_missing"),
         (("data_query", {}), "unregistered"),
         (("teleport", {}), "unregistered"),
+        (("run_command", {"argv": ["pytest"], "command": "x"}), "invalid_arguments"),
+        (("write_file", {"file_path": "tests/t.py"}), "invalid_arguments"),
     ],
 )
 def test_refused_actions_are_skipped_and_the_decider_sees_them(action, code):
@@ -454,9 +465,8 @@ def test_refused_actions_are_skipped_and_the_decider_sees_them(action, code):
 @pytest.mark.parametrize(
     ("action", "code"),
     [
-        (("run_command", {"argv": ["pytest"], "command": "x"}), "claims_unestablished"),
-        (("write_file", {"file_path": "tests/t.py"}), "claims_unestablished"),
         (("write_file", None), "claims_unestablished"),
+        (("run_command", None), "claims_unestablished"),
         (("mcp_call", {}), "hard_gate"),
         (("web_search", {"query": "x"}), "consent_required"),
         (("model_call", {}), "every_action"),
@@ -470,6 +480,38 @@ def test_unestablished_hard_gated_or_strict_actions_ask(action, code):
     assert store.run.status == "awaiting_approval"
     assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == code
     assert host.admitted == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"argv": ["pytest"], "cwd": "../../etc"},
+        {"argv": ["pytest"], "command": "rm -rf /"},
+        {"argv": ["pytest"], "apply": "yes"},
+        {"argv": ["pytest"], "sudo": True},
+    ],
+)
+def test_an_approval_never_makes_invalid_arguments_dispatchable(arguments):
+    store, host, decider = _setup([("act", [("run_command", arguments)]), ("finish",)])
+    _drive(store, host, decider)
+    assert store.payloads(contracts.MANDATE_ASKED) == []
+    assert store.payloads(contracts.MANDATE_REFUSED)[0]["reason_code"] == "invalid_arguments"
+    # A member (or a host bug) marks it approved anyway: it is evaluated again and refused.
+    dispatched: list[Any] = []
+    store.steps[0].status = "approved"
+    store.run.status = "planned"
+    _drive(
+        store,
+        host,
+        decider,
+        registry=_registry(run_command=lambda c, r, s, p: dispatched.append(s.arguments) or {}),
+    )
+    assert dispatched == []
+    assert store.steps[0].status == "skipped"
+    assert [p["reason_code"] for p in store.payloads(contracts.MANDATE_REFUSED)] == [
+        "invalid_arguments",
+        "invalid_arguments",
+    ]
 
 
 def test_a_step_view_without_arguments_never_writes_automatically():
@@ -740,33 +782,59 @@ def test_a_replay_safe_unknown_outcome_is_retried_once_with_a_record():
     assert store.run.status == "completed"
 
 
+def _paused_on(store: Store) -> dict[str, Any]:
+    return store.payloads(contracts.RUN_PAUSED)[-1]
+
+
 def test_the_retry_is_once_per_action_across_drives():
+    calls = {"n": 0}
+
     def lost(ctx, run, step, profile):
+        calls["n"] += 1
         raise StepOutcomeUnknown("lost")
 
     store, host, decider = _setup([("act", [("model_call", {})])])
     for _ in range(4):
         store.run.status = "planned"
-        with pytest.raises(StepOutcomeUnknown):
-            _drive(store, host, decider, registry=_registry(model_call=lost))
+        _drive(store, host, decider, registry=_registry(model_call=lost))
+        assert store.run.status == "paused"
+        assert _paused_on(store)["reason_code"] == "outcome_unknown"
     assert host.retried == ["a1"]
     assert store.types().count(contracts.ACTION_RETRIED) == 1
+    # The first dispatch and its one retry; later drives never dispatch the running step.
+    assert calls["n"] == 2 and store.steps[0].status == "running"
 
 
-def test_a_manual_class_unknown_ends_the_drive_without_a_retry():
+@pytest.mark.parametrize(
+    "action", [WRITE, ("run_command", {"argv": ["pytest"], "apply": True})], ids=["keyed", "manual"]
+)
+def test_a_non_replay_safe_unknown_outcome_pauses_and_is_never_dispatched_again(action):
+    calls = {"n": 0}
+
     def lost(ctx, run, step, profile):
+        calls["n"] += 1
         raise StepOutcomeUnknown("lost")
 
-    store, host, decider = _setup([("act", [WRITE])])
-    with pytest.raises(StepOutcomeUnknown):
-        _drive(store, host, decider, registry=_registry(write_file=lost))
-    assert host.retried == []
-    store2, host2, decider2 = _setup(
-        [("act", [("run_command", {"argv": ["pytest"], "apply": True})])]
-    )
-    with pytest.raises(StepOutcomeUnknown):
-        _drive(store2, host2, decider2, registry=_registry(run_command=lost))
-    assert host2.retried == []
+    store, host, decider = _setup([("act", [action]), ("finish",)])
+    registry = _registry(**{action[0]: lost})
+    _drive(store, host, decider, registry=registry)
+    assert store.run.status == "paused" and store.steps[0].status == "running"
+    assert _paused_on(store) == {
+        **_paused_on(store),
+        "reason_code": "outcome_unknown",
+        "step_id": "a1",
+        "type": action[0],
+    }
+    assert host.retried == [] and calls["n"] == 1
+    # A later drive finds it still running: it pauses again and never re-enters the handler.
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=registry)
+    assert calls["n"] == 1 and store.run.status == "paused"
+    # The host resolves it from its records: the run continues.
+    store.steps[0].status = "completed"
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=registry)
+    assert store.run.status == "completed" and calls["n"] == 1
 
 
 def test_an_undeclared_handler_exception_is_an_unknown_outcome_not_a_failure():
@@ -777,11 +845,15 @@ def test_an_undeclared_handler_exception_is_an_unknown_outcome_not_a_failure():
         raise RuntimeError("connection reset after commit")
 
     store, host, decider = _setup([("act", [WRITE]), ("act", [WRITE]), ("finish",)])
-    with pytest.raises(StepOutcomeUnknown, match="undeclared exception"):
-        _drive(store, host, decider, registry=_registry(write_file=half_commit))
+    _drive(store, host, decider, registry=_registry(write_file=half_commit))
     assert runs["n"] == 1
     assert store.steps[0].status == "running"
+    assert _paused_on(store)["reason_code"] == "outcome_unknown"
     assert contracts.STEP_FAILED not in store.types()
+    # Even a store that would let the step be re-entered never sees a second dispatch.
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=_registry(write_file=half_commit))
+    assert runs["n"] == 1
     # A replay-safe action is retried once after the same kind of exception.
     calls = {"n": 0}
 
@@ -803,6 +875,254 @@ def test_a_lease_lost_inside_a_handler_propagates_untouched():
     store, host, decider = _setup([("act", [("model_call", {})])])
     with pytest.raises(LeaseLost):
         _drive(store, host, decider, registry=_registry(model_call=lose))
+
+
+# --------------------------------------------------------------------------- failing host seams
+
+
+def _host_down(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("host down")
+
+
+def _failing(callback: str):
+    """A drive that reaches ``callback`` after it started, with that callback raising."""
+
+    def lost(ctx, run, step, profile):
+        raise StepOutcomeUnknown("lost")
+
+    store, host, decider = _setup([("act", [WRITE]), ("finish",)])
+    registry = None
+    if callback == "mandate":
+        reads = {"n": 0}
+        mandate = host.mandate
+
+        def flaky_mandate(run):
+            reads["n"] += 1
+            return _host_down() if reads["n"] > 1 else mandate(run)
+
+        host.mandate = flaky_mandate
+    elif callback == "decide":
+        decider.decide = _host_down
+    elif callback == "guidance":
+        host.pending_guidance = _host_down
+    elif callback == "guidance_applied":
+        host.guidance = [Guidance("g1", "smaller steps")]
+        host.guidance_applied = _host_down
+    elif callback == "progress":
+        host.progress_signature = _host_down
+    elif callback == "usage":
+        host.mandate_value = _mandate(budgets=Budgets(max_tokens=1000))
+        host.usage = _host_down
+    elif callback == "finish":
+        decider.script = [("finish",)]
+        host.verify_finish = _host_down
+    elif callback == "admit":
+        host.admit = _host_down
+    elif callback == "retry":
+        decider.script = [("act", [("model_call", {})])]
+        registry = _registry(model_call=lost)
+        host.retry = _host_down
+    elif callback == "resolve_claims":
+        decider.script = [("act", [("apply_patch_sandbox", {})])]
+        host.resolve_claims = _host_down
+    else:
+        assert callback == "observe"
+        host.observe = _host_down
+    return store, host, decider, registry
+
+
+HOST_CALLBACKS = [
+    "mandate",
+    "decide",
+    "guidance",
+    "guidance_applied",
+    "progress",
+    "usage",
+    "finish",
+    "admit",
+    "retry",
+    "resolve_claims",
+    "observe",
+]
+
+
+@pytest.mark.parametrize("callback", HOST_CALLBACKS)
+def test_every_failing_host_callback_ends_the_drive_with_a_typed_pause(callback):
+    store, host, decider, registry = _failing(callback)
+    _drive(store, host, decider, registry=registry)
+    assert store.run.status == "paused"
+    paused = _paused_on(store)
+    if callback == "decide":
+        assert paused["reason_code"] == "decider_error"
+    else:
+        assert paused["reason_code"] == "host_error"
+        assert paused["callback"] == callback and paused["error"] == "RuntimeError"
+    # Only an action whose outcome is unknown stays running (its retry never happened).
+    running = [s.id for s in store.steps if s.status == "running"]
+    assert running == (["a1"] if callback == "retry" else [])
+
+
+def test_a_mandate_that_cannot_be_read_as_the_drive_starts_writes_nothing():
+    store, host, decider = _setup([("finish",)])
+    host.mandate = _host_down
+    with pytest.raises(RuntimeError, match="host down"):
+        _drive(store, host, decider)
+    assert store.run.status == "planned" and store.events == []
+
+
+class HostWithoutClaims(Host):
+    """A host that predates the claims seam."""
+
+    @property
+    def resolve_claims(self):  # type: ignore[override]
+        raise AttributeError("resolve_claims")
+
+
+def test_a_host_without_the_claims_seam_makes_an_indirect_write_ask():
+    store = Store(Run())
+    host = HostWithoutClaims(store)
+    decider = Decider(store, [("act", [("apply_patch_sandbox", {})])])
+    _drive(store, host, decider)
+    assert store.run.status == "awaiting_approval" and host.admitted == []
+    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == "claims_unestablished"
+
+
+def test_claims_of_the_wrong_type_are_a_host_error():
+    store, host, decider = _setup([("act", [("apply_patch_sandbox", {})])])
+    host.resolve_claims = lambda run, step: ["src/a.py"]
+    _drive(store, host, decider)
+    assert _paused_on(store)["reason_code"] == "host_error"
+    assert _paused_on(store)["callback"] == "resolve_claims"
+
+
+# --------------------------------------------------------------------------- host-resolved claims
+
+
+class Crash(BaseException):
+    """A worker dying mid-action (not an exception the engine handles)."""
+
+
+def _crash(ctx, run, step, profile):
+    raise Crash
+
+
+PATCH = ("apply_patch_sandbox", {"proposal_step_id": "p1"})
+
+
+def test_an_admitted_indirect_write_whose_staged_files_change_is_asked_again():
+    store, host, decider = _setup([("act", [PATCH]), ("finish",)])
+    host.claims["a1"] = ResourceClaims(writes=("src/a.py",))
+    with pytest.raises(Crash):
+        _drive(store, host, decider, registry=_registry(apply_patch_sandbox=_crash))
+    granted = store.payloads(contracts.APPROVAL_GRANTED)[0]
+    # The host's durable state after the admission; then the staged files change (for example
+    # a replay-safe retry of the proposal under the same id).
+    store.steps[0].status = "approved"
+    host.claims["a1"] = ResourceClaims(writes=("tests/test_x.py",))
+    dispatched: list[str] = []
+    store.run.status = "planned"
+    _drive(
+        store,
+        host,
+        decider,
+        registry=_registry(apply_patch_sandbox=lambda c, r, s, p: dispatched.append(s.id) or {}),
+    )
+    assert dispatched == []
+    asked = store.payloads(contracts.MANDATE_ASKED)[-1]
+    assert asked["reason_code"] == "protected_path"
+    assert asked["action_digest"] != granted["action_digest"]
+    assert store.steps[0].status == "awaiting_approval"
+
+
+def test_a_member_approval_binds_the_staged_files_it_was_asked_about():
+    store, host, decider = _setup([("act", [PATCH]), ("finish",)])
+    host.mandate_value = _mandate(auto_level=EffectLevel.L0)
+    host.claims["a1"] = ResourceClaims(writes=("src/a.py",))
+    _drive(store, host, decider)
+    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == "above_level"
+    dispatched: list[str] = []
+    registry = _registry(apply_patch_sandbox=lambda c, r, s, p: dispatched.append(s.id) or {})
+    # Approved, then the staged files change before it runs: asked again, never dispatched.
+    store.steps[0].status = "approved"
+    host.claims["a1"] = ResourceClaims(writes=("tests/test_x.py",))
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=registry)
+    assert dispatched == []
+    assert store.payloads(contracts.MANDATE_ASKED)[-1]["reason_code"] == "protected_path"
+    # Approved again with the files unchanged since the ask: the member's decision carries it.
+    store.steps[0].status = "approved"
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=registry)
+    assert dispatched == ["a1"] and store.run.status == "completed"
+
+
+# --------------------------------------------------------------------------- host descriptors
+
+
+def _host_catalog(*descriptors: Any) -> Any:
+    return contracts.BUILTIN_ACTIONS.extended(descriptors)
+
+
+def test_a_derived_host_profile_missing_its_declared_claim_kind_asks():
+    def derive(arguments):
+        if arguments is None:
+            return ActionProfile(EffectLevel.L2, Idempotency.MANUAL, established=False)
+        return ActionProfile(EffectLevel.L2, Idempotency.MANUAL, ResourceClaims(), established=True)
+
+    descriptor = ActionDescriptor(
+        "host_write",
+        "Host write",
+        "host",
+        actions.WRITE,
+        EffectLevel.L2,
+        Idempotency.MANUAL,
+        derive=derive,
+        claim_kinds=frozenset({"writes"}),
+    )
+    store, host, decider = _setup([("act", [("host_write", {})])])
+    registry = _registry()
+    registry.register("host_write", lambda c, r, s, p: {})
+    _drive(store, host, decider, registry=registry, catalog=_host_catalog(descriptor))
+    assert host.admitted == [] and store.run.status == "awaiting_approval"
+    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == "claims_unestablished"
+
+
+def test_a_host_descriptor_that_raises_is_refused_and_the_drive_continues():
+    def broken(arguments):
+        raise ValueError("extractor bug")
+
+    descriptor = ActionDescriptor(
+        "host_write",
+        "Host write",
+        "host",
+        actions.WRITE,
+        EffectLevel.L2,
+        Idempotency.MANUAL,
+        claims=broken,
+        claim_kinds=frozenset({"writes"}),
+    )
+    store, host, decider = _setup([("act", [("host_write", {})]), ("finish",)])
+    registry = _registry()
+    registry.register("host_write", lambda c, r, s, p: {})
+    _drive(store, host, decider, registry=registry, catalog=_host_catalog(descriptor))
+    assert store.steps[0].status == "skipped"
+    assert store.payloads(contracts.MANDATE_REFUSED)[0]["reason_code"] == "descriptor_error"
+    assert store.run.status == "completed"
+    # A schema keyword value of the wrong type never reaches a drive: it cannot be registered.
+    bad = ActionDescriptor(
+        "host_read",
+        "Host read",
+        "host",
+        actions.READ,
+        EffectLevel.L0,
+        Idempotency.REPLAY_SAFE,
+        arguments_schema={
+            "type": "object",
+            "properties": {"p": {"type": "string", "minLength": "x"}},
+        },
+    )
+    with pytest.raises(IncompleteDescriptor, match="minLength"):
+        _host_catalog(bad)
 
 
 def test_an_offline_command_with_invalid_arguments_is_never_treated_as_replay_safe():
@@ -985,20 +1305,41 @@ def test_a_prepared_action_re_enters_the_policy_and_a_parked_one_stops():
     assert host2.observed == []
 
 
-def test_a_running_action_is_re_entered_only_while_it_keeps_its_grant_and_descriptor():
+def test_a_step_left_running_is_an_unknown_outcome_the_engine_never_re_dispatches():
+    # Replay-safe: one retry through the host (a new generation), then the ordinary gates.
     store, host, decider = _setup([("finish",)])
     store.steps.append(Step("x1", "run_command", status="running", arguments={"argv": ["pytest"]}))
     _drive(store, host, decider)
-    assert store.steps[0].status == "completed"
+    assert host.retried == ["x1"] and store.steps[0].status == "completed"
+    assert store.payloads(contracts.ACTION_RETRIED)[0]["reason_code"] == "outcome_unknown"
+    # After the retry the gates apply again: a grant that is gone refuses it.
     store2, host2, decider2 = _setup([])
     host2.mandate_value = _mandate(grants=frozenset())
     store2.steps.append(Step("x1", "run_command", status="running", arguments={"argv": ["pytest"]}))
-    with pytest.raises(engine.RunningStepNotPermitted):
-        _drive(store2, host2, decider2)
-    store3, host3, decider3 = _setup([])
-    store3.steps.append(Step("x1", "teleport", status="running"))
-    with pytest.raises(engine.RunningStepNotPermitted, match="no registered descriptor"):
-        _drive(store3, host3, decider3)
+    _drive(store2, host2, decider2)
+    assert store2.steps[0].status == "skipped"
+    assert store2.payloads(contracts.MANDATE_REFUSED)[0]["reason_code"] == "grant_missing"
+    # Not replay-safe, already retried, unseen arguments or no descriptor: a typed pause, and
+    # the handler is never called.
+    for step, retried_before in [
+        (Step("x1", "write_file", status="running", arguments={"path": "src/a.py"}), False),
+        (Step("x1", "model_call", status="running", arguments={}), True),
+        (Step("x1", "model_call", status="running"), False),
+        (Step("x1", "teleport", status="running"), False),
+    ]:
+        store3, host3, decider3 = _setup([])
+        store3.steps.append(step)
+        if retried_before:
+            store3.append_event("r", contracts.ACTION_RETRIED, step_id="x1", payload={})
+        touched: list[str] = []
+
+        def touch(ctx, run, current, profile, seen=touched):
+            seen.append(current.id)
+
+        _drive(store3, host3, decider3, registry=_registry(write_file=touch, model_call=touch))
+        assert touched == [] and host3.retried == []
+        assert store3.run.status == "paused" and step.status == "running"
+        assert _paused_on(store3)["reason_code"] == "outcome_unknown"
 
 
 def test_a_pause_during_an_action_and_an_unknown_status_are_honored():

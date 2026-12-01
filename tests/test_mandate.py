@@ -146,6 +146,52 @@ def _derive_l2(arguments):
     return ActionProfile(L1, Idempotency.MANUAL, ResourceClaims(commands=("pytest",)))
 
 
+def _schema_with(name: str, schema: dict[str, object]) -> dict[str, object]:
+    return {"arguments_schema": {"type": "object", "properties": {name: schema}}}
+
+
+def _derive_without_writes(arguments):
+    """A host profile function that claims established effects but yields no writes."""
+    if arguments is None:
+        return ActionProfile(L2, Idempotency.MANUAL, established=False)
+    return ActionProfile(L2, Idempotency.MANUAL, ResourceClaims(), established=True)
+
+
+def test_a_derived_profile_missing_a_declared_claim_kind_is_unestablished():
+    descriptor = _probe_descriptor(
+        name="host_write",
+        capability=actions.WRITE,
+        level=L2,
+        idempotency=Idempotency.MANUAL,
+        derive=_derive_without_writes,
+        claim_kinds=frozenset({"writes"}),
+    )
+    ActionCatalog(contracts.GRANTABLE_TOOLS, [descriptor])
+    assert descriptor.profile({}).established is False
+    verdict = evaluate(descriptor, {}, _mandate(), run_grants=[])
+    assert (verdict.decision, verdict.reason_code) == (ASK, "claims_unestablished")
+    # Without a declared kind the same profile is established (it claims nothing).
+    plain = _probe_descriptor(
+        name="host_write", level=L2, idempotency=Idempotency.MANUAL, derive=_derive_without_writes
+    )
+    assert plain.profile({}).established is True
+
+
+def test_a_descriptor_that_raises_while_evaluating_is_refused_never_an_abort():
+    def broken(arguments):
+        raise RuntimeError("extractor bug")
+
+    descriptor = _probe_descriptor(claims=broken, claim_kinds=frozenset({"writes"}))
+    ActionCatalog(contracts.GRANTABLE_TOOLS, [descriptor])
+    verdict = evaluate(descriptor, {}, _mandate(), run_grants=[])
+    assert (verdict.decision, verdict.reason_code) == (REFUSE, "descriptor_error")
+    assert verdict.mandate_digest == _mandate().digest() and verdict.level == L0
+    assert "could not evaluate" in verdict.reason
+    # Even a value no descriptor should hold refuses rather than raising.
+    odd = _probe_descriptor(level="L2")  # never registrable
+    assert evaluate(odd, {}, _mandate(), run_grants=[]).level == L5
+
+
 @pytest.mark.parametrize(
     ("change", "needle"),
     [
@@ -183,6 +229,14 @@ def _derive_l2(arguments):
             },
             "declared level, unestablished",
         ),
+        ({"derive": lambda a: 1 / 0}, "declared level, unestablished"),
+        (_schema_with("p", {"type": "string", "minLength": "x"}), "minLength (must be a non-neg"),
+        (_schema_with("p", {"type": "string", "maxLength": True}), "maxLength (must be a non-neg"),
+        (_schema_with("a", {"type": "array", "maxItems": -1}), "maxItems (must be a non-neg"),
+        (_schema_with("a", {"type": "array", "minItems": 1.5}), "minItems (must be a non-neg"),
+        (_schema_with("n", {"type": "integer", "maximum": "5"}), "maximum (must be a finite"),
+        (_schema_with("n", {"type": "number", "minimum": float("nan")}), "minimum (must be a fin"),
+        (_schema_with("n", {"type": "number", "description": 3}), "description (must be a str"),
     ],
 )
 def test_an_incomplete_descriptor_can_never_be_registered(change, needle):
@@ -395,17 +449,14 @@ def test_an_in_scope_write_at_the_automatic_level_is_admitted_with_both_digests(
         ("write_file", {"path": "docs/x.md"}, "out_of_scope"),
         ("write_file", {"path": "../escape"}, "out_of_scope"),
         ("write_file", None, "claims_unestablished"),
-        ("write_file", {"file_path": "tests/t.py"}, "claims_unestablished"),
-        ("write_file", {"path": "src/a.py", "target": "tests/t.py"}, "claims_unestablished"),
         ("stage_files", {"paths": ["tests/t.py"]}, "protected_path"),
-        ("stage_files", {}, "claims_unestablished"),
+        ("stage_files", None, "claims_unestablished"),
         ("apply_patch_sandbox", {}, "claims_unestablished"),
         ("run_check", {"command": "make"}, "command_not_in_scope"),
-        ("run_check", {"cmd": "pytest"}, "claims_unestablished"),
+        ("run_check", None, "claims_unestablished"),
         ("run_command", {"argv": ["npm", "install"]}, "command_not_in_scope"),
         ("run_command", {"command": "pytest; rm -rf /"}, "command_not_in_scope"),
         ("run_command", {"argv": ["pytest"], "network": "fetch"}, "destination_not_in_scope"),
-        ("run_command", {"argv": ["pytest"], "command": "x"}, "claims_unestablished"),
         ("run_command", None, "claims_unestablished"),
         ("web_search", {"query": "x"}, "consent_required"),
         ("mcp_call", {}, "hard_gate"),
@@ -441,8 +492,70 @@ def test_an_indirect_write_is_checked_against_the_claims_the_host_resolves():
     )
     assert (
         evaluate(patch, {"x": 1}, _mandate(), run_grants=grants, resolved_claims=inside).reason_code
-        == "claims_unestablished"
+        == "invalid_arguments"
     )
+
+
+def test_the_action_digest_of_an_indirect_write_covers_the_resolved_claims():
+    patch = _get("apply_patch_sandbox")
+    grants = contracts.GRANTABLE_TOOLS
+    arguments = {"proposal_step_id": "p1"}
+    digests = {
+        evaluate(
+            patch, arguments, _mandate(), run_grants=grants, resolved_claims=claims
+        ).action_digest
+        for claims in (
+            None,
+            ResourceClaims(),
+            ResourceClaims(writes=("src/a.py",)),
+            ResourceClaims(writes=("tests/test_x.py",)),
+        )
+    }
+    assert len(digests) == 4
+    # Order does not matter; an ordinary action's digest is over its type and arguments only.
+    assert actions.action_digest(
+        "x", {}, host_claims=True, resolved=ResourceClaims(writes=("b", "a"))
+    ) == actions.action_digest(
+        "x", {}, host_claims=True, resolved=ResourceClaims(writes=("a", "b"))
+    )
+    write = evaluate(_get("write_file"), {"path": "src/a.py"}, _mandate(), run_grants=grants)
+    assert write.action_digest == actions.action_digest("write_file", {"path": "src/a.py"})
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("write_file", {"file_path": "tests/t.py"}),
+        ("write_file", {"path": "src/a.py", "target": "tests/t.py"}),
+        ("stage_files", {}),
+        ("run_check", {"cmd": "pytest"}),
+        ("run_command", {"argv": ["pytest"], "command": "x"}),
+        ("run_command", {"argv": ["pytest"], "cwd": "../../etc"}),
+        ("run_command", {"argv": ["pytest"], "apply": "yes"}),
+        ("run_command", {"argv": ["pytest"], "sudo": True}),
+        ("apply_patch_sandbox", {"x": 1}),
+    ],
+)
+def test_visible_invalid_arguments_are_refused_for_every_descriptor_before_any_ask(name, arguments):
+    for auto_level, policy in itertools.product([None, L0, L2], POLICIES):
+        mandate = _mandate(auto_level=auto_level).effective(policy)
+        verdict = evaluate(
+            _get(name),
+            arguments,
+            mandate,
+            run_grants=contracts.GRANTABLE_TOOLS,
+            resolved_claims=ResourceClaims(writes=("src/a.py",)),
+        )
+        assert (verdict.decision, verdict.reason_code) == (REFUSE, "invalid_arguments")
+
+
+def test_invalid_arguments_are_refused_even_for_a_hard_gated_action():
+    strict = {"type": "object", "additionalProperties": False}
+    hard = _probe_descriptor(level=L4, capability=actions.EXTERNAL, arguments_schema=strict)
+    assert evaluate(hard, {"x": 1}, _mandate(), run_grants=[]).reason_code == "invalid_arguments"
+    assert evaluate(hard, {}, _mandate(), run_grants=[]).reason_code == "hard_gate"
+    not_an_object = evaluate(_get("model_call"), ["x"], _mandate(), run_grants=[])  # type: ignore[arg-type]
+    assert not_an_object.reason_code == "invalid_arguments"
 
 
 def test_a_missing_grant_is_refused_and_approval_cannot_supply_it():
@@ -588,10 +701,12 @@ def _oracle(
     """The policy as specified, written independently of mandate.evaluate."""
     if not grant_held:
         return REFUSE
+    if visibility == "invalid":
+        return REFUSE  # visible arguments that do not match: refused before any ask
     if level >= 3:
         return ASK
     if visibility != "visible":
-        return ASK  # the descriptor declares claims: unseen or invalid arguments are out of scope
+        return ASK  # the descriptor declares claims: unseen arguments cannot establish them
     if not in_scope:
         return ASK
     if per_use and not consented:

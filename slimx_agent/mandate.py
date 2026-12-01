@@ -17,17 +17,20 @@ admitted automatically, whatever its mandate says.
 The **policy** gives every proposed action exactly one verdict, checked in this order:
 
 - ``refuse`` — a required grant is missing from the run or the mandate (approval never supplies
-  one), or the arguments are invalid for an action that claims nothing;
+  one); the arguments are visible and do not match the descriptor (for every descriptor, before
+  any ask, so an approval can never make them dispatchable); the descriptor raised while
+  evaluating them;
 - ``ask`` — park the exact action for a member: L3 or above (always); claims that cannot be
-  established (arguments absent or invalid, a required kind of claim missing, an indirect write
-  the host could not resolve, a derived level above the declared one); a write outside the scope
+  established (arguments not visible, a required kind of claim missing, an indirect write the
+  host could not resolve, a derived level above the declared one); a write outside the scope
   or to a protected path; a claimed command or destination outside the scope; a per-use read
   without consent at its derived level; no automatic level; a level above the effective
   automatic level; a review mark the effective mandate honors;
 - ``auto`` — everything else: admitted under the member's recorded delegated authority.
 
-Every verdict carries the effective mandate's digest and the action's digest, so a host can bind
-its receipt to both and refuse a race between reading the mandate and admitting.
+Every verdict carries the effective mandate's digest and the action's digest (for an indirect
+write, over the host-resolved claims too), so a host can bind its receipt to both and refuse a
+race between reading the mandate and admitting.
 
 :func:`level_gate` is the one predicate behind both this policy and the plan-mode tiers in
 :mod:`slimx_agent.policies`. Dependency rule: the standard library and this package only.
@@ -75,6 +78,7 @@ REASON_ABOVE_LEVEL: Final = "above_level"
 REASON_REVIEW_MARK: Final = "review_mark"
 REASON_UNREGISTERED: Final = "unregistered"
 REASON_HOST_REFUSED: Final = "host_refused"
+REASON_DESCRIPTOR_ERROR: Final = "descriptor_error"
 
 _REASON_TEXT: dict[str, str] = {
     REASON_ADMITTED: "Inside this run's mandate — admitted under the member's delegated authority.",
@@ -91,6 +95,7 @@ _REASON_TEXT: dict[str, str] = {
     REASON_REVIEW_MARK: "Marked for review — asks a member.",
     REASON_UNREGISTERED: "No complete action descriptor or handler is registered for it.",
     REASON_HOST_REFUSED: "The host refused automatic admission — asks a member.",
+    REASON_DESCRIPTOR_ERROR: "The action's descriptor could not evaluate it — refused.",
 }
 
 MAX_AUTOMATIC_LEVEL: Final = EffectLevel.L2
@@ -409,12 +414,59 @@ def evaluate(
     """The verdict for one proposed action under an (already effective) mandate.
 
     ``run_grants`` are the run's own grants: a grant counts only when both the run and the
-    mandate hold it. ``resolved_claims`` are the host's claims for an indirect write
-    (``descriptor.host_claims``); ``None`` leaves them unestablished."""
+    mandate hold it. ``arguments`` is ``None`` when the engine cannot see them. Arguments it can
+    see that do not match the descriptor are refused, for every descriptor, before any ask: an
+    approval can never make them dispatchable. ``resolved_claims`` are the host's claims for an
+    indirect write (``descriptor.host_claims``), part of the action digest; ``None`` leaves them
+    unestablished. A descriptor that raises while evaluating is refused
+    (``descriptor_error``), never an abort."""
     mandate_digest = mandate.digest()
-    digest = action_digest(descriptor.name, arguments)
-    valid = arguments is None or descriptor.check_arguments(dict(arguments)) is None
-    profile = descriptor.profile(arguments if valid else None)
+    try:
+        return _evaluate(
+            descriptor,
+            arguments,
+            mandate,
+            mandate_digest,
+            run_grants=run_grants,
+            review_mark=review_mark,
+            resolved_claims=resolved_claims,
+        )
+    except Exception:  # noqa: BLE001 - a faulty descriptor refuses; it never aborts a drive
+        level: object = getattr(descriptor, "level", None)
+        return Verdict(
+            REFUSE,
+            REASON_DESCRIPTOR_ERROR,
+            level if isinstance(level, EffectLevel) else EffectLevel.L5,
+            Idempotency.MANUAL,
+            "",
+            mandate_digest,
+        )
+
+
+def _evaluate(
+    descriptor: ActionDescriptor,
+    arguments: ArgumentMap | None,
+    mandate: Mandate,
+    mandate_digest: str,
+    *,
+    run_grants: Iterable[str],
+    review_mark: bool,
+    resolved_claims: ResourceClaims | None,
+) -> Verdict:
+    digest = action_digest(
+        descriptor.name,
+        arguments,
+        host_claims=descriptor.host_claims,
+        resolved=resolved_claims,
+    )
+    seen: object = arguments  # an in-process host may hand over anything
+    if seen is None:
+        problem = None
+    elif not isinstance(seen, Mapping):
+        problem = "arguments must be an object"
+    else:
+        problem = descriptor.check_arguments(dict(seen))
+    profile = descriptor.profile(arguments if problem is None else None)
 
     def verdict(decision: str, code: str) -> Verdict:
         return Verdict(
@@ -432,7 +484,7 @@ def evaluate(
         descriptor.grant not in grants or descriptor.grant not in mandate.grants
     ):
         return verdict(REFUSE, REASON_GRANT_MISSING)
-    if not valid and not descriptor.declares_claims:
+    if problem is not None:
         return verdict(REFUSE, REASON_INVALID_ARGUMENTS)
     if profile.level >= EffectLevel.L3:
         return verdict(ASK, REASON_HARD_GATE)
@@ -442,7 +494,7 @@ def evaluate(
         established = resolved_claims is not None and not resolved_claims.lacks(
             descriptor.claim_kinds
         )
-    if descriptor.declares_claims and not (valid and arguments is not None and established):
+    if descriptor.declares_claims and not (arguments is not None and established):
         return verdict(ASK, REASON_CLAIMS_UNESTABLISHED)
     scope_code = _scope_reason(claims, mandate.scope)
     if scope_code is not None:
