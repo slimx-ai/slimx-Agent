@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from slimx_agent import contracts, engine
-from slimx_agent.actions import EffectLevel
+from slimx_agent.actions import EffectLevel, ResourceClaims, action_digest
 from slimx_agent.mandate import Budgets, Mandate, ResourceScope, Verdict
 from slimx_agent.objective import (
     ACT,
@@ -19,6 +19,7 @@ from slimx_agent.objective import (
     Decision,
     DecisionContext,
     DecisionFailed,
+    DecisionOutcomeUnknown,
     DriveConfigurationError,
     FinishVerdict,
     Guidance,
@@ -26,7 +27,6 @@ from slimx_agent.objective import (
     Observation,
     ProgressSignature,
     Usage,
-    action_digest,
 )
 from slimx_agent.store import UNSET
 from slimx_agent.tools import (
@@ -61,13 +61,25 @@ class Step:
     arguments: dict[str, Any] | None = None
 
 
+class StepWithoutArguments:
+    """A host step view that keeps its parameters elsewhere (no ``arguments``)."""
+
+    def __init__(self, step_id: str, step_type: str, params: dict[str, Any]) -> None:
+        self.id, self.type, self.title = step_id, step_type, "action"
+        self.status, self.requires_approval = "pending", False
+        self.error: str | None = None
+        self.output_refs: dict[str, Any] | None = None
+        self.params_json = params
+
+
 @dataclass
 class Store:
     run: Run
-    steps: list[Step] = field(default_factory=list)
+    steps: list[Any] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
     handler_context: Any = "ctx"
+    writes: int = 0
 
     def get_run(self, run_id):
         return self.run
@@ -79,10 +91,12 @@ class Store:
         return next((s for s in self.steps if s.id == step_id), None)
 
     def set_run_status(self, run, status):
+        self.writes += 1
         self.run.status = status
         return self.run
 
     def set_step_state(self, step_id, status, *, error=UNSET, output_refs=UNSET):
+        self.writes += 1
         step = self.get_step(step_id)
         assert step is not None
         step.status = status
@@ -96,6 +110,7 @@ class Store:
         pass
 
     def append_event(self, run_id, type, *, step_id=None, payload=None, commit=True):
+        self.writes += 1
         event = {
             "sequence": next(self._seq),
             "type": type,
@@ -148,6 +163,7 @@ class Host:
         self.admitted: list[tuple[str, Verdict]] = []
         self.observed: list[Observation] = []
         self.retried: list[str] = []
+        self.claims: dict[str, ResourceClaims | None] = {}
         self.lease_lost = False
         self.finish_calls = 0
 
@@ -173,6 +189,9 @@ class Host:
     def verify_finish(self, run, decision):
         self.finish_calls += 1
         return FinishVerdict(self.accept_finish, "" if self.accept_finish else "checks fail")
+
+    def resolve_claims(self, run, step):
+        return self.claims.get(step.id)
 
     def admit(self, run, step, verdict):
         if step.id in self.refuse_admission:
@@ -230,7 +249,14 @@ def _registry(**handlers: Any) -> ToolRegistry[Any, Any, Any, Any]:
     def ok(ctx, run, step, profile):
         return {"ref": step.id}
 
-    for name in ("model_call", "write_file", "run_command", "web_search", "mcp_call"):
+    for name in (
+        "model_call",
+        "write_file",
+        "run_command",
+        "web_search",
+        "mcp_call",
+        "apply_patch_sandbox",
+    ):
         registry.register(name, handlers.get(name, ok))
     return registry
 
@@ -285,7 +311,8 @@ def test_decide_act_observe_finish_completes_the_run():
         "policy": "mandate",
         "level": 2,
         "reason_code": "admitted",
-        "mandate_digest": host.mandate_value.digest(),
+        "mandate_digest": host.mandate_value.effective("auto_complete").digest(),
+        "action_digest": action_digest("write_file", WRITE[1]),
     }
     first, second = store.payloads(contracts.DECISION_MADE)
     assert first["kind"] == ACT and first["action_ids"] == ["a1", "a2"]
@@ -295,10 +322,10 @@ def test_decide_act_observe_finish_completes_the_run():
     ]
     assert second == {**second, "kind": FINISH, "accepted": True, "unchanged": 0}
     assert [a for a, _v in host.admitted] == ["a1", "a2"]
+    assert host.admitted[0][1].action_digest == granted["action_digest"]
     assert [o.status for o in host.observed] == ["completed", "completed"]
     assert host.observed[0].output_refs == {"ref": "a1"}
     assert decider.contexts[0].iteration == 1 and decider.contexts[1].executed_actions == 2
-    assert decider.contexts[0].mandate_digest == host.mandate_value.digest()
 
 
 def test_an_out_of_scope_action_parks_and_runs_after_a_member_approves():
@@ -310,18 +337,60 @@ def test_an_out_of_scope_action_parks_and_runs_after_a_member_approves():
     assert store.steps[0].status == "awaiting_approval"
     asked = store.payloads(contracts.MANDATE_ASKED)[0]
     assert asked["reason_code"] == "protected_path" and asked["level"] == 2
+    assert asked["action_digest"] == action_digest("write_file", {"path": "tests/test_app.py"})
     required = store.payloads(contracts.APPROVAL_REQUIRED)[0]
     assert "protected file" in required["reason"]
     # A second drive without a decision keeps it parked and writes no second ask.
     store.run.status = "planned"
     _drive(store, host, decider)
     assert store.types().count(contracts.MANDATE_ASKED) == 1
-    # The member approves (host route): it runs without an automatic admission.
+    # The member approves under the same mandate: it runs, carried by the member's decision.
     store.steps[0].status = "approved"
     store.run.status = "planned"
     _drive(store, host, decider)
     assert store.run.status == "completed"
     assert host.admitted == []
+
+
+def test_an_approval_given_under_another_mandate_is_asked_again():
+    store, host, decider = _setup([("act", [("write_file", {"path": "docs/x.md"})]), ("finish",)])
+    host.mandate_value = _mandate(auto_level=EffectLevel.L0)
+    _drive(store, host, decider)
+    first_ask = store.payloads(contracts.MANDATE_ASKED)[0]
+    # The member approves, then the scope narrows before the action ran: the approval no longer
+    # binds, so the action is evaluated again and asked again under the new mandate.
+    store.steps[0].status = "approved"
+    store.run.status = "planned"
+    host.mandate_value = _mandate(
+        scope=ResourceScope(file_globs=("src/**",), protected_paths=("docs/**",))
+    )
+    _drive(store, host, decider)
+    assert store.steps[0].status == "awaiting_approval"
+    second_ask = store.payloads(contracts.MANDATE_ASKED)[-1]
+    assert second_ask["reason_code"] == "protected_path"
+    assert second_ask["mandate_digest"] != first_ask["mandate_digest"]
+    assert store.types().count(contracts.APPROVAL_REQUIRED) == 2
+
+
+def test_an_approved_action_with_no_binding_is_evaluated_like_any_other():
+    store, host, decider = _setup([("finish",)])
+    store.steps.append(Step("x1", "write_file", status="approved", arguments={"path": "src/a.py"}))
+    host.mandate_value = _mandate(auto_level=None)
+    _drive(store, host, decider)
+    assert store.steps[0].status == "awaiting_approval"
+    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == "every_action"
+    # Under a mandate that admits it, it is admitted (bound) without a state change, and runs.
+    store2, host2, decider2 = _setup([("finish",)])
+    store2.steps.append(Step("x1", "write_file", status="approved", arguments={"path": "src/a.py"}))
+    _drive(store2, host2, decider2)
+    assert [a for a, _ in host2.admitted] == ["x1"]
+    assert store2.steps[0].status == "completed"
+    # A refused re-admission parks it.
+    store3, host3, decider3 = _setup([])
+    store3.steps.append(Step("x1", "write_file", status="approved", arguments={"path": "src/a.py"}))
+    host3.refuse_admission = {"x1"}
+    _drive(store3, host3, decider3)
+    assert store3.steps[0].status == "awaiting_approval"
 
 
 def test_a_mandate_revision_re_evaluates_a_parked_action():
@@ -337,11 +406,23 @@ def test_a_mandate_revision_re_evaluates_a_parked_action():
     assert [a for a, _ in host.admitted] == ["a1"]
 
 
+def test_a_parked_action_is_asked_again_when_the_mandate_changes_but_still_asks():
+    store, host, decider = _setup([("act", [("write_file", {"path": "docs/guide.md"})])])
+    _drive(store, host, decider)
+    host.mandate_value = _mandate(
+        scope=ResourceScope(file_globs=("src/**",), protected_paths=("docs/**",))
+    )
+    store.run.status = "planned"
+    _drive(store, host, decider)
+    codes = [p["reason_code"] for p in store.payloads(contracts.MANDATE_ASKED)]
+    assert codes == ["out_of_scope", "protected_path"]
+    assert store.types().count(contracts.APPROVAL_REQUIRED) == 1
+
+
 @pytest.mark.parametrize(
     ("action", "code"),
     [
         (("run_command", {"argv": ["pytest"]}), "grant_missing"),
-        (("run_command", {"argv": ["pytest"], "command": "x"}), "invalid_arguments"),
         (("data_query", {}), "unregistered"),
         (("teleport", {}), "unregistered"),
     ],
@@ -358,24 +439,74 @@ def test_refused_actions_are_skipped_and_the_decider_sees_them(action, code):
     assert store.run.status == "completed"
 
 
-def test_hard_gates_and_consent_always_ask_even_at_the_automatic_level():
-    store, host, decider = _setup([("act", [("mcp_call", {})])])
+@pytest.mark.parametrize(
+    ("action", "code"),
+    [
+        (("run_command", {"argv": ["pytest"], "command": "x"}), "claims_unestablished"),
+        (("write_file", {"file_path": "tests/t.py"}), "claims_unestablished"),
+        (("write_file", None), "claims_unestablished"),
+        (("mcp_call", {}), "hard_gate"),
+        (("web_search", {"query": "x"}), "consent_required"),
+        (("model_call", {}), "every_action"),
+    ],
+)
+def test_unestablished_hard_gated_or_strict_actions_ask(action, code):
+    store, host, decider = _setup([("act", [action])])
+    if code == "every_action":
+        host.mandate_value = _mandate(auto_level=None)
     _drive(store, host, decider)
-    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == "hard_gate"
-    store2, host2, decider2 = _setup([("act", [("web_search", {"query": "x"})]), ("finish",)])
-    _drive(store2, host2, decider2)
-    assert store2.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == "consent_required"
-    store3, host3, decider3 = _setup([("act", [("web_search", {"query": "x"})]), ("finish",)])
-    host3.mandate_value = _mandate(consented=frozenset({"web_search"}))
-    _drive(store3, host3, decider3)
-    assert store3.run.status == "completed"
+    assert store.run.status == "awaiting_approval"
+    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == code
+    assert host.admitted == []
 
 
-def test_the_strict_policy_asks_before_every_action():
-    store, host, decider = _setup([("act", [("model_call", {})])])
-    host.mandate_value = _mandate(auto_level=None)
+def test_a_step_view_without_arguments_never_writes_automatically():
+    store, host, decider = _setup([])
+
+    def propose(context):
+        step = StepWithoutArguments("a1", "write_file", {"path": "tests/test_x.py"})
+        store.steps.append(step)
+        return Decision(ACT, "d1", (step,))
+
+    decider.script = [propose]
     _drive(store, host, decider)
-    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == "every_action"
+    assert host.admitted == []
+    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == "claims_unestablished"
+
+
+@pytest.mark.parametrize(
+    ("claims", "outcome"),
+    [
+        (ResourceClaims(writes=("src/a.py",)), "completed"),
+        (ResourceClaims(writes=("src/a.py", "tests/t.py")), "protected_path"),
+        (None, "claims_unestablished"),
+    ],
+)
+def test_a_staged_write_is_checked_against_the_claims_the_host_resolves(claims, outcome):
+    store, host, decider = _setup([("act", [("apply_patch_sandbox", {})]), ("finish",)])
+    host.claims["a1"] = claims
+    _drive(store, host, decider)
+    if outcome == "completed":
+        assert store.run.status == "completed"
+    else:
+        assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == outcome
+
+
+def test_consent_lets_a_per_use_read_run():
+    store, host, decider = _setup([("act", [("web_search", {"query": "x"})]), ("finish",)])
+    host.mandate_value = _mandate(consented=frozenset({"web_search"}))
+    _drive(store, host, decider)
+    assert store.run.status == "completed"
+
+
+@pytest.mark.parametrize("policy", ["every_action", "manual", None])
+def test_the_stored_policy_caps_the_mandate_in_objective_mode(policy):
+    store, host, decider = _setup([("act", [WRITE]), ("finish",)])
+    store.run.approval_policy = policy
+    _drive(store, host, decider)
+    assert host.admitted == []
+    expected = "every_action" if policy == "every_action" else "above_level"
+    assert store.payloads(contracts.MANDATE_ASKED)[0]["reason_code"] == expected
 
 
 def test_a_host_refused_admission_parks_for_a_member():
@@ -402,9 +533,7 @@ def test_typed_budgets_pause_with_their_limit(budgets, usage, limit):
     ]
     store, host, decider = _setup(script)
     host.mandate_value = _mandate(budgets=budgets)
-    if usage is not None:
-        host.usage_value = usage
-        decider.script.insert(0, ("act", [("model_call", {"n": 0})]))
+    host.usage_value = usage
     _drive(store, host, decider)
     assert store.run.status == "paused"
     exhausted = store.payloads(contracts.BUDGET_EXHAUSTED)[-1]
@@ -441,6 +570,38 @@ def test_the_wall_budget_pauses_at_a_decision_and_at_an_action(monkeypatch):
     assert decider2.contexts == []
 
 
+def test_engine_ceilings_bound_a_mandate_that_clears_every_limit(monkeypatch):
+    unbounded = Budgets(
+        max_actions=None, max_decisions=None, max_wall_seconds=None, no_progress_limit=10**9
+    )
+    monkeypatch.setattr(engine, "ENGINE_MAX_DECISIONS_PER_DRIVE", 3)
+    store, host, decider = _setup([("act", [("model_call", {"n": n})]) for n in range(10)])
+    host.mandate_value = _mandate(budgets=unbounded)
+    _drive(store, host, decider)
+    assert store.payloads(contracts.RUN_PAUSED)[-1] == {
+        **store.payloads(contracts.RUN_PAUSED)[-1],
+        "reason_code": "engine_ceiling",
+        "limit": "engine_decisions",
+    }
+    monkeypatch.setattr(engine, "ENGINE_MAX_ACTIONS_PER_DRIVE", 1)
+    store2, host2, decider2 = _setup(
+        [("act", [("model_call", {"n": 1}), ("model_call", {"n": 2})])]
+    )
+    host2.mandate_value = _mandate(budgets=unbounded)
+    _drive(store2, host2, decider2)
+    assert store2.payloads(contracts.RUN_PAUSED)[-1]["limit"] == "engine_actions"
+
+
+def test_a_finish_rejected_again_and_again_pauses_with_a_typed_reason():
+    store, host, decider = _setup([("finish",)] * 10)
+    host.accept_finish = False
+    host.frozen_signature = False
+    host.mandate_value = _mandate(budgets=Budgets(no_progress_limit=100))
+    _drive(store, host, decider)
+    assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "finish_rejected"
+    assert host.finish_calls == 3
+
+
 def test_unchanged_progress_signatures_pause_with_no_progress():
     script = [("act", [("model_call", {"n": n})]) for n in range(5)]
     store, host, decider = _setup(script)
@@ -450,6 +611,21 @@ def test_unchanged_progress_signatures_pause_with_no_progress():
     assert store.payloads(contracts.NO_PROGRESS) == [{"reason_code": "no_progress", "unchanged": 2}]
     assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "no_progress"
     assert len(decider.contexts) == 2
+
+
+def test_guidance_clears_a_no_progress_pause():
+    script = [("act", [("model_call", {"n": n})]) for n in range(5)]
+    store, host, decider = _setup(script)
+    host.frozen_signature = True
+    _drive(store, host, decider)
+    assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "no_progress"
+    host.guidance = [Guidance("g1", "try a different approach")]
+    decider.script = [("blocked",)]
+    store.run.status = "planned"
+    _drive(store, host, decider)
+    assert decider.contexts[-1].guidance == (Guidance("g1", "try a different approach"),)
+    assert host.applied == [(["g1"], "d3")]
+    assert store.payloads(contracts.DECISION_MADE)[-1]["unchanged"] == 0
 
 
 def test_a_repeated_action_under_an_unchanged_signature_pauses_at_once():
@@ -462,12 +638,33 @@ def test_a_repeated_action_under_an_unchanged_signature_pauses_at_once():
     assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "repeated_action"
 
 
+def test_a_superseded_action_proposed_again_is_not_a_repeat():
+    store, host, decider = _setup([])
+    host.frozen_signature = True
+    host.mandate_value = _mandate(budgets=Budgets(no_progress_limit=5))
+
+    def first(context):
+        step = Step("a1", "model_call", arguments={"q": 1})
+        store.steps.append(step)
+        host.guidance = [Guidance("g1", "yes, go ahead")]
+        return Decision(ACT, "d1", (step,))
+
+    def second(context):
+        step = Step("a2", "model_call", arguments={"q": 1})
+        store.steps.append(step)
+        return Decision(ACT, "d2", (step,))
+
+    decider.script = [first, second, ("finish",)]
+    _drive(store, host, decider)
+    assert [s.status for s in store.steps] == ["skipped", "completed"]
+    assert store.run.status == "completed"
+
+
 def test_loop_state_survives_a_resume_through_the_decision_log():
     store, host, decider = _setup([("act", [("model_call", {"n": 1})]), ("blocked",)])
     host.frozen_signature = True
     _drive(store, host, decider)
     assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "decider_blocked"
-    # A fresh drive (as after a worker loss) restores the count and the last signature.
     store.run.status = "planned"
     decider.script = [("act", [("model_call", {"n": 2})])]
     _drive(store, host, decider)
@@ -531,48 +728,94 @@ def test_a_replay_safe_unknown_outcome_is_retried_once_with_a_record():
     assert store.run.status == "completed"
 
 
-def test_a_second_unknown_or_a_manual_class_unknown_ends_the_drive():
+def test_the_retry_is_once_per_action_across_drives():
     def lost(ctx, run, step, profile):
         raise StepOutcomeUnknown("lost")
 
     store, host, decider = _setup([("act", [("model_call", {})])])
-    with pytest.raises(StepOutcomeUnknown):
-        _drive(store, host, decider, registry=_registry(model_call=lost))
+    for _ in range(4):
+        store.run.status = "planned"
+        with pytest.raises(StepOutcomeUnknown):
+            _drive(store, host, decider, registry=_registry(model_call=lost))
     assert host.retried == ["a1"]
-    store2, host2, decider2 = _setup([("act", [WRITE])])
+    assert store.types().count(contracts.ACTION_RETRIED) == 1
+
+
+def test_a_manual_class_unknown_ends_the_drive_without_a_retry():
+    def lost(ctx, run, step, profile):
+        raise StepOutcomeUnknown("lost")
+
+    store, host, decider = _setup([("act", [WRITE])])
     with pytest.raises(StepOutcomeUnknown):
-        _drive(store2, host2, decider2, registry=_registry(write_file=lost))
-    assert host2.retried == []
-    store3, host3, decider3 = _setup(
+        _drive(store, host, decider, registry=_registry(write_file=lost))
+    assert host.retried == []
+    store2, host2, decider2 = _setup(
         [("act", [("run_command", {"argv": ["pytest"], "apply": True})])]
     )
     with pytest.raises(StepOutcomeUnknown):
-        _drive(store3, host3, decider3, registry=_registry(run_command=lost))
-    assert host3.retried == []
+        _drive(store2, host2, decider2, registry=_registry(run_command=lost))
+    assert host2.retried == []
+
+
+def test_an_undeclared_handler_exception_is_an_unknown_outcome_not_a_failure():
+    runs = {"n": 0}
+
+    def half_commit(ctx, run, step, profile):
+        runs["n"] += 1
+        raise RuntimeError("connection reset after commit")
+
+    store, host, decider = _setup([("act", [WRITE]), ("act", [WRITE]), ("finish",)])
+    with pytest.raises(StepOutcomeUnknown, match="undeclared exception"):
+        _drive(store, host, decider, registry=_registry(write_file=half_commit))
+    assert runs["n"] == 1
+    assert store.steps[0].status == "running"
+    assert contracts.STEP_FAILED not in store.types()
+    # A replay-safe action is retried once after the same kind of exception.
+    calls = {"n": 0}
+
+    def flaky(ctx, run, step, profile):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("socket closed")
+        return {}
+
+    store2, host2, decider2 = _setup([("act", [("model_call", {})]), ("finish",)])
+    _drive(store2, host2, decider2, registry=_registry(model_call=flaky))
+    assert host2.retried == ["a1"] and store2.run.status == "completed"
+
+
+def test_a_lease_lost_inside_a_handler_propagates_untouched():
+    def lose(ctx, run, step, profile):
+        raise LeaseLost("gone")
+
+    store, host, decider = _setup([("act", [("model_call", {})])])
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider, registry=_registry(model_call=lose))
 
 
 def test_an_offline_command_with_invalid_arguments_is_never_treated_as_replay_safe():
+    store = Store(Run())
     drive = engine._ObjectiveDrive(
-        Store(Run()),
+        store,
         _registry(),
-        Decider(Store(Run()), []),
-        Host(Store(Run())),
+        Decider(store, []),
+        Host(store),
         contracts.BUILTIN_ACTIONS,
         None,
     )
     run_command = contracts.BUILTIN_ACTIONS.get("run_command")
     assert drive._replay_safe(run_command, {"argv": ["pytest"]}) is True
     assert drive._replay_safe(run_command, {"argv": ["pytest"], "bogus": 1}) is False
+    assert drive._replay_safe(run_command, None) is False
     assert drive._replay_safe(None, {}) is False
 
 
-def test_a_lost_lease_ends_the_drive_before_anything_is_dispatched():
+def test_a_lost_lease_ends_the_drive_before_anything_is_written():
     store, host, decider = _setup([("act", [WRITE])])
     host.lease_lost = True
     with pytest.raises(LeaseLost):
         _drive(store, host, decider)
-    assert decider.contexts == []
-    # The lease is also checked before each dispatch, approved or automatically admitted.
+    assert decider.contexts == [] and store.writes == 0
     for status in ("approved", "pending"):
         store2, host2, decider2 = _setup([])
         store2.steps.append(Step("x1", "model_call", status=status))
@@ -580,7 +823,41 @@ def test_a_lost_lease_ends_the_drive_before_anything_is_dispatched():
         with pytest.raises(LeaseLost):
             _drive(store2, host2, decider2)
         assert store2.steps[0].status == status
-        assert host2.admitted == []
+        assert host2.admitted == [] and store2.writes == 0
+
+
+def test_a_lease_lost_during_the_decision_means_no_further_write():
+    store, host, decider = _setup([])
+    host.guidance = [Guidance("g1", "x")]
+
+    def decide_and_lose(context):
+        host.lease_lost = True
+        step = Step("a1", "write_file", arguments={"path": "tests/t.py"})
+        store.steps.append(step)
+        return Decision(ACT, "d1", (step,))
+
+    decider.script = [decide_and_lose]
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    assert store.types() == []
+    assert host.applied == []
+    assert store.steps[0].status == "pending"
+
+
+def test_a_lease_lost_between_writes_stops_the_next_write():
+    store, host, decider = _setup([("act", [WRITE])])
+    original = store.append_event
+
+    def lose_after_decision(run_id, type, **kwargs):
+        event = original(run_id, type, **kwargs)
+        if type == contracts.DECISION_MADE:
+            host.lease_lost = True
+        return event
+
+    store.append_event = lose_after_decision  # type: ignore[method-assign]
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    assert store.types() == [contracts.DECISION_MADE]
 
 
 @pytest.mark.parametrize(
@@ -594,6 +871,25 @@ def test_a_lost_lease_ends_the_drive_before_anything_is_dispatched():
 )
 def test_a_decider_that_cannot_continue_pauses_honestly(spec, reason_code):
     store, host, decider = _setup([spec])
+    _drive(store, host, decider)
+    assert store.run.status == "paused"
+    assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == reason_code
+
+
+@pytest.mark.parametrize(
+    ("error", "reason_code"),
+    [
+        (ValueError("model client bug"), "decider_error"),
+        (DecisionOutcomeUnknown("lost"), "decision_unobserved"),
+    ],
+)
+def test_a_decider_exception_pauses_with_a_typed_reason(error, reason_code):
+    store, host, decider = _setup([])
+
+    def boom(context):
+        raise error
+
+    decider.script = [boom]
     _drive(store, host, decider)
     assert store.run.status == "paused"
     assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == reason_code
@@ -615,9 +911,23 @@ def test_a_rejected_finish_continues_the_loop():
     assert host.finish_calls == 2
 
 
+def test_rejected_finishes_are_counted_across_drives():
+    store, host, decider = _setup([("finish",), ("finish",), ("fail",)])
+    host.accept_finish = False
+    host.mandate_value = _mandate(budgets=Budgets(no_progress_limit=100))
+    _drive(store, host, decider)
+    store.run.status = "planned"
+    decider.script = [("finish",)]
+    _drive(store, host, decider)
+    assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "finish_rejected"
+
+
 def test_an_independent_batch_is_recorded_but_runs_one_action_at_a_time():
     store, host, decider = _setup(
-        [("act", [("model_call", {"n": 1}), ("model_call", {"n": 2})], "independent"), ("finish",)]
+        [
+            ("act", [("model_call", {"n": 1}), ("model_call", {"n": 2})], "independent"),
+            ("finish",),
+        ]
     )
     _drive(store, host, decider)
     assert store.payloads(contracts.DECISION_MADE)[0]["independent"] is True
@@ -626,7 +936,7 @@ def test_an_independent_batch_is_recorded_but_runs_one_action_at_a_time():
     assert starts[0] < completes[0] < starts[1] < completes[1]
 
 
-def test_a_failed_action_is_observed_and_the_run_continues():
+def test_a_declared_failure_is_observed_and_the_run_continues():
     def boom(ctx, run, step, profile):
         raise StepExecutionError("compile error")
 
@@ -701,7 +1011,7 @@ def test_cancel_during_the_last_action_is_not_overwritten_by_a_finish():
     store, host, decider = _setup([("act", [("model_call", {})]), ("finish",)])
     _drive(store, host, decider, registry=_registry(model_call=cancel))
     assert store.run.status == "cancelled"
-    assert decider.contexts and len(decider.contexts) == 1
+    assert len(decider.contexts) == 1
 
 
 def test_an_objective_run_needs_a_decider_and_a_known_drive_mode():
@@ -726,8 +1036,74 @@ def test_execute_run_forwards_the_objective_seams_and_terminal_runs_do_nothing()
     assert store.events == before
 
 
-def test_plan_runs_reject_nothing_new_and_the_strict_policy_parks_every_step():
+def test_plan_runs_park_every_step_under_the_strict_policy():
     store = Store(Run(drive_mode=None, approval_policy="every_action"), [Step("s1", "model_call")])
     engine.execute_run(store, _registry(), store.run, profile=None)
     assert store.run.status == "awaiting_approval"
     assert store.types() == [contracts.APPROVAL_REQUIRED]
+
+
+def test_an_objective_only_action_in_a_plan_run_is_unsupported_as_in_0_21_0():
+    store = Store(
+        Run(drive_mode=None, approval_policy="auto_complete"),
+        [Step("s1", "run_command", arguments={"argv": ["rm", "-rf", "."]})],
+    )
+    engine.execute_run(store, _registry(), store.run, profile=None)
+    assert store.run.status == "failed"
+    assert (
+        store.payloads(contracts.STEP_FAILED)[0]["error"] == "Unsupported step type 'run_command'"
+    )
+
+
+def test_a_decider_that_loses_the_lease_ends_the_drive_without_a_write():
+    store, host, decider = _setup([])
+
+    def lose(context):
+        raise LeaseLost("gone")
+
+    decider.script = [lose]
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    assert store.types() == []
+
+
+def test_the_fenced_store_reads_through_and_checks_the_lease_before_writes():
+    store = Store(Run(), [Step("s1", "model_call")])
+    checks: list[int] = []
+    fenced = engine._FencedStore(store, lambda: checks.append(1))
+    assert fenced.get_run("r") is store.run
+    assert fenced.get_steps("r") == store.steps
+    assert fenced.get_step("s1") is store.steps[0]
+    assert fenced.next_sequence("r") == 1
+    assert fenced.drained_events("r", 0) == []
+    assert fenced.handler_context == "ctx"
+    fenced.rollback()
+    assert checks == []
+    fenced.set_run_status(store.run, "running")
+    fenced.set_step_state("s1", "running")
+    fenced.append_event("r", contracts.RUN_RESUMED)
+    assert checks == [1, 1, 1]
+
+
+def test_restoring_loop_state_ignores_malformed_records():
+    store, host, decider = _setup([("blocked",)])
+    store.steps.append(Step("a1", "model_call", status="completed"))
+    for payload in (
+        "not an object",
+        {"signature": 7, "kind": ACT},
+        {"signature": "s", "action_ids": "a1", "action_digests": []},
+        {"signature": "s", "action_ids": ["a1"], "action_digests": [3], "unchanged": "x"},
+        {"signature": "s", "action_ids": ["a1"], "action_digests": ["d"], "unchanged": 1},
+        {"signature": "s", "guidance_applied": True, "unchanged": 0},
+    ):
+        store.append_event("r", contracts.DECISION_MADE, payload=payload)  # type: ignore[arg-type]
+    store.append_event("r", contracts.MANDATE_ASKED, step_id="a1", payload={"mandate_digest": 1})
+    drive = engine._ObjectiveDrive(
+        store, _registry(), decider, host, contracts.BUILTIN_ACTIONS, None
+    )
+    drive.preflight(store.run)
+    assert drive.decisions == 5
+    assert drive.last_signature == "s"
+    assert drive.ran == set()  # the last record applied guidance, which resets the stall state
+    assert drive.proposed == {"a1": ("s", "d")}
+    assert drive.bindings == {}

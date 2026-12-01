@@ -23,7 +23,7 @@ The legacy ``/internal/run-check`` endpoint is retired (0.22.0). It ran an allow
 in a mutable directory on a shared workspace mount, beside the service's token, so its results
 could never be bound to an exact snapshot. Command execution is now an action (``run_check`` /
 ``run_command``) whose handler the host supplies through an isolated runner it attests. Starting
-the service with ``SLIMX_AGENT_ENABLE_RUN_CHECK`` set fails with an explanation.
+the service while ``SLIMX_AGENT_ENABLE_RUN_CHECK`` is set to any value fails with an explanation.
 
 Planning and the system map stay host-side on purpose: they are host-shaped (context
 manifests, provider profile resolution, extraction services). The loop is the portable part.
@@ -59,7 +59,7 @@ from slimx_agent.host_client import (
 from slimx_agent.http_objective import RemoteDecider, RemoteObjectiveHost
 from slimx_agent.http_store import HttpRunStore, RunSnapshot
 from slimx_agent.http_tools import build_remote_registry
-from slimx_agent.objective import DecisionOutcomeUnknown, DriveConfigurationError, LeaseLost
+from slimx_agent.objective import DriveConfigurationError, LeaseLost
 from slimx_agent.runtime import RunProfile
 from slimx_agent.tools import StepOutcomeUnknown
 
@@ -68,14 +68,15 @@ logger = logging.getLogger("slimx_agent.service")
 KEEPALIVE_COMMENT = ": keepalive\n\n"
 DEFAULT_KEEPALIVE_SECONDS = 15.0
 
-# Retired in 0.22.0: setting this flag now stops the service at startup with an explanation.
+# Retired in 0.22.0: the service refuses to start while this variable is set to ANY value
+# (even "0" or empty), so a leftover deployment setting cannot pass silently.
 RUN_CHECK_ENABLED_ENV = "SLIMX_AGENT_ENABLE_RUN_CHECK"
 RUN_CHECK_RETIRED = (
     "SLIMX_AGENT_ENABLE_RUN_CHECK is set, but /internal/run-check was retired in slimx-agent "
     "0.22.0: it ran commands in a mutable shared workspace mount and could never bind a result "
     "to an exact snapshot. Command execution is now an action (run_check / run_command) whose "
-    "handler the host supplies through an isolated runner it attests. Unset the flag and remove "
-    "the shared workspace mount from this service."
+    "handler the host supplies through an isolated runner it attests. Remove the variable "
+    "entirely and remove the shared workspace mount from this service."
 )
 
 # Opaque run identifiers appear in callback paths (quoted again there): no separators, no
@@ -88,7 +89,6 @@ RunIdPath = Annotated[str, Path(pattern=RUN_ID_PATTERN)]
 _DRIVE_ENDED_EARLY = (
     HostError,
     StepOutcomeUnknown,
-    DecisionOutcomeUnknown,
     LeaseLost,
     engine.RunningStepNotPermitted,
     DriveConfigurationError,
@@ -150,10 +150,6 @@ def _keepalive_seconds() -> float:
     return value if value > 0 else DEFAULT_KEEPALIVE_SECONDS
 
 
-def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _token_matches(authorization: str | None, token: str) -> bool:
     """Constant-time bearer comparison over bytes, so a non-ASCII header is a 401, not a 500."""
     if authorization is None:
@@ -190,10 +186,8 @@ def _drive_http_error(exc: Exception) -> HTTPException:
         return _outcome_unknown_http_error(exc)
     if isinstance(exc, engine.RunningStepNotPermitted):
         return _not_permitted_http_error(exc)
-    if isinstance(exc, DecisionOutcomeUnknown):
-        # The host may have persisted the proposed actions; its records own what happened.
-        return HTTPException(status_code=502, detail=bounded_detail(str(exc)))
-    # LeaseLost and DriveConfigurationError: the run's state needs the host.
+    # LeaseLost and DriveConfigurationError (ProtocolMismatch included): the run's state needs
+    # the host. An unobserved decision never reaches here: the engine pauses the run for it.
     return HTTPException(status_code=409, detail=bounded_detail(str(exc)))
 
 
@@ -219,7 +213,7 @@ async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
 
 
 def create_app(host_client: HostClient | None = None) -> FastAPI:
-    if _env_flag(RUN_CHECK_ENABLED_ENV):
+    if RUN_CHECK_ENABLED_ENV in os.environ:
         raise RuntimeError(RUN_CHECK_RETIRED)
     app = FastAPI(title="SlimX-Agent", version=__version__)
     app.add_exception_handler(RequestValidationError, _validation_error)

@@ -26,21 +26,18 @@ def test_the_endpoint_is_gone_by_default(monkeypatch):
     assert response.status_code == 404
 
 
-@pytest.mark.parametrize("flag", ["1", "true", "yes", "on", " TRUE "])
-def test_the_retired_flag_stops_the_service_with_an_explanation(monkeypatch, flag):
+@pytest.mark.parametrize(
+    "flag", ["1", "true", "yes", "on", " TRUE ", "", "0", "false", "no", "off", "enabled"]
+)
+def test_the_retired_flag_set_to_any_value_stops_the_service(monkeypatch, flag):
+    """A leftover setting can never pass silently, whatever its value."""
     monkeypatch.setenv(RUN_CHECK_ENABLED_ENV, flag)
     with pytest.raises(RuntimeError) as caught:
         create_app()
     message = str(caught.value)
     assert message == RUN_CHECK_RETIRED
-    for words in ("retired", "exact snapshot", "isolated runner", "run_command"):
+    for words in ("retired", "exact snapshot", "isolated runner", "run_command", "Remove"):
         assert words in message
-
-
-@pytest.mark.parametrize("flag", ["", "0", "false", "no", "off"])
-def test_an_off_flag_still_starts(monkeypatch, flag):
-    monkeypatch.setenv(RUN_CHECK_ENABLED_ENV, flag)
-    assert create_app() is not None
 
 
 def test_the_service_starts_no_process():

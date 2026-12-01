@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from slimx_agent import contracts
-from slimx_agent.actions import EffectLevel, Idempotency
+from slimx_agent.actions import EffectLevel, Idempotency, action_digest
 from slimx_agent.host_client import PROTOCOL_HEADER, HostClient, HostProtocolError
 from slimx_agent.http_objective import RemoteDecider, RemoteObjectiveHost
 from slimx_agent.http_store import HttpRunStore, RunSnapshot, StepSnapshot
@@ -52,10 +52,15 @@ class ObjectiveFakeHost(FakeHost):
         self.admitted: list[dict[str, Any]] = []
         self.retried: list[str] = []
         self.decide_bodies: list[dict[str, Any]] = []
+        self.claims: dict[str, Any] = {}
 
     def app(self):
         api = super().app()
         host = self
+
+        @api.get("/internal/agent-host/runs/{run_id}/steps/{step_id}/claims")
+        def claims(run_id: str, step_id: str) -> Any:
+            return host.claims.get(step_id)
 
         @api.get("/internal/agent-host/runs/{run_id}/mandate")
         def mandate(run_id: str) -> Any:
@@ -152,6 +157,7 @@ def test_the_service_drives_an_objective_run_through_protocol_2_callbacks():
     assert response.status_code == 200, response.text
     assert response.json() == {"run_id": "r1", "status": "completed"}
     assert host.steps["a1"]["status"] == "completed"
+    effective = MANDATE.effective("auto_complete")
     assert host.admitted == [
         {
             "step_id": "a1",
@@ -161,6 +167,8 @@ def test_the_service_drives_an_objective_run_through_protocol_2_callbacks():
                 "level": 1,
                 "idempotency": "replay_safe",
                 "effect_class": "sandbox_compute",
+                "mandate_digest": effective.digest(),
+                "action_digest": action_digest("run_command", {"argv": ["pytest", "-q"]}),
             },
         }
     ]
@@ -171,22 +179,11 @@ def test_the_service_drives_an_objective_run_through_protocol_2_callbacks():
         "base_url": None,
     }
     assert host.decide_bodies[0]["context"]["guidance_ids"] == ["g1"]
-    assert host.decide_bodies[0]["context"]["mandate_digest"] == MANDATE.digest()
-    # Protocol-2 callbacks carry the version header; protocol-1 callbacks are unchanged.
+    assert host.decide_bodies[0]["context"]["mandate_digest"] == effective.digest()
+    # Every callback, plan-mode ones included, carries the protocol version.
+    assert host.callback_requests
     for path, headers in host.callback_requests:
-        objective = any(
-            path.endswith(s)
-            for s in (
-                "/mandate",
-                "/decide",
-                "/guidance",
-                "/guidance/applied",
-                "/progress",
-                "/finish",
-                "/admit",
-            )
-        )
-        assert (headers.get(PROTOCOL_HEADER.lower()) == "2") is objective, path
+        assert headers.get(PROTOCOL_HEADER.lower()) == "2", path
     assert contracts.DECISION_MADE in host.event_types("r1")
     assert host.event_types("r1")[-1] == contracts.RUN_COMPLETED
 
@@ -196,30 +193,144 @@ def test_health_reports_the_protocol_version():
 
 
 @pytest.mark.parametrize(
-    ("answer", "status"),
+    "answer",
     [
-        (500, 502),
-        ({"kind": "act"}, 502),
-        ({"kind": "teleport", "decision_id": "d"}, 502),
-        ({"kind": "act", "decision_id": "d", "actions": "a1"}, 502),
-        ({"kind": "act", "decision_id": "d", "independent": "yes"}, 502),
-        (
-            {
-                "kind": "act",
-                "decision_id": "d",
-                "actions": [{"id": "a9", "type": "model_call", "status": "queued"}],
-            },
-            502,
-        ),
+        500,
+        {"kind": "act"},
+        {"kind": "teleport", "decision_id": "d"},
+        {"kind": "act", "decision_id": "d", "actions": "a1"},
+        {"kind": "act", "decision_id": "d", "independent": "yes"},
+        {
+            "kind": "act",
+            "decision_id": "d",
+            "actions": [{"id": "a9", "type": "model_call", "status": "queued"}],
+        },
     ],
 )
-def test_an_unobserved_decision_ends_the_drive_with_502_and_no_terminal_write(answer, status):
+def test_an_unobserved_decision_pauses_with_a_typed_reason_and_records_no_decision(answer):
     host = _objective_host()
     host.decisions = [answer]
     response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
-    assert response.status_code == status
+    assert response.status_code == 200
+    assert response.json()["status"] == "paused"
     assert contracts.DECISION_MADE not in host.event_types("r1")
-    assert host.runs["r1"]["status"] == "running"
+    paused = [e for e in host.events["r1"] if e["type"] == contracts.RUN_PAUSED][-1]
+    assert paused["payload_json"]["reason_code"] == "decision_unobserved"
+
+
+def test_a_new_engine_with_an_old_host_fails_closed_before_any_write():
+    host = FakeHost()  # protocol 1 only: no objective callbacks
+    host.add_run("r1", allowed_tools_json=["code_write"], drive_mode="objective")
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.status_code == 409
+    assert "protocol 2" in response.json()["detail"]
+    assert host.events["r1"] == [] and host.runs["r1"]["status"] == "planned"
+    assert not any(path.endswith("/invoke") for _m, path in host.callback_log)
+
+
+class HeaderStrippingClient:
+    """Plays an engine that predates protocol 2: its callbacks carry no protocol header."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        headers = {k: v for k, v in (kwargs.pop("headers", None) or {}).items()}
+        headers.pop(PROTOCOL_HEADER, None)
+        return self.inner.request(method, url, headers=headers, **kwargs)
+
+
+class GatingHost(ObjectiveFakeHost):
+    """A protocol-2 host that serves an objective run only to protocol-2 callbacks, because an
+    older engine would ignore ``drive_mode`` and drive the run as a plan."""
+
+    def app(self):
+        api = super().app()
+        host = self
+
+        @api.middleware("http")
+        async def gate(request, call_next):
+            run = host.runs.get("r1", {})
+            if (
+                request.url.path.startswith("/internal/agent-host/")
+                and run.get("drive_mode") == "objective"
+                and request.headers.get(PROTOCOL_HEADER) != "2"
+            ):
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(
+                    status_code=409, content={"detail": "objective run needs protocol 2"}
+                )
+            return await call_next(request)
+
+        return api
+
+
+def test_an_old_engine_is_refused_by_a_host_that_gates_objective_runs_on_the_header():
+    host = GatingHost()
+    host.add_run("r1", allowed_tools_json=["code_write"], drive_mode="objective")
+    host.add_step("r1", "s1", "run_command", arguments={"argv": ["pytest"]})
+    old = HostClient(client=HeaderStrippingClient(host.transport()))
+    response = TestClient(create_app(host_client=old)).post(
+        "/agent/runs/r1/execute", json=execution_body()
+    )
+    assert response.status_code == 409
+    assert host.steps["s1"]["status"] == "pending"
+    assert host.events["r1"] == []
+    # The same host serves the run to an engine that speaks protocol 2.
+    host.decisions = [{"kind": "finish", "decision_id": "d1"}]
+    host.steps["s1"]["status"] = "skipped"
+    assert (
+        _service(host).post("/agent/runs/r1/execute", json=execution_body()).json()["status"]
+        == "completed"
+    )
+
+
+def test_a_staged_write_is_checked_against_host_resolved_claims_over_the_wire():
+    host = _objective_host()
+    host.claims["a1"] = {"writes": ["tests/t.py"]}
+    host.mandate_wire = Mandate(
+        brief_digest="sha256:brief",
+        actor="member-1",
+        auto_level=EffectLevel.L2,
+        grants=frozenset({"code_write"}),
+        scope=ResourceScope(file_globs=("src/**",), protected_paths=("tests/**",)),
+    ).to_wire()
+    host.decisions = [
+        {"kind": "act", "decision_id": "d1", "actions": [_action("a1", "apply_patch_sandbox", {})]}
+    ]
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.json()["status"] == "awaiting_approval"
+    asked = [e for e in host.events["r1"] if e["type"] == contracts.MANDATE_ASKED][-1]
+    assert asked["payload_json"]["reason_code"] == "protected_path"
+
+
+@pytest.mark.parametrize("claims", [{"writes": "a"}, {"commands": [1]}, {"destinations": None}])
+def test_malformed_claims_are_a_protocol_error(claims):
+    host = _objective_host()
+    host.add_step("r1", "a1", "apply_patch_sandbox", arguments={})
+    host.claims["a1"] = claims
+    remote, run = _remote(host)
+    with pytest.raises(HostProtocolError):
+        remote.resolve_claims(run, StepSnapshot.from_wire(host.steps["a1"]))
+
+
+def test_unresolvable_claims_are_none():
+    host = _objective_host()
+    host.add_step("r1", "a1", "apply_patch_sandbox", arguments={})
+    remote, run = _remote(host)
+    assert remote.resolve_claims(run, StepSnapshot.from_wire(host.steps["a1"])) is None
+    host.claims["a1"] = {"writes": ["src/a.py"]}
+    resolved = remote.resolve_claims(run, StepSnapshot.from_wire(host.steps["a1"]))
+    assert resolved is not None and resolved.writes == ("src/a.py",)
+
+
+def test_a_host_mandate_error_other_than_a_missing_route_propagates():
+    host = _objective_host()
+    host.mandate_wire = None
+    remote, run = _remote(host)
+    with pytest.raises(HostProtocolError):
+        remote.mandate(run)
 
 
 def test_a_failed_host_decision_pauses_honestly():
@@ -262,7 +373,7 @@ def test_an_unknown_drive_mode_is_a_409_before_any_write():
     assert host.events["r1"] == []
 
 
-def test_the_stream_ends_cleanly_when_a_decision_is_not_observed(caplog):
+def test_the_stream_shows_the_pause_when_a_decision_is_not_observed():
     host = _objective_host()
     host.decisions = [500]
     with _service(host).stream(
@@ -270,7 +381,17 @@ def test_the_stream_ends_cleanly_when_a_decision_is_not_observed(caplog):
     ) as response:
         body = "".join(response.iter_text())
     assert response.status_code == 200
-    assert "agent.run.paused" not in body
+    assert "agent.run.paused" in body and "decision_unobserved" in body
+
+
+def test_the_stream_ends_cleanly_when_the_host_lacks_protocol_2(caplog):
+    host = FakeHost()
+    host.add_run("r1", drive_mode="objective")
+    with _service(host).stream(
+        "POST", "/agent/runs/r1/execute/stream", json=execution_body()
+    ) as response:
+        body = "".join(response.iter_text())
+    assert response.status_code == 200 and "data:" not in body
     assert "drive ended early" in caplog.text
 
 

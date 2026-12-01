@@ -11,6 +11,7 @@ from slimx_agent import actions, contracts, policies
 from slimx_agent.actions import (
     ActionCatalog,
     ActionDescriptor,
+    ActionProfile,
     EffectLevel,
     Idempotency,
     IncompleteDescriptor,
@@ -32,6 +33,7 @@ from slimx_agent.mandate import (
 
 L0, L1, L2, L3, L4, L5 = (EffectLevel(n) for n in range(6))
 CATALOG = contracts.BUILTIN_ACTIONS
+POLICIES = ("manual", "review_checkpoints", "auto_complete", "every_action", None)
 
 
 def _mandate(**overrides: object) -> Mandate:
@@ -51,22 +53,97 @@ def _mandate(**overrides: object) -> Mandate:
     return Mandate(**values)  # type: ignore[arg-type]
 
 
-# --------------------------------------------------------------------------- descriptors
+def _get(name: str) -> ActionDescriptor:
+    descriptor = CATALOG.get(name)
+    assert descriptor is not None
+    return descriptor
 
 
-def test_the_catalog_reproduces_every_builtin_name_once_in_vocabulary_order():
-    assert CATALOG.names == contracts.ALLOWED_STEP_TYPES
-    assert len(set(CATALOG.names)) == len(CATALOG.names) == 42
-    assert contracts.EXECUTION_STEP_TYPES == ("run_command",)
-    assert CATALOG.get("nope") is None
-    for descriptor in CATALOG.descriptors:
-        assert descriptor.label.strip() and descriptor.family.strip()
+# --------------------------------------------------------------------------- the catalog
+
+# The built-ins whose objective effect level differs from their 0.21.0 plan tier (auto_safe ↔ L0,
+# review ↔ L1/L2, hard ↔ L3+ or per-use consent), written out independently of contracts.py.
+LEVEL_DIFFERS_FROM_PLAN_TIER: dict[str, tuple[str, EffectLevel]] = {
+    "save_evidence": (actions.AUTO_SAFE, L3),
+    "create_note": (actions.REVIEW_RECOMMENDED, L3),
+    "add_tag": (actions.REVIEW_RECOMMENDED, L3),
+    "create_work_item": (actions.REVIEW_RECOMMENDED, L3),
+    "link_work_item": (actions.REVIEW_RECOMMENDED, L3),
+    "promote_to_knowledge": (actions.REVIEW_RECOMMENDED, L3),
+    "netops_auto_apply": (actions.REVIEW_RECOMMENDED, L4),
+    "code_search": (actions.AUTO_SAFE, L1),
+    "code_read": (actions.AUTO_SAFE, L1),
+    "stage_files": (actions.AUTO_SAFE, L2),
+    "package_patch": (actions.AUTO_SAFE, L2),
+    "spawn_run": (actions.AUTO_SAFE, L1),
+    "analyze_data": (actions.AUTO_SAFE, L1),
+}
 
 
-def test_tiers_are_derived_from_levels_and_consent():
-    by_tier = {name: CATALOG.get(name).tier() for name in CATALOG.names}  # type: ignore[union-attr]
-    assert by_tier == dict(policies._TIER_BY_TYPE)
-    assert policies.PREAPPROVABLE_STEP_TYPES == {"web_search", "web_fetch"}
+def _tier_implies(tier: str, descriptor: ActionDescriptor) -> bool:
+    if tier == actions.AUTO_SAFE:
+        return descriptor.level == L0
+    if tier == actions.REVIEW_RECOMMENDED:
+        return descriptor.level in (L1, L2)
+    return descriptor.level >= L3 or descriptor.per_use_consent
+
+
+def test_the_plan_vocabulary_is_0_21_0_and_run_command_is_objective_only():
+    assert len(contracts.ALLOWED_STEP_TYPES) == 41
+    assert contracts.ACTION_TYPES == (*contracts.ALLOWED_STEP_TYPES, "run_command")
+    assert contracts.OBJECTIVE_ONLY_ACTION_TYPES == ("run_command",)
+    assert _get("run_command").plan_tier is None
+    for name in contracts.ALLOWED_STEP_TYPES:
+        assert _get(name).plan_tier in (
+            actions.AUTO_SAFE,
+            actions.REVIEW_RECOMMENDED,
+            actions.HARD_GATED,
+        )
+
+
+def test_every_level_that_differs_from_its_plan_tier_is_recorded():
+    differs = {
+        name: (_get(name).plan_tier, _get(name).level)
+        for name in contracts.ALLOWED_STEP_TYPES
+        if not _tier_implies(_get(name).plan_tier or "", _get(name))
+    }
+    assert differs == LEVEL_DIFFERS_FROM_PLAN_TIER
+
+
+def test_shared_writes_and_device_changes_always_ask_in_objective_mode():
+    mandate = _mandate()
+    for name in (
+        "save_evidence",
+        "create_note",
+        "add_tag",
+        "create_work_item",
+        "link_work_item",
+        "promote_to_knowledge",
+        "netops_auto_apply",
+        "netops_apply",
+        "mcp_call",
+    ):
+        verdict = evaluate(_get(name), {}, mandate, run_grants=contracts.GRANTABLE_TOOLS)
+        assert (verdict.decision, verdict.reason_code) == (ASK, "hard_gate"), name
+
+
+def _probe_descriptor(**change: object) -> ActionDescriptor:
+    base: dict[str, object] = {
+        "name": "probe",
+        "label": "Probe",
+        "family": "test",
+        "capability": actions.READ,
+        "level": L0,
+        "idempotency": Idempotency.REPLAY_SAFE,
+    }
+    base.update(change)
+    return ActionDescriptor(**base)  # type: ignore[arg-type]
+
+
+def _derive_l2(arguments):
+    if arguments is None:
+        return ActionProfile(L2, Idempotency.MANUAL, established=False)
+    return ActionProfile(L1, Idempotency.MANUAL, ResourceClaims(commands=("pytest",)))
 
 
 @pytest.mark.parametrize(
@@ -79,41 +156,97 @@ def test_tiers_are_derived_from_levels_and_consent():
         ({"level": 2}, "EffectLevel"),
         ({"idempotency": "manual"}, "Idempotency"),
         ({"grant": "root"}, "grant vocabulary"),
-        ({"per_use_consent": True, "level": L2, "reason": "r"}, "L1 reads only"),
+        ({"plan_tier": "maybe"}, "plan tier"),
+        ({"per_use_consent": True, "level": L2}, "fixed L1 reads only"),
+        ({"per_use_consent": True, "level": L1, "derive": _derive_l2}, "fixed L1 reads only"),
+        ({"claim_kinds": frozenset({"files"})}, "claim kinds"),
+        ({"claim_kinds": frozenset({"writes"})}, "need a source of claims"),
+        ({"derive": _derive_l2, "claims": actions.path_claims}, "one source of claims"),
+        ({"host_claims": True, "claims": actions.path_claims}, "one source of claims"),
         ({"arguments_schema": {"type": "array"}}, "JSON object"),
-        ({"level": L2, "reason": ""}, "approval reason"),
+        ({"arguments_schema": {"type": "object", "oneOf": []}}, "unsupported keywords: oneOf"),
         (
-            {"derive": actions.run_command_profile, "claims": actions.path_claims},
-            "not both",
+            {"arguments_schema": {"type": "object", "properties": {"p": {"pattern": "^a"}}}},
+            "pattern",
+        ),
+        ({"arguments_schema": {"type": "object", "additionalProperties": {}}}, "must be a boolean"),
+        ({"arguments_schema": {"type": ["object", "null"]}}, "JSON object"),
+        (
+            {"arguments_schema": {"type": "object", "properties": {"p": {"type": ["string"]}}}},
+            "one JSON type",
+        ),
+        ({"plan_tier": actions.REVIEW_RECOMMENDED, "reason": ""}, "approval reason"),
+        ({"level": L1, "derive": _derive_l2}, "declared level, unestablished"),
+        (
+            {
+                "derive": lambda a: ActionProfile(L0, Idempotency.MANUAL),
+            },
+            "declared level, unestablished",
         ),
     ],
 )
 def test_an_incomplete_descriptor_can_never_be_registered(change, needle):
-    base = {
-        "name": "probe",
-        "label": "Probe",
-        "family": "test",
-        "capability": actions.READ,
-        "level": L0,
-        "idempotency": Idempotency.REPLAY_SAFE,
-    }
-    base.update(change)
     catalog = ActionCatalog(contracts.GRANTABLE_TOOLS)
     with pytest.raises(IncompleteDescriptor) as caught:
-        catalog.register(ActionDescriptor(**base))  # type: ignore[arg-type]
+        catalog.register(_probe_descriptor(**change))
     assert needle in str(caught.value)
     assert catalog.names == ()
 
 
 def test_a_host_extends_the_catalog_without_duplicates():
-    extra = ActionDescriptor(
-        "read_sandbox_file", "Read file", "sandbox", actions.READ, L0, Idempotency.REPLAY_SAFE
-    )
+    extra = _probe_descriptor(name="read_sandbox_file")
     extended = CATALOG.extended([extra])
     assert extended.names[-1] == "read_sandbox_file"
     assert CATALOG.get("read_sandbox_file") is None
+    assert extended.plan_names == contracts.ALLOWED_STEP_TYPES
     with pytest.raises(ValueError, match="already registered"):
         extended.register(extra)
+
+
+@pytest.mark.parametrize(
+    ("schema", "value", "needle"),
+    [
+        (
+            {"type": "object", "properties": {"n": {"type": "integer", "maximum": 5}}},
+            {"n": 6},
+            "at most 5",
+        ),
+        (
+            {"type": "object", "properties": {"s": {"type": "string", "maxLength": 3}}},
+            {"s": "abcd"},
+            "too long",
+        ),
+        ({"type": "object", "properties": {"e": {"enum": [1, 2]}}}, {"e": True}, "one of"),
+        (
+            {"type": "object", "properties": {"a": {"type": "array", "maxItems": 1}}},
+            {"a": [1, 2]},
+            "at most 1",
+        ),
+        ({"type": "object", "const": 1}, {}, "unsupported keywords: const"),
+        ({"type": "object", "required": "a"}, {}, "required (must be an array of names)"),
+        ({"type": "object", "properties": {"a": 1}}, {}, "each must be a schema"),
+        ({"type": "object", "properties": []}, {}, "properties (must be an object)"),
+        ({"type": "object", "items": 1}, {}, "items (must be a schema)"),
+        ({"type": "object", "enum": "x"}, {}, "enum (must be an array)"),
+        ({"type": "object", "required": ["a"]}, {}, "x.a is required"),
+        ({"type": "number"}, False, "must be number"),
+    ],
+)
+def test_the_schema_subset_enforces_or_refuses_every_keyword(schema, value, needle):
+    problem = schema_error(schema, value, "x")
+    assert problem is not None and needle in problem
+
+
+def test_the_schema_subset_accepts_matching_values():
+    assert schema_error({"type": "number"}, 1.5, "x") is None
+    assert (
+        schema_error({"type": "object", "properties": {"e": {"enum": [True]}}}, {"e": True}, "x")
+        is None
+    )
+    assert (
+        schema_error({"type": "object", "properties": {"a": {"type": "string"}}}, {"b": 1}, "x")
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -134,19 +267,24 @@ def test_a_host_extends_the_catalog_without_duplicates():
             Idempotency.MANUAL,
             (actions.PACKAGE_REGISTRIES,),
         ),
-        (None, actions.EGRESS, L2, Idempotency.MANUAL, (actions.PACKAGE_REGISTRIES,)),
     ],
 )
 def test_run_command_derives_its_effect_class_from_its_parameters(
     arguments, effect, level, idempotency, destinations
 ):
-    profile = CATALOG.get("run_command").profile(arguments)  # type: ignore[union-attr]
+    profile = _get("run_command").profile(arguments)
     assert (profile.effect_class, profile.level, profile.idempotency) == (
         effect,
         level,
         idempotency,
     )
     assert profile.claims.destinations == destinations
+    assert profile.established
+
+
+def test_unseen_run_command_arguments_are_its_unestablished_ceiling():
+    ceiling = _get("run_command").profile(None)
+    assert (ceiling.level, ceiling.established, ceiling.effect_class) == (L2, False, actions.EGRESS)
 
 
 @pytest.mark.parametrize(
@@ -159,23 +297,26 @@ def test_run_command_derives_its_effect_class_from_its_parameters(
         ({"argv": ["a"], "network": "everywhere"}, "one of"),
         ({"argv": ["a"], "apply": "yes"}, "must be boolean"),
         ({"argv": ["a"], "wall_seconds": 0}, "at least 1"),
+        ({"argv": ["a"], "wall_seconds": 10**12}, "at most 1800"),
         ({"argv": ["a"], "wall_seconds": True}, "must be integer"),
         ({"argv": ["a"], "sudo": True}, "not an accepted argument"),
+        ({"argv": ["a\x00b"]}, "NUL"),
+        ({"argv": ["a"], "cwd": "/"}, "inside the sandbox"),
+        ({"argv": ["a"], "cwd": "../../.."}, "inside the sandbox"),
+        ({"argv": ["a"], "env": {"LD PRELOAD": "x"}}, "variable names"),
+        ({"argv": ["a"], "env": {"A": 1}}, "variable names"),
         (["argv"], "must be object"),
     ],
 )
 def test_run_command_arguments_are_checked(arguments, needle):
-    problem = CATALOG.get("run_command").check_arguments(arguments)  # type: ignore[union-attr]
+    problem = _get("run_command").check_arguments(arguments)
     assert problem is not None and needle in problem
 
 
-def test_the_schema_subset_reports_its_own_mistakes():
-    assert "unknown type" in (schema_error({"type": "widget"}, 1, "x") or "")
-    assert schema_error({"type": "object", "required": ["a"]}, {}, "x") == "x.a is required"
-    assert schema_error({"type": "number"}, 1.5, "x") is None
-    assert schema_error({"type": "number"}, False, "x") == "x must be number"
+def test_run_command_accepts_a_working_directory_and_plain_environment():
+    assert _get("run_command").check_arguments({"argv": ["pytest"], "cwd": "."}) is None
     assert (
-        schema_error({"type": "object", "properties": {"a": {"type": "string"}}}, {"b": 1}, "x")
+        _get("run_command").check_arguments({"argv": ["pytest"], "cwd": "pkg", "env": {"CI": "1"}})
         is None
     )
 
@@ -191,41 +332,57 @@ def test_the_schema_subset_reports_its_own_mistakes():
         ("", None),
         ("a\x00b", None),
         ("src\\a.py", "src/a.py"),
+        (3, None),
     ],
 )
 def test_paths_are_normalized_inside_the_sandbox(path, normal):
     assert actions.normalized_path(path) == normal
 
 
-def test_command_matching_is_by_argv_prefix_and_a_shell_line_needs_the_wildcard():
-    allowed = ("pytest", "npm test")
-    assert actions.command_allowed({"argv": ["pytest", "-q"]}, allowed)
-    assert actions.command_allowed({"argv": ["npm", "test", "--", "x"]}, allowed)
-    assert not actions.command_allowed({"argv": ["npm", "install"]}, allowed)
-    assert not actions.command_allowed({"argv": []}, allowed)
-    assert not actions.command_allowed({"command": "pytest; rm -rf /"}, allowed)
-    assert actions.command_allowed({"command": "make && make test"}, ("*",))
-    assert actions.command_line({"argv": ["echo", "a b"]}) == ("echo 'a b'", False)
-    assert actions.command_line({"command": "ls"}) == ("ls", True)
+@pytest.mark.parametrize(
+    ("command", "allowed", "admitted"),
+    [
+        ("pytest -q", ("pytest",), True),
+        ("npm test -- x", ("npm test",), True),
+        ("npm install", ("npm test",), False),
+        ("pytest; rm -rf /", ("pytest",), False),
+        ("pytest && make", ("pytest",), False),
+        ("pytest $(whoami)", ("pytest",), False),
+        ("pytest -k 'a or b'", ("pytest",), False),
+        ("rm -rf /", ("pytest",), False),
+        ("", ("pytest",), False),
+        ("make && make test", ("*",), True),
+        ("pytest", ("'unbalanced",), False),
+    ],
+)
+def test_command_claims_match_argv_prefixes_and_shell_needs_the_wildcard(
+    command, allowed, admitted
+):
+    assert actions.command_allowed(command, allowed) is admitted
 
 
 def test_path_claims_read_the_conventional_arguments():
     claims = actions.path_claims({"path": "a", "paths": ["b", 3], "new_files": ["c"]})
     assert claims == ResourceClaims(writes=("a", "b", "c"))
+    assert claims.lacks({"commands"}) and not claims.lacks({"writes"})
+
+
+def test_action_digests_distinguish_unseen_from_empty_arguments():
+    assert actions.action_digest("x", None) != actions.action_digest("x", {})
+    assert actions.action_digest("x", {"a": 1}) == actions.action_digest("x", {"a": 1})
 
 
 # --------------------------------------------------------------------------- the policy
 
 
-def test_an_in_scope_write_at_the_automatic_level_is_admitted():
-    verdict = evaluate(
-        CATALOG.get("write_file"),  # type: ignore[arg-type]
-        {"path": "src/app.py", "content": "x"},
-        _mandate(),
-        run_grants=[],
-    )
+def test_an_in_scope_write_at_the_automatic_level_is_admitted_with_both_digests():
+    arguments = {"path": "src/app.py", "content": "x"}
+    mandate = _mandate()
+    verdict = evaluate(_get("write_file"), arguments, mandate, run_grants=[])
     assert (verdict.decision, verdict.reason_code) == (AUTO, "admitted")
     assert verdict.idempotency == Idempotency.IDEMPOTENCY_KEYED
+    assert verdict.mandate_digest == mandate.digest()
+    assert verdict.action_digest == actions.action_digest("write_file", arguments)
     assert "delegated authority" in verdict.reason
 
 
@@ -234,132 +391,120 @@ def test_an_in_scope_write_at_the_automatic_level_is_admitted():
     [
         ("write_file", {"path": "tests/test_app.py"}, "protected_path"),
         ("write_file", {"path": "src/checks.py"}, "protected_path"),
+        ("write_file", {"path": "src/a.py", "new_files": ["tests/x.py"]}, "protected_path"),
         ("write_file", {"path": "docs/x.md"}, "out_of_scope"),
         ("write_file", {"path": "../escape"}, "out_of_scope"),
+        ("write_file", None, "claims_unestablished"),
+        ("write_file", {"file_path": "tests/t.py"}, "claims_unestablished"),
+        ("write_file", {"path": "src/a.py", "target": "tests/t.py"}, "claims_unestablished"),
+        ("stage_files", {"paths": ["tests/t.py"]}, "protected_path"),
+        ("stage_files", {}, "claims_unestablished"),
+        ("apply_patch_sandbox", {}, "claims_unestablished"),
+        ("run_check", {"command": "make"}, "command_not_in_scope"),
+        ("run_check", {"cmd": "pytest"}, "claims_unestablished"),
         ("run_command", {"argv": ["npm", "install"]}, "command_not_in_scope"),
-        ("run_command", {"command": "pytest"}, "command_not_in_scope"),
+        ("run_command", {"command": "pytest; rm -rf /"}, "command_not_in_scope"),
         ("run_command", {"argv": ["pytest"], "network": "fetch"}, "destination_not_in_scope"),
+        ("run_command", {"argv": ["pytest"], "command": "x"}, "claims_unestablished"),
+        ("run_command", None, "claims_unestablished"),
         ("web_search", {"query": "x"}, "consent_required"),
         ("mcp_call", {}, "hard_gate"),
         ("plugin_tool", {}, "hard_gate"),
     ],
 )
-def test_out_of_scope_or_hard_gated_actions_ask(name, arguments, code):
-    verdict = evaluate(
-        CATALOG.get(name), arguments, _mandate(), run_grants=contracts.GRANTABLE_TOOLS
-    )  # type: ignore[arg-type]
+def test_out_of_scope_unestablished_or_hard_gated_actions_ask(name, arguments, code):
+    verdict = evaluate(_get(name), arguments, _mandate(), run_grants=contracts.GRANTABLE_TOOLS)
     assert (verdict.decision, verdict.reason_code) == (ASK, code)
     assert reason_text(code) == verdict.reason != code
 
 
+def test_an_indirect_write_is_checked_against_the_claims_the_host_resolves():
+    patch = _get("apply_patch_sandbox")
+    grants = contracts.GRANTABLE_TOOLS
+    inside = ResourceClaims(writes=("src/a.py",))
+    protected = ResourceClaims(writes=("src/a.py", "tests/t.py"))
+    empty = ResourceClaims()
+    assert (
+        evaluate(patch, {}, _mandate(), run_grants=grants, resolved_claims=inside).decision == AUTO
+    )
+    assert (
+        evaluate(patch, {}, _mandate(), run_grants=grants, resolved_claims=protected).reason_code
+        == "protected_path"
+    )
+    assert (
+        evaluate(patch, {}, _mandate(), run_grants=grants, resolved_claims=empty).reason_code
+        == "claims_unestablished"
+    )
+    assert (
+        evaluate(patch, None, _mandate(), run_grants=grants, resolved_claims=inside).reason_code
+        == "claims_unestablished"
+    )
+    assert (
+        evaluate(patch, {"x": 1}, _mandate(), run_grants=grants, resolved_claims=inside).reason_code
+        == "claims_unestablished"
+    )
+
+
 def test_a_missing_grant_is_refused_and_approval_cannot_supply_it():
-    descriptor = CATALOG.get("run_command")
+    descriptor = _get("run_command")
     run_only = evaluate(
         descriptor, {"argv": ["pytest"]}, _mandate(grants=frozenset()), run_grants=["code_write"]
-    )  # type: ignore[arg-type]
-    mandate_only = evaluate(descriptor, {"argv": ["pytest"]}, _mandate(), run_grants=[])  # type: ignore[arg-type]
-    assert run_only.decision == mandate_only.decision == REFUSE
+    )
+    mandate_only = evaluate(descriptor, {"argv": ["pytest"]}, _mandate(), run_grants=[])
+    unseen = evaluate(descriptor, None, _mandate(), run_grants=[])
+    assert run_only.decision == mandate_only.decision == unseen.decision == REFUSE
     assert run_only.reason_code == "grant_missing"
 
 
-def test_invalid_arguments_are_refused_at_their_strictest_level():
+def test_invalid_arguments_of_an_action_that_claims_nothing_are_refused():
     verdict = evaluate(
-        CATALOG.get("run_command"),
-        {"argv": ["a"], "command": "a"},
+        _probe_descriptor(arguments_schema={"type": "object", "additionalProperties": False}),
+        {"x": 1},
         _mandate(),
-        run_grants=["code_write"],
-    )  # type: ignore[arg-type]
-    assert (verdict.decision, verdict.reason_code, verdict.level) == (
-        REFUSE,
-        "invalid_arguments",
-        L2,
+        run_grants=[],
+    )
+    assert (verdict.decision, verdict.reason_code) == (REFUSE, "invalid_arguments")
+
+
+def test_consent_counts_only_at_the_descriptor_s_fixed_l1():
+    search = _get("web_search")
+    consented = _mandate(consented=frozenset({"web_search"}))
+    assert evaluate(search, {}, consented, run_grants=["web_search"]).decision == AUTO
+    assert (
+        evaluate(search, {}, consented.effective("manual"), run_grants=["web_search"]).reason_code
+        == "above_level"
     )
 
 
-def test_consent_review_marks_and_the_strict_policy():
-    search = CATALOG.get("web_search")
-    consented = _mandate(consented=frozenset({"web_search"}))
-    assert evaluate(search, {}, consented, run_grants=["web_search"]).decision == AUTO  # type: ignore[arg-type]
-    model = CATALOG.get("model_call")
+def test_review_marks_and_the_strict_policy():
+    model = _get("model_call")
     marked = _mandate(honor_review_marks=True)
-    assert evaluate(model, {}, marked, run_grants=[], review_mark=True).reason_code == "review_mark"  # type: ignore[arg-type]
-    assert evaluate(model, {}, _mandate(), run_grants=[], review_mark=True).decision == AUTO  # type: ignore[arg-type]
+    assert evaluate(model, {}, marked, run_grants=[], review_mark=True).reason_code == "review_mark"
+    assert evaluate(model, {}, _mandate(), run_grants=[], review_mark=True).decision == AUTO
     strict = _mandate(auto_level=None)
-    assert evaluate(model, {}, strict, run_grants=[]).reason_code == "every_action"  # type: ignore[arg-type]
+    assert evaluate(model, {}, strict, run_grants=[]).reason_code == "every_action"
     manual = _mandate(auto_level=L0)
-    assert (
-        evaluate(CATALOG.get("write_file"), {"path": "src/a"}, manual, run_grants=[]).reason_code
-        == "above_level"
-    )  # type: ignore[arg-type]
-
-
-# Every (level, in scope, grant held, consent) combination for a synthetic action, under an L2
-# mandate: written out as a property over the whole finite space rather than sampled.
-_SPACE = [
-    case
-    for case in itertools.product(list(EffectLevel), *([[True, False]] * 6))
-    if not (case[5] and case[0] != L1)  # per-use consent is declared only on L1 reads
-]
+    write = evaluate(_get("write_file"), {"path": "src/a"}, manual, run_grants=[])
+    assert write.reason_code == "above_level"
 
 
 @pytest.mark.parametrize(
-    (
-        "level",
-        "writes_in_scope",
-        "command_in_scope",
-        "destination_in_scope",
-        "grant_held",
-        "per_use",
-        "consented",
-    ),
-    _SPACE,
+    ("mandate_level", "policy", "effective", "marks"),
+    [
+        (L2, "auto_complete", L2, False),
+        (L2, "manual", L0, True),
+        (L2, "review_checkpoints", L0, True),
+        (L2, "every_action", None, True),
+        (L2, None, L0, True),
+        (L2, "unknown", L0, True),
+        (L1, "auto_complete", L1, False),
+        (None, "auto_complete", None, False),
+    ],
 )
-def test_under_an_l2_mandate_a_run_stops_iff_out_of_scope_or_above_l2(
-    level, writes_in_scope, command_in_scope, destination_in_scope, grant_held, per_use, consented
-):
-    claims = ResourceClaims(
-        writes=("src/a.py" if writes_in_scope else "tests/a.py",),
-        commands=("pytest",),
-        destinations=("registry",),
-    )
-    descriptor = ActionDescriptor(
-        "probe",
-        "Probe",
-        "test",
-        actions.WRITE,
-        level,
-        Idempotency.MANUAL,
-        grant="code_write",
-        reason="Probe action — review it.",
-        per_use_consent=per_use,
-        claims=lambda _arguments: claims,
-    )
-    mandate = _mandate(
-        scope=ResourceScope(
-            file_globs=("src/**",),
-            protected_paths=("tests/**",),
-            allowed_commands=("pytest",) if command_in_scope else ("make",),
-            destinations=("registry",) if destination_in_scope else (),
-        ),
-        consented=frozenset({"probe"}) if consented else frozenset(),
-    )
-    verdict = evaluate(
-        descriptor,
-        {"argv": ["pytest"]},
-        mandate,
-        run_grants=["code_write"] if grant_held else [],
-    )
-    out_of_scope = not (writes_in_scope and command_in_scope and destination_in_scope) or (
-        per_use and not consented
-    )
-    if not grant_held:
-        assert verdict.decision == REFUSE
-    elif out_of_scope or level > L2:
-        assert verdict.decision == ASK
-    else:
-        assert verdict.decision == AUTO
-    if level >= L3:
-        assert verdict.decision != AUTO  # an automatic decision never clears a hard gate
+def test_the_stored_policy_caps_the_mandate(mandate_level, policy, effective, marks):
+    capped = _mandate(auto_level=mandate_level).effective(policy)
+    assert capped.auto_level == effective
+    assert capped.honor_review_marks is marks
 
 
 @pytest.mark.parametrize("auto_level", [None, L0, L1, L2])
@@ -379,17 +524,6 @@ def test_the_level_gate_never_admits_l3_or_above(auto_level, level):
             assert auto_level is not None and level <= auto_level and not mark
 
 
-def test_an_automatic_level_above_l2_is_capped():
-    assert (
-        level_gate(L3, auto_level=L2, per_use_consent=False, consented=False, review_mark=False)
-        == "hard_gate"
-    )
-    capped = level_gate(
-        L2, auto_level=EffectLevel(4), per_use_consent=False, consented=False, review_mark=False
-    )  # type: ignore[arg-type]
-    assert capped is None
-
-
 def test_plan_policies_map_onto_automatic_levels():
     assert policies.policy_auto_level("manual") == (L0, True)
     assert policies.policy_auto_level("review_checkpoints") == (L0, True)
@@ -405,19 +539,203 @@ def test_an_unknown_classification_keeps_its_0_21_0_meaning():
     assert policies.requires_stop("every_action", "mystery", False) is True
 
 
-def test_a_step_with_visible_offline_arguments_is_reviewed_not_hard_gated():
-    step = SimpleNamespace(
-        type="run_command", requires_approval=False, arguments={"argv": ["pytest"]}
+def test_plan_classification_ignores_arguments_and_effect_levels():
+    for arguments in (None, {"path": "tests/x"}, {"argv": ["rm", "-rf", "."], "apply": True}):
+        step = SimpleNamespace(type="run_command", requires_approval=False, arguments=arguments)
+        assert policies.classify_step(step) == (  # type: ignore[arg-type]
+            policies.REVIEW_RECOMMENDED,
+            "Unrecognized step type 'run_command' — review before it runs.",
+        )
+        note = SimpleNamespace(type="create_note", requires_approval=False, arguments=arguments)
+        assert policies.classify_step(note)[0] == policies.REVIEW_RECOMMENDED  # type: ignore[arg-type]
+    assert policies.required_grant("run_command") is None
+
+
+# --------------------------------------------------------------------------- the oracle
+
+_WRITES = {
+    "none": ((), True),
+    "in": (("src/a.py",), True),
+    "out": (("docs/a.md",), False),
+    "protected": (("src/checks.py",), False),
+    "escape": (("../x",), False),
+}
+_COMMANDS = {
+    "none": ((), True),
+    "ok": (("pytest -q",), True),
+    "shell": (("pytest; rm -rf /",), False),
+}
+_DESTINATIONS = {"in": (("reg",), True), "out": (("elsewhere",), False)}
+_POLICY_LEVEL = {
+    "manual": 0,
+    "review_checkpoints": 0,
+    "auto_complete": 2,
+    "every_action": None,
+    None: 0,
+}
+_POLICY_MARKS = {
+    "manual": True,
+    "review_checkpoints": True,
+    "auto_complete": False,
+    "every_action": True,
+    None: True,
+}
+
+
+def _oracle(
+    level, auto_level, policy, grant_held, per_use, consented, mark, honor, visibility, in_scope
+):
+    """The policy as specified, written independently of mandate.evaluate."""
+    if not grant_held:
+        return REFUSE
+    if level >= 3:
+        return ASK
+    if visibility != "visible":
+        return ASK  # the descriptor declares claims: unseen or invalid arguments are out of scope
+    if not in_scope:
+        return ASK
+    if per_use and not consented:
+        return ASK
+    policy_level = _POLICY_LEVEL[policy]
+    effective = (
+        None if auto_level is None or policy_level is None else min(auto_level, policy_level)
     )
-    assert policies.classify_step(step)[0] == policies.REVIEW_RECOMMENDED  # type: ignore[arg-type]
-    fetch = SimpleNamespace(
-        type="run_command",
-        requires_approval=False,
-        arguments={"argv": ["npm", "ci"], "network": "fetch"},
+    if effective is None or level > effective:
+        return ASK
+    if mark and (honor or _POLICY_MARKS[policy]):
+        return ASK
+    return AUTO
+
+
+def test_the_policy_matches_an_independent_oracle_over_the_whole_space():
+    schema = {
+        "type": "object",
+        "properties": {"k": {"type": "integer"}},
+        "additionalProperties": False,
+    }
+    arguments = {"visible": {"k": 1}, "invisible": None, "invalid": {"k": "x"}}
+    scope = ResourceScope(
+        file_globs=("src/**",),
+        protected_paths=("src/checks.py",),
+        allowed_commands=("pytest",),
+        destinations=("reg",),
     )
-    assert policies.classify_step(fetch)[0] == policies.HARD_GATED  # type: ignore[arg-type]
-    invalid = SimpleNamespace(type="run_command", requires_approval=False, arguments={"bogus": 1})
-    assert policies.classify_step(invalid)[0] == policies.HARD_GATED  # type: ignore[arg-type]
+    mandates = {
+        key: Mandate(
+            brief_digest="b",
+            actor="a",
+            auto_level=key[0],
+            grants=frozenset({"code_write"}) if key[2] else frozenset(),
+            scope=scope,
+            consented=frozenset({"probe"}) if key[3] else frozenset(),
+            honor_review_marks=key[4],
+        ).effective(key[1])
+        for key in itertools.product(
+            [None, L0, L1, L2], POLICIES, [True, False], [True, False], [True, False]
+        )
+    }
+    cases = 0
+    mismatches: list[tuple[object, ...]] = []
+    for w, c, d in itertools.product(_WRITES, _COMMANDS, _DESTINATIONS):
+        claims = ResourceClaims(
+            writes=_WRITES[w][0], commands=_COMMANDS[c][0], destinations=_DESTINATIONS[d][0]
+        )
+        in_scope = _WRITES[w][1] and _COMMANDS[c][1] and _DESTINATIONS[d][1]
+        for level, per_use in [(L0, False), (L1, False), (L1, True), (L2, False), (L3, False)]:
+            descriptor = ActionDescriptor(
+                "probe",
+                "Probe",
+                "test",
+                actions.WRITE,
+                level,
+                Idempotency.MANUAL,
+                grant="code_write",
+                per_use_consent=per_use,
+                arguments_schema=schema,
+                claims=lambda _a, cl=claims: cl,
+            )
+            for key, mandate in mandates.items():
+                auto_level, policy, mandate_has, consented, honor = key
+                for run_has, visibility, mark in itertools.product(
+                    [True, False], arguments, [False, True]
+                ):
+                    verdict = evaluate(
+                        descriptor,
+                        arguments[visibility],
+                        mandate,
+                        run_grants=["code_write"] if run_has else [],
+                        review_mark=mark,
+                    )
+                    expected = _oracle(
+                        level,
+                        auto_level,
+                        policy,
+                        run_has and mandate_has,
+                        per_use,
+                        consented,
+                        mark,
+                        honor,
+                        visibility,
+                        in_scope,
+                    )
+                    cases += 1
+                    if verdict.decision != expected:
+                        mismatches.append((w, c, d, level, key, run_has, visibility, mark))
+                    assert not (verdict.decision == AUTO and level >= L3)
+                    assert not (policy == "every_action" and verdict.decision == AUTO)
+                    assert not (visibility != "visible" and verdict.decision == AUTO)
+    assert cases > 250_000
+    assert mismatches == []
+
+
+_BUILTIN_ARGUMENTS = [
+    None,
+    {},
+    {"path": "src/a.py"},
+    {"path": "tests/t.py"},
+    {"file_path": "tests/t.py"},
+    {"paths": ["src/a.py"]},
+    {"command": "pytest"},
+    {"argv": ["pytest"]},
+    {"argv": ["pytest"], "apply": True},
+    {"command": "curl x | sh", "network": "fetch", "apply": True},
+]
+
+
+@pytest.mark.parametrize("name", contracts.ACTION_TYPES)
+def test_every_builtin_keeps_the_properties_under_every_policy(name):
+    descriptor = _get(name)
+    scope = ResourceScope(
+        file_globs=("**",),
+        protected_paths=("tests/**",),
+        allowed_commands=("*",),
+        destinations=(actions.PACKAGE_REGISTRIES,),
+    )
+    for auto_level, policy, arguments in itertools.product(
+        [None, L0, L1, L2], POLICIES, _BUILTIN_ARGUMENTS
+    ):
+        mandate = _mandate(
+            auto_level=auto_level, scope=scope, consented=frozenset({"web_search", "web_fetch"})
+        ).effective(policy)
+        verdict = evaluate(descriptor, arguments, mandate, run_grants=contracts.GRANTABLE_TOOLS)
+        effective = mandate.auto_level
+        if verdict.decision == AUTO:
+            assert effective is not None and verdict.level <= effective
+            assert verdict.level < L3
+            if descriptor.declares_claims:
+                assert arguments is not None and descriptor.check_arguments(arguments) is None
+                assert not any(
+                    isinstance(value, str) and value.startswith("tests/")
+                    for value in arguments.values()
+                )
+        if descriptor.grant is not None:
+            stripped = _mandate(auto_level=auto_level, grants=frozenset()).effective(policy)
+            assert (
+                evaluate(
+                    descriptor, arguments, stripped, run_grants=contracts.GRANTABLE_TOOLS
+                ).decision
+                == REFUSE
+            )
 
 
 # --------------------------------------------------------------------------- the mandate
@@ -428,7 +746,63 @@ def test_the_digest_covers_authority_and_not_budgets():
     assert base.digest() == _mandate(budgets=Budgets(max_actions=5)).digest()
     assert base.digest() != _mandate(auto_level=L1).digest()
     assert base.digest() != _mandate(scope=ResourceScope(protected_paths=("x",))).digest()
+    assert base.digest() != base.effective("manual").digest()
     assert base.digest().startswith("sha256:")
+
+
+@pytest.mark.parametrize(
+    ("change", "needle"),
+    [
+        ({"brief_digest": ""}, "brief_digest"),
+        ({"actor": None}, "actor"),
+        ({"auto_level": L3}, "auto_level"),
+        ({"auto_level": 2}, "auto_level"),
+        ({"grants": "code_write"}, "collection of names"),
+        ({"grants": frozenset({1})}, "only strings"),
+        ({"consented": None}, "collection of names"),
+        ({"scope": "src/**"}, "ResourceScope"),
+        ({"budgets": {"max_actions": 1}}, "Budgets"),
+        ({"honor_review_marks": "yes"}, "honor_review_marks"),
+    ],
+)
+def test_an_in_process_mandate_is_validated_like_a_wire_one(change, needle):
+    with pytest.raises(MandateInvalid) as caught:
+        _mandate(**change)
+    assert needle in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "needle"),
+    [
+        ({"max_actions": 0}, "max_actions"),
+        ({"max_decisions": True}, "max_decisions"),
+        ({"max_wall_seconds": 1.5}, "max_wall_seconds"),
+        ({"max_cost": float("inf")}, "max_cost"),
+        ({"max_cost": -1}, "max_cost"),
+        ({"max_cost": True}, "max_cost"),
+        ({"no_progress_limit": 0}, "no_progress_limit"),
+    ],
+)
+def test_in_process_budgets_are_validated(kwargs, needle):
+    with pytest.raises(MandateInvalid) as caught:
+        Budgets(**kwargs)
+    assert needle in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [{"sandbox": 7}, {"file_globs": "src/**"}, {"protected_paths": [1]}],
+)
+def test_an_in_process_scope_is_validated(scope):
+    with pytest.raises(MandateInvalid):
+        ResourceScope(**scope)
+
+
+def test_collections_are_normalized():
+    mandate = _mandate(grants=["code_write"], consented=("web_search",))
+    assert mandate.grants == frozenset({"code_write"})
+    assert ResourceScope(file_globs=["src/**"]).file_globs == ("src/**",)
+    assert Budgets(max_cost=2).max_cost == 2.0
 
 
 def test_the_wire_shape_round_trips():
@@ -440,10 +814,8 @@ def test_the_wire_shape_round_trips():
     )
     parsed = Mandate.from_wire(mandate.to_wire())
     assert parsed == mandate
-    assert (
-        Mandate.from_wire({"brief_digest": "b", "actor": "a", "auto_level": None}).budgets
-        == Budgets()
-    )
+    defaulted = Mandate.from_wire({"brief_digest": "b", "actor": "a", "auto_level": None})
+    assert defaulted.budgets == Budgets()
 
 
 @pytest.mark.parametrize(

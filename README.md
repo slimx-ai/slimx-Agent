@@ -68,30 +68,43 @@ ceiling to match the other.
     because the earlier attempt may already have run. The standalone service answers 409.
   - Whether a still-permitted `running` step may be re-entered stays the store's decision, at
     the `running` transition.
-- **Descriptors, not a closed list.** Every dispatchable tool is a complete `ActionDescriptor`
-  (effect level fixed or derived from its arguments, grant, idempotency class, resource claims,
-  argument schema, label, reason) in `contracts.BUILTIN_ACTIONS` or a host catalog extended from
-  it. An incomplete descriptor cannot be registered; an objective run dispatches only actions
-  with a descriptor and a handler; a plan step of an unknown type still fails honestly.
+- **Descriptors, two separate answers.** Every action objective mode may dispatch is a complete
+  `ActionDescriptor` in `contracts.BUILTIN_ACTIONS` or a host catalog extended from it: its real
+  effect level (fixed, or derived from its arguments and never above the declared level), grant,
+  idempotency class, resource claims, required claim kinds and argument schema. The 0.21.0 plan
+  vocabulary additionally carries its legacy plan tier and plan-gate reason, which plan mode
+  reads instead of the effect level. An incomplete descriptor, or a schema keyword the subset does
+  not enforce, cannot be registered; an objective run dispatches only actions with a descriptor
+  and a handler; a plan step of a type outside the plan vocabulary (including the objective-only
+  `run_command`) fails as unsupported, as in 0.21.0.
 - **One effect-level predicate.** `mandate.level_gate` decides every stop: L3 and above always
   stop, a per-use read stops without consent, and above the automatic level stops.
   - Plan mode: each stored policy is an automatic level — `manual` and `review_checkpoints` L0
     with planner review marks honored (they share one predicate, as before), `auto_complete`
-    L2, `every_action` none. A step's tier is derived from its descriptor. The answers are
-    written out as finite tests in `tests/test_policy_matrix.py`.
-  - Objective mode: `mandate.evaluate` adds grants (a missing one is refused, never asked) and
-    the resource scope (writable globs, protected paths, allowed commands, destinations).
-  - Legacy runs with `approval_policy` null consult only the planner flag; hosts must hard-gate
-    them at their own dispatch boundary.
-- **Pre-approval.** Only `web_search` and `web_fetch` (the L1 per-use reads) can be
+    L2, `every_action` none — applied to the step's legacy tier. The answers are written out as
+    finite tests in `tests/test_policy_matrix.py`.
+  - Objective mode: `mandate.evaluate` applies the run's mandate capped by its stored policy,
+    adds grants (a missing one is refused, never asked) and the resource scope (writable globs,
+    protected paths, allowed commands, destinations), and asks whenever an action's claims
+    cannot be established — arguments absent or invalid, a required claim kind missing, or an
+    indirect write the host cannot resolve.
+  - Legacy runs with `approval_policy` null consult only the planner flag in plan mode; hosts
+    must hard-gate them at their own dispatch boundary. In objective mode a null policy caps the
+    mandate like `manual`.
+- **Pre-approval.** Only `web_search` and `web_fetch` (the fixed L1 per-use reads) can be
   pre-approved, only under `auto_complete`, and only from a real list; a junk stored value
   pre-approves nothing.
-- **Objective runs.** The loop checks its stop conditions (typed budgets, the host's progress
-  signature: two unchanged in a row, or a repeated action, pause), takes pending member
-  guidance, asks the decider, records the decision, then evaluates, admits (the host binds its
-  receipt), invokes and observes each proposed action, one at a time, checking the lease before
-  every decision and dispatch. Every stop is a pause with a typed reason. `finish` is a request
-  the host verifies. Guidance is advisory and never changes the mandate.
+- **Objective runs.** Before any write the drive checks the lease, reads the mandate and restores
+  its loop state from the run's events. The loop checks its stop conditions (typed budgets and
+  engine ceilings; the host's progress signature — two unchanged in a row pause, as does
+  re-proposing actions that already ran under the same signature; three rejected finishes),
+  takes pending member guidance (which resets the stall state), asks the decider, records the
+  decision, then evaluates, admits (the host binds its receipt to the verdict's mandate and
+  action digests), invokes and observes each proposed action, one at a time. The lease is
+  checked before every store write and host call, so `LeaseLost` means no further write. An
+  approved or admitted action whose recorded digests no longer match is evaluated again. Every
+  stop is a pause with a typed `reason_code`. `finish` is a request the host verifies. Guidance
+  is advisory and never changes the mandate.
 - **Outcomes.**
   - `completed`, `skipped`, and `failed` are the only terminal step states the engine writes.
   - What a handler raises decides which. This is the whole contract, and
@@ -103,7 +116,7 @@ ceiling to match the other.
     | `StepNotApplicable` | writes `skipped`, continues | required inputs were absent |
     | `StepActionPrepared` | re-reads the step, re-enters the gates | the host prepared a new action generation |
     | `StepOutcomeUnknown` | writes no terminal state or event, ends the drive, re-raises | the outcome was not observed |
-    | any other `Exception` | rolls back, writes `failed`, fails the run | a bug in the handler |
+    | any other `Exception` | rolls back, writes `failed`, fails the run (objective mode: an unknown outcome, as for `StepOutcomeUnknown`) | a bug in the handler |
     | a `BaseException` that is not an `Exception` | writes nothing further, propagates | a host control signal |
 
   - A host that means "I cannot tell whether this ran" (an admission ledger conflict, a lost
@@ -115,8 +128,8 @@ ceiling to match the other.
   - An unknown outcome (`StepOutcomeUnknown`) ends the drive with no terminal write and no
     retry; the host's durable invocation record decides what happened. The one exception is an
     objective-mode action whose descriptor is `replay_safe` (a read, model reasoning, offline
-    execution on a snapshot): it is retried once, under a new retry generation the host opens,
-    and recorded as `agent.action.retried`.
+    execution on a snapshot): it is retried once per action, counted across drives, under a new
+    retry generation the host opens, and recorded as `agent.action.retried`.
 - **Run completion.** A drive writes a terminal run status exactly when it appends that
   status's terminal event (`agent.run.completed` or `agent.run.failed`) and calls `on_run_end`
   once. Pause, cancel, an approval stop, a budget pause and an unknown outcome write none of the
@@ -135,7 +148,8 @@ ceiling to match the other.
   whose effect class the mandate governs (`run_command`: `sandbox_compute`,
   `working_copy_write` or `egress`, derived from its parameters) and whose handler the host
   supplies through an isolated runner it must attest. The former `/internal/run-check`
-  endpoint, which ran commands in a mutable shared workspace, was retired in 0.22.0.
+  endpoint, which ran commands in a mutable shared workspace, was retired in 0.22.0; the service
+  refuses to start while `SLIMX_AGENT_ENABLE_RUN_CHECK` is set to any value.
 
 ## Static contracts
 

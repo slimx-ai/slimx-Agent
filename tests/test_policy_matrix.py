@@ -62,9 +62,6 @@ EXPECTED: dict[str, tuple[str, str | None]] = {
     "data_catalog": (R, "data_read"),
     "data_query": (R, "data_read"),
     "analyze_data": (A, "data_read"),
-    # 0.22.0: general command execution. Without visible arguments it gets its strictest
-    # profile (a dependency fetch leaves the machine), so its type-only tier is a hard gate.
-    "run_command": (H, "code_write"),
 }
 
 # (tier, planner flag, pre-approved) -> stops?  Written out, not derived.
@@ -114,7 +111,7 @@ def _run(grants: object) -> SimpleNamespace:
 
 
 def test_the_reviewed_table_covers_exactly_the_contract_vocabulary():
-    assert len(ALLOWED_STEP_TYPES) == len(set(ALLOWED_STEP_TYPES)) == 42
+    assert len(ALLOWED_STEP_TYPES) == len(set(ALLOWED_STEP_TYPES)) == 41
     assert set(EXPECTED) == set(ALLOWED_STEP_TYPES)
     assert APPROVAL_POLICIES == ("manual", "review_checkpoints", "auto_complete", "every_action")
     assert set(STOP_TABLE) == set(APPROVAL_POLICIES)
@@ -143,7 +140,6 @@ REVIEWED_REASON_WORDS: dict[str, tuple[str, ...]] = {
     "plugin_tool": ("plugin code", "always requires approval"),
     "web_search": ("external web-search service", "always asks first"),
     "web_fetch": ("public web page", "always asks first"),
-    "run_command": ("command", "isolated runner"),
 }
 MODEL_FAN_OUT_TYPES = {"compare_models", "join_runs"}
 

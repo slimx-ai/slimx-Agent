@@ -8,7 +8,8 @@ owns the loop and its guarantees; the host owns everything that needs its record
   rows, so every action is a first-class step with its own ledger row and receipt), asks to
   finish, or says it is blocked;
 - :class:`ObjectiveHost` supplies the mandate, pending guidance, the progress signature, usage,
-  finish verification, per-action admission, observation, replay-safe retry and the lease check.
+  finish verification, the claims of an indirect write, per-action admission, observation,
+  replay-safe retry and the lease check.
 
 Records crossing these seams are small and typed. Text that came from a model, a tool or a
 generated application is :class:`UntrustedText`: data, never an instruction. Dependency rule:
@@ -23,6 +24,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
+from slimx_agent.actions import (
+    ResourceClaims,
+    action_digest,  # noqa: F401 - re-exported for hosts
+)
 from slimx_agent.mandate import Mandate, Verdict
 from slimx_agent.store import HostId, OutputRefs
 
@@ -34,11 +39,15 @@ DECISION_KINDS: frozenset[str] = frozenset({ACT, FINISH, BLOCKED})
 
 # Typed pause reasons an objective drive records on ``agent.run.paused`` (``reason_code``).
 PAUSE_BUDGET: Final = "budget_exhausted"
+PAUSE_ENGINE_CEILING: Final = "engine_ceiling"
 PAUSE_NO_PROGRESS: Final = "no_progress"
 PAUSE_REPEATED_ACTION: Final = "repeated_action"
 PAUSE_NO_ACTION: Final = "no_action"
+PAUSE_FINISH_REJECTED: Final = "finish_rejected"
 PAUSE_DECIDER_BLOCKED: Final = "decider_blocked"
 PAUSE_DECIDER_FAILED: Final = "decider_failed"
+PAUSE_DECIDER_ERROR: Final = "decider_error"
+PAUSE_DECISION_UNOBSERVED: Final = "decision_unobserved"
 
 
 class DriveConfigurationError(RuntimeError):
@@ -46,15 +55,21 @@ class DriveConfigurationError(RuntimeError):
     a decider and host). Raised before the engine writes anything."""
 
 
+class ProtocolMismatch(DriveConfigurationError):
+    """The host does not implement the objective-mode protocol (protocol 2). Raised before the
+    engine writes or dispatches anything."""
+
+
 class DecisionFailed(Exception):
     """The decider could not decide (for example a refused or failed model call). The engine
-    pauses the run honestly with ``decider_failed``; nothing is retried automatically."""
+    pauses the run with ``decider_failed``; nothing is retried automatically."""
 
 
 class DecisionOutcomeUnknown(Exception):
     """The decider's answer was not observed (for example a lost callback response). The host
-    may already have persisted actions: the engine writes nothing and ends the drive; the next
-    drive finds any persisted actions in the log and gates them like every other action."""
+    may already have persisted actions: the engine records a ``decision_unobserved`` pause (when
+    it still can) and ends the drive; the next drive finds any persisted actions in the log and
+    gates them like every other action."""
 
 
 class AdmissionRefused(Exception):
@@ -62,7 +77,8 @@ class AdmissionRefused(Exception):
 
 
 class LeaseLost(Exception):
-    """This worker no longer owns the execution attempt. The drive ends with no further write."""
+    """This worker no longer owns the execution attempt. The objective drive checks the lease
+    before every store write and host call, so after this the drive writes nothing more."""
 
 
 @dataclass(frozen=True)
@@ -134,10 +150,14 @@ class Usage:
 @dataclass(frozen=True)
 class FinishVerdict:
     """The host's verification of a finish request. Not accepted: the loop continues (the host
-    may have appended verification actions, or the decider sees why on its next turn)."""
+    may have appended verification actions, or the decider sees why on its next turn); after
+    :data:`MAX_REJECTED_FINISHES` rejections in a row the run pauses with ``finish_rejected``."""
 
     accepted: bool
     reason: str = ""
+
+
+MAX_REJECTED_FINISHES: Final = 3
 
 
 @dataclass(frozen=True)
@@ -161,8 +181,8 @@ class Decision[StepT]:
 
     ``act`` carries the proposed actions, already persisted by the host as ``pending`` step rows
     in execution order; ``finish`` asks the host to verify and complete; ``blocked`` pauses the
-    run with ``reason`` for a member. ``independent`` marks a batch whose actions could run in
-    parallel: recorded, but this release still runs every batch one action at a time.
+    run for a member. ``independent`` marks a batch whose actions could run in parallel: it is
+    recorded, but this release runs every batch one action at a time.
     """
 
     kind: str
@@ -183,10 +203,13 @@ class ObjectiveHost[RunT, StepT](Protocol):
     """The host seams an objective drive needs beyond the :class:`~slimx_agent.store.RunStore`.
 
     ``mandate`` is read fresh at every decision and action boundary, so a member's revision
-    applies at the next boundary. ``admit`` binds an automatic verdict (the host issues its
-    receipt there) and may refuse with :class:`AdmissionRefused`. ``retry`` puts a replay-safe
-    action back to ``pending`` under a new retry generation and returns the fresh row.
-    ``check_lease`` raises :class:`LeaseLost` when this worker no longer owns the attempt.
+    applies at the next boundary. ``resolve_claims`` returns what an indirect write (a descriptor
+    with ``host_claims``) would change, or ``None`` when it cannot tell (the action then asks).
+    ``admit`` binds an automatic verdict, whose mandate and action digests the host must check
+    against its current state; it may refuse with :class:`AdmissionRefused`. ``retry`` puts a
+    replay-safe action back to ``pending`` under a new retry generation and returns the fresh
+    row. ``check_lease`` raises :class:`LeaseLost` when this worker no longer owns the attempt;
+    the engine calls it before every store write and host call of an objective drive.
     """
 
     def mandate(self, run: RunT, /) -> Mandate: ...
@@ -203,6 +226,8 @@ class ObjectiveHost[RunT, StepT](Protocol):
 
     def verify_finish(self, run: RunT, decision: Decision[StepT], /) -> FinishVerdict: ...
 
+    def resolve_claims(self, run: RunT, step: StepT, /) -> ResourceClaims | None: ...
+
     def admit(self, run: RunT, step: StepT, verdict: Verdict, /) -> None: ...
 
     def observe(self, run: RunT, step: StepT, observation: Observation, /) -> None: ...
@@ -210,15 +235,3 @@ class ObjectiveHost[RunT, StepT](Protocol):
     def retry(self, run: RunT, step: StepT, /) -> StepT: ...
 
     def check_lease(self) -> None: ...
-
-
-def action_digest(step_type: str, arguments: Mapping[str, Any] | None) -> str:
-    """A stable digest of one proposed action, used to detect an identical repeat. It is not the
-    host's exact-action receipt digest and authorizes nothing."""
-    canonical = json.dumps(
-        {"type": step_type, "arguments": arguments or {}},
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()

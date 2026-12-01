@@ -73,10 +73,11 @@ def _message(value: object, default: str) -> str:
 
 
 def build_remote_registry(step_types: Iterable[str] | None = None) -> RemoteRegistry:
-    """A registry whose every handler invokes the step on the host. Defaults to the full
-    contract vocabulary; an unknown type in stored data still resolves to ``None`` and fails
-    the step honestly, exactly like the in-process registry."""
+    """A registry whose every handler invokes the step on the host. Defaults to every built-in
+    action (a plan run hides the objective-only ones itself); an unknown type in stored data
+    still resolves to ``None`` and fails the step honestly, exactly like the in-process
+    registry."""
     registry: RemoteRegistry = ToolRegistry()
-    for step_type in contracts.ALLOWED_STEP_TYPES if step_types is None else step_types:
+    for step_type in contracts.ACTION_TYPES if step_types is None else step_types:
         registry.register(step_type, _remote_handler)
     return registry

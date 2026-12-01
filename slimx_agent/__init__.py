@@ -59,6 +59,7 @@ from slimx_agent.objective import (
     ObjectiveHost,
     Observation,
     ProgressSignature,
+    ProtocolMismatch,
     UntrustedText,
     Usage,
 )
@@ -109,6 +110,7 @@ __all__ = [
     "Observation",
     "ProfileView",
     "ProgressSignature",
+    "ProtocolMismatch",
     "ResourceClaims",
     "ResourceScope",
     "RunProfile",

@@ -6,14 +6,24 @@ scope (sandbox, writable file globs, protected paths, allowed commands, off-mach
 destinations), the pre-approved per-use reads, and typed budgets. Guidance never changes it; a
 change is a revision the host records under a member's decision.
 
-The **policy** gives every proposed action exactly one verdict:
+The run's stored ``approval_policy`` caps it: the **effective** automatic level is the lower of
+the mandate's and the policy's (:meth:`Mandate.effective`), so an ``every_action`` run is never
+admitted automatically, whatever its mandate says.
 
-- ``refuse`` — the arguments are invalid, or a required grant is missing (approval can never
-  supply a grant);
-- ``ask`` — park the exact action for a member: L3 or above (always), a per-use read without
-  consent, a write outside the scope or to a protected path, a command or destination outside
-  the scope, a level above the automatic level, or a review mark the mandate honors;
+The **policy** gives every proposed action exactly one verdict, checked in this order:
+
+- ``refuse`` — a required grant is missing from the run or the mandate (approval never supplies
+  one), or the arguments are invalid for an action that claims nothing;
+- ``ask`` — park the exact action for a member: L3 or above (always); claims that cannot be
+  established (arguments absent or invalid, a required kind of claim missing, an indirect write
+  the host could not resolve, a derived level above the declared one); a write outside the scope
+  or to a protected path; a claimed command or destination outside the scope; a per-use read
+  without consent at its derived level; no automatic level; a level above the effective
+  automatic level; a review mark the effective mandate honors;
 - ``auto`` — everything else: admitted under the member's recorded delegated authority.
+
+Every verdict carries the effective mandate's digest and the action's digest, so a host can bind
+its receipt to both and refuse a race between reading the mandate and admitting.
 
 :func:`level_gate` is the one predicate behind both this policy and the plan-mode tiers in
 :mod:`slimx_agent.policies`. Dependency rule: the standard library and this package only.
@@ -25,7 +35,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 from slimx_agent.actions import (
@@ -34,6 +44,7 @@ from slimx_agent.actions import (
     EffectLevel,
     Idempotency,
     ResourceClaims,
+    action_digest,
     command_allowed,
     normalized_path,
     path_matches,
@@ -49,6 +60,7 @@ REASON_ADMITTED: Final = "admitted"
 REASON_INVALID_ARGUMENTS: Final = "invalid_arguments"
 REASON_GRANT_MISSING: Final = "grant_missing"
 REASON_HARD_GATE: Final = "hard_gate"
+REASON_CLAIMS_UNESTABLISHED: Final = "claims_unestablished"
 REASON_CONSENT_REQUIRED: Final = "consent_required"
 REASON_OUT_OF_SCOPE: Final = "out_of_scope"
 REASON_PROTECTED_PATH: Final = "protected_path"
@@ -63,7 +75,8 @@ REASON_HOST_REFUSED: Final = "host_refused"
 _REASON_TEXT: dict[str, str] = {
     REASON_ADMITTED: "Inside this run's mandate — admitted under the member's delegated authority.",
     REASON_INVALID_ARGUMENTS: "The action's arguments do not match its declared shape.",
-    REASON_HARD_GATE: "External or unclassifiable effect — always asks a member.",
+    REASON_HARD_GATE: "A shared, external or unclassifiable effect — always asks a member.",
+    REASON_CLAIMS_UNESTABLISHED: "What this action would change could not be established — asks.",
     REASON_CONSENT_REQUIRED: "Leaves this machine — asks a member unless pre-approved.",
     REASON_OUT_OF_SCOPE: "Writes outside the files this run may change — asks a member.",
     REASON_PROTECTED_PATH: "Changes a protected file such as a check — asks a member.",
@@ -78,6 +91,24 @@ _REASON_TEXT: dict[str, str] = {
 
 MAX_AUTOMATIC_LEVEL: Final = EffectLevel.L2
 
+# The highest effect level each stored approval policy admits automatically (``None``: none) and
+# whether it honors a planner's per-step review mark. Unknown policy strings behave like
+# ``manual``; in objective mode a missing (legacy) policy also behaves like ``manual``.
+POLICY_AUTO_LEVEL: Mapping[str, EffectLevel | None] = {
+    "manual": EffectLevel.L0,
+    "review_checkpoints": EffectLevel.L0,
+    "auto_complete": EffectLevel.L2,
+    "every_action": None,
+}
+_HONORS_REVIEW_MARKS: frozenset[str] = frozenset({"manual", "review_checkpoints", "every_action"})
+
+
+def policy_auto_level(policy: str | None) -> tuple[EffectLevel | None, bool]:
+    """``(automatic level, honors review marks)`` for a stored policy (unknown → ``manual``)."""
+    if policy is not None and policy in POLICY_AUTO_LEVEL:
+        return POLICY_AUTO_LEVEL[policy], policy in _HONORS_REVIEW_MARKS
+    return POLICY_AUTO_LEVEL["manual"], True
+
 
 class MandateInvalid(ValueError):
     """A mandate value is malformed; an objective run never drives under it."""
@@ -87,12 +118,12 @@ class MandateInvalid(ValueError):
 class ResourceScope:
     """Where a mandate's automatic authority reaches.
 
-    ``sandbox`` is the host's identity for the run's working copy (the host checks it; the
-    engine carries it in the digest). ``file_globs`` are the sandbox-relative paths writes may
-    touch (``*`` and ``**`` both cross ``/``). ``protected_paths`` always ask, even inside the
-    globs (checks, tests, their configuration). ``allowed_commands`` are argv prefixes, or
-    ``"*"`` for any command in the host's attested isolated runner. ``destinations`` are the
-    off-machine destinations admitted without asking.
+    ``sandbox`` is the host's identity for the run's working copy (the host checks it; the engine
+    carries it in the digest). ``file_globs`` are the sandbox-relative paths writes may touch
+    (``*`` and ``**`` both cross ``/``). ``protected_paths`` always ask, even inside the globs
+    (checks, tests, their configuration). ``allowed_commands`` are argv prefixes, or ``"*"`` for
+    any command in the host's attested isolated runner. ``destinations`` are the off-machine
+    destinations admitted without asking.
     """
 
     sandbox: str | None = None
@@ -101,10 +132,19 @@ class ResourceScope:
     allowed_commands: tuple[str, ...] = ()
     destinations: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        sandbox: object = self.sandbox
+        if sandbox is not None and not isinstance(sandbox, str):
+            raise MandateInvalid("mandate scope sandbox must be a string or null")
+        for name in ("file_globs", "protected_paths", "allowed_commands", "destinations"):
+            object.__setattr__(self, name, _names(getattr(self, name), f"scope {name}"))
+
 
 @dataclass(frozen=True)
 class Budgets:
-    """Typed objective-run limits (AGENT-LIMIT). ``None`` means unbounded.
+    """Typed objective-run limits (AGENT-LIMIT). ``None`` means no mandate limit; the engine's
+    own per-drive ceilings (``engine.ENGINE_MAX_ACTIONS_PER_DRIVE`` and
+    ``engine.ENGINE_MAX_DECISIONS_PER_DRIVE``) still apply.
 
     ``max_actions`` counts executed actions (completed or failed; honest skips are free);
     ``max_wall_seconds`` bounds one drive; ``max_decisions`` counts decider turns;
@@ -119,13 +159,35 @@ class Budgets:
     max_cost: float | None = None
     no_progress_limit: int = 2
 
+    def __post_init__(self) -> None:
+        for name in ("max_actions", "max_decisions", "max_wall_seconds", "max_tokens"):
+            value: object = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 1
+            ):
+                raise MandateInvalid(f"mandate budget {name} must be a positive integer or null")
+        cost: object = self.max_cost
+        if cost is not None:
+            if (
+                isinstance(cost, bool)
+                or not isinstance(cost, int | float)
+                or not math.isfinite(cost)
+                or cost < 0
+            ):
+                raise MandateInvalid("mandate budget max_cost must be a finite non-negative number")
+            object.__setattr__(self, "max_cost", float(cost))
+        limit: object = self.no_progress_limit
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise MandateInvalid("mandate budget no_progress_limit must be a positive integer")
+
 
 DEFAULT_BUDGETS: Final = Budgets()
 
 
 @dataclass(frozen=True)
 class Mandate:
-    """What a member authorized an objective run to do. See the module docstring."""
+    """What a member authorized an objective run to do. See the module docstring. Validated at
+    construction exactly like :meth:`from_wire`."""
 
     brief_digest: str
     actor: str
@@ -135,6 +197,28 @@ class Mandate:
     budgets: Budgets = DEFAULT_BUDGETS
     consented: frozenset[str] = frozenset()
     honor_review_marks: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("brief_digest", "actor"):
+            text: object = getattr(self, name)
+            if not isinstance(text, str) or not text.strip():
+                raise MandateInvalid(f"mandate {name} must be a non-empty string")
+        level: object = self.auto_level
+        if level is not None and (
+            not isinstance(level, EffectLevel) or level > MAX_AUTOMATIC_LEVEL
+        ):
+            raise MandateInvalid("mandate auto_level must be L0, L1, L2 or None")
+        object.__setattr__(self, "grants", frozenset(_names(self.grants, "grants")))
+        object.__setattr__(self, "consented", frozenset(_names(self.consented, "consented")))
+        scope: object = self.scope
+        budgets: object = self.budgets
+        marks: object = self.honor_review_marks
+        if not isinstance(scope, ResourceScope):
+            raise MandateInvalid("mandate scope must be a ResourceScope")
+        if not isinstance(budgets, Budgets):
+            raise MandateInvalid("mandate budgets must be Budgets")
+        if not isinstance(marks, bool):
+            raise MandateInvalid("mandate honor_review_marks must be a boolean")
 
     def authority(self) -> dict[str, Any]:
         """The authority fields in canonical form. Budgets are limits, not authority: raising
@@ -159,6 +243,20 @@ class Mandate:
         """``sha256:<hex>`` of the canonical authority: the identity a member's decision binds."""
         canonical = json.dumps(self.authority(), sort_keys=True, separators=(",", ":"))
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def effective(self, policy: str | None) -> Mandate:
+        """This mandate capped by the run's stored approval policy: the lower automatic level of
+        the two, and review marks honored when either honors them. A legacy (``None``) or
+        unknown policy caps like ``manual``."""
+        policy_level, policy_marks = policy_auto_level(policy)
+        level = (
+            None
+            if self.auto_level is None or policy_level is None
+            else min(self.auto_level, policy_level)
+        )
+        return replace(
+            self, auto_level=level, honor_review_marks=self.honor_review_marks or policy_marks
+        )
 
     def to_wire(self) -> dict[str, Any]:
         budgets = self.budgets
@@ -189,36 +287,22 @@ class Mandate:
         _known(scope, "mandate scope", _SCOPE_FIELDS)
         budgets = _object(body.get("budgets", {}), "mandate budgets")
         _known(budgets, "mandate budgets", _BUDGET_FIELDS)
-        honor = body.get("honor_review_marks", False)
-        if not isinstance(honor, bool):
-            raise MandateInvalid("mandate honor_review_marks must be a boolean")
-        sandbox = scope.get("sandbox")
-        if sandbox is not None and not isinstance(sandbox, str):
-            raise MandateInvalid("mandate scope sandbox must be a string or null")
+        limits: dict[str, Any] = {key: budgets[key] for key in _BUDGET_FIELDS if key in budgets}
         return cls(
             brief_digest=_text(body.get("brief_digest"), "brief_digest"),
             actor=_text(body.get("actor"), "actor"),
             auto_level=None if level is None else EffectLevel(level),
             grants=frozenset(_texts(body.get("grants", []), "grants")),
             scope=ResourceScope(
-                sandbox=sandbox,
+                sandbox=_optional_text(scope.get("sandbox"), "scope sandbox"),
                 file_globs=tuple(_texts(scope.get("file_globs", ["**"]), "file_globs")),
                 protected_paths=tuple(_texts(scope.get("protected_paths", []), "protected")),
                 allowed_commands=tuple(_texts(scope.get("allowed_commands", []), "commands")),
                 destinations=tuple(_texts(scope.get("destinations", []), "destinations")),
             ),
-            budgets=Budgets(
-                max_actions=_limit(budgets, "max_actions", DEFAULT_BUDGETS.max_actions),
-                max_decisions=_limit(budgets, "max_decisions", DEFAULT_BUDGETS.max_decisions),
-                max_wall_seconds=_limit(
-                    budgets, "max_wall_seconds", DEFAULT_BUDGETS.max_wall_seconds
-                ),
-                max_tokens=_limit(budgets, "max_tokens", DEFAULT_BUDGETS.max_tokens),
-                max_cost=_cost(budgets.get("max_cost")),
-                no_progress_limit=_no_progress_limit(budgets.get("no_progress_limit", 2)),
-            ),
+            budgets=Budgets(**limits),
             consented=frozenset(_texts(body.get("consented", []), "consented")),
-            honor_review_marks=honor,
+            honor_review_marks=_boolean(body.get("honor_review_marks", False)),
         )
 
     def write_verdict(self, paths: Iterable[str]) -> str | None:
@@ -256,13 +340,15 @@ _BUDGET_FIELDS = frozenset(
 
 @dataclass(frozen=True)
 class Verdict:
-    """The policy's answer for one action under one mandate."""
+    """The policy's answer for one action under one (effective) mandate."""
 
     decision: str
     reason_code: str
     level: EffectLevel
     idempotency: Idempotency
     effect_class: str = ""
+    mandate_digest: str = ""
+    action_digest: str = ""
 
     @property
     def reason(self) -> str:
@@ -285,8 +371,9 @@ def level_gate(
     """The reason code an action must stop for a member, or ``None`` when it is admitted.
 
     The single effect-level predicate: L3 and above always stop; a per-use read stops without
-    consent; with no automatic level everything stops; above the automatic level stops; a
-    review mark stops. Scope and grants are checked before it by :func:`evaluate`.
+    consent; with no automatic level everything stops; above the automatic level (never above
+    L2) stops; a review mark stops. Grants, claims and scope are checked before it by
+    :func:`evaluate`.
     """
     if level >= EffectLevel.L3:
         return REASON_HARD_GATE
@@ -308,33 +395,58 @@ def evaluate(
     *,
     run_grants: Iterable[str],
     review_mark: bool = False,
+    resolved_claims: ResourceClaims | None = None,
 ) -> Verdict:
-    """The verdict for one proposed action. ``run_grants`` are the run's own grants: a grant
-    counts only when both the run and the mandate hold it."""
-    if arguments is not None:
-        problem = descriptor.check_arguments(dict(arguments))
-        if problem is not None:
-            ceiling = descriptor.profile(None)
-            return Verdict(REFUSE, REASON_INVALID_ARGUMENTS, ceiling.level, ceiling.idempotency)
-    profile = descriptor.profile(arguments)
+    """The verdict for one proposed action under an (already effective) mandate.
+
+    ``run_grants`` are the run's own grants: a grant counts only when both the run and the
+    mandate hold it. ``resolved_claims`` are the host's claims for an indirect write
+    (``descriptor.host_claims``); ``None`` leaves them unestablished."""
+    mandate_digest = mandate.digest()
+    digest = action_digest(descriptor.name, arguments)
+    valid = arguments is None or descriptor.check_arguments(dict(arguments)) is None
+    profile = descriptor.profile(arguments if valid else None)
 
     def verdict(decision: str, code: str) -> Verdict:
-        return Verdict(decision, code, profile.level, profile.idempotency, profile.effect_class)
+        return Verdict(
+            decision,
+            code,
+            profile.level,
+            profile.idempotency,
+            profile.effect_class,
+            mandate_digest,
+            digest,
+        )
 
+    grants = set(run_grants)
     if descriptor.grant is not None and (
-        descriptor.grant not in set(run_grants) or descriptor.grant not in mandate.grants
+        descriptor.grant not in grants or descriptor.grant not in mandate.grants
     ):
         return verdict(REFUSE, REASON_GRANT_MISSING)
+    if not valid and not descriptor.declares_claims:
+        return verdict(REFUSE, REASON_INVALID_ARGUMENTS)
     if profile.level >= EffectLevel.L3:
         return verdict(ASK, REASON_HARD_GATE)
-    scope_code = _scope_reason(profile.claims, arguments, mandate.scope)
+    claims, established = profile.claims, profile.established
+    if descriptor.host_claims:
+        claims = resolved_claims if resolved_claims is not None else ResourceClaims()
+        established = resolved_claims is not None and not resolved_claims.lacks(
+            descriptor.claim_kinds
+        )
+    if descriptor.declares_claims and not (valid and arguments is not None and established):
+        return verdict(ASK, REASON_CLAIMS_UNESTABLISHED)
+    scope_code = _scope_reason(claims, mandate.scope)
     if scope_code is not None:
         return verdict(ASK, scope_code)
     code = level_gate(
         profile.level,
         auto_level=mandate.auto_level,
         per_use_consent=descriptor.per_use_consent,
-        consented=descriptor.preapprovable and descriptor.name in mandate.consented,
+        consented=(
+            descriptor.preapprovable
+            and profile.level == EffectLevel.L1
+            and descriptor.name in mandate.consented
+        ),
         review_mark=review_mark and mandate.honor_review_marks,
     )
     if code is not None:
@@ -342,13 +454,11 @@ def evaluate(
     return verdict(AUTO, REASON_ADMITTED)
 
 
-def _scope_reason(
-    claims: ResourceClaims, arguments: ArgumentMap | None, scope: ResourceScope
-) -> str | None:
+def _scope_reason(claims: ResourceClaims, scope: ResourceScope) -> str | None:
     reason = _write_reason(claims.writes, scope)
     if reason is not None:
         return reason
-    if claims.commands and not command_allowed(arguments or {}, scope.allowed_commands):
+    if any(not command_allowed(command, scope.allowed_commands) for command in claims.commands):
         return REASON_COMMAND_NOT_IN_SCOPE
     if any(destination not in scope.destinations for destination in claims.destinations):
         return REASON_DESTINATION_NOT_IN_SCOPE
@@ -370,6 +480,15 @@ def _write_reason(paths: tuple[str, ...], scope: ResourceScope) -> str | None:
 # --------------------------------------------------------------------------- strict parsing
 
 
+def _names(value: object, what: str) -> tuple[str, ...]:
+    """A collection of names as a tuple; a bare string or a non-string member is refused."""
+    if isinstance(value, str) or not isinstance(value, (list, tuple, set, frozenset)):
+        raise MandateInvalid(f"mandate {what} must be a collection of names")
+    if not all(isinstance(item, str) for item in value):
+        raise MandateInvalid(f"mandate {what} must hold only strings")
+    return tuple(value)
+
+
 def _object(value: object, what: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise MandateInvalid(f"{what} must be an object")
@@ -388,37 +507,19 @@ def _text(value: object, what: str) -> str:
     return value
 
 
+def _optional_text(value: object, what: str) -> str | None:
+    if value is None or isinstance(value, str):
+        return value
+    raise MandateInvalid(f"mandate {what} must be a string or null")
+
+
+def _boolean(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise MandateInvalid("mandate honor_review_marks must be a boolean")
+    return value
+
+
 def _texts(value: object, what: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise MandateInvalid(f"mandate {what} must be an array of strings")
     return list(value)
-
-
-def _limit(body: Mapping[str, object], key: str, default: int | None) -> int | None:
-    if key not in body:
-        return default
-    value = body[key]
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise MandateInvalid(f"mandate budget {key} must be a positive integer or null")
-    return value
-
-
-def _cost(value: object) -> float | None:
-    if value is None:
-        return None
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value < 0
-    ):
-        raise MandateInvalid("mandate budget max_cost must be a finite non-negative number")
-    return float(value)
-
-
-def _no_progress_limit(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise MandateInvalid("mandate budget no_progress_limit must be a positive integer")
-    return value

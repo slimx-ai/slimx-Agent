@@ -1,25 +1,35 @@
 """Action descriptors: the declared capability of every tool the engine may dispatch.
 
-A tool is dispatchable only through a complete :class:`ActionDescriptor` registered in an
-:class:`ActionCatalog` (plus a handler in the host's :class:`~slimx_agent.tools.ToolRegistry`).
-The descriptor states what the action does, in terms the policy can evaluate without trusting
-the model that proposed it:
+A tool is dispatchable in objective mode only through a complete :class:`ActionDescriptor`
+registered in an :class:`ActionCatalog` (plus a handler in the host's
+:class:`~slimx_agent.tools.ToolRegistry`). The descriptor states what the action does, in terms the
+policy can evaluate without trusting the model that proposed it:
 
-- the **effect level** on the governance ladder (fixed, or derived from the arguments);
+- the **effect level** on the governance ladder (fixed, or derived from the arguments, never
+  above the declared level);
 - the **grant** the run must hold (approval can never supply a missing grant);
 - the **idempotency class** that decides recovery after an unobserved outcome;
-- the **resources** it claims (files it writes, commands it runs, destinations it reaches);
-- a JSON-schema subset for its **arguments**, and a display **label** and approval **reason**.
+- the **resources** it claims (files it writes, commands it runs, destinations it reaches), from
+  its own arguments or, for an indirect write, from the host at admission;
+- a JSON-schema subset for its **arguments** (unsupported keywords are refused), and a display
+  **label**;
+- for the 0.21.0 plan vocabulary only, the **legacy plan tier** and the plan-mode approval
+  **reason**, carried explicitly so plan mode never moves when an effect level is corrected.
 
-The built-in descriptors that reproduce the 0.21.0 step vocabulary live in
-:mod:`slimx_agent.contracts`; this module holds the machinery only. Dependency rule: the
-standard library only, like the rest of the core.
+Fail closed: when a descriptor declares claims and they cannot be established (arguments absent
+or invalid, a required kind of claim missing, the host unable to resolve an indirect write), the
+action is out of scope and asks a member; it is never admitted automatically.
+
+The built-in descriptors live in :mod:`slimx_agent.contracts`; this module holds the machinery
+only. Dependency rule: the standard library only, like the rest of the core.
 """
 
 from __future__ import annotations
 
 import enum
 import fnmatch
+import hashlib
+import json
 import posixpath
 import re
 import shlex
@@ -31,32 +41,39 @@ from typing import Any, Final
 
 
 class EffectLevel(enum.IntEnum):
-    """The governance ladder an action's effect sits on.
+    """The governance ladder an action's real effect sits on (objective mode).
 
-    The built-in levels reproduce each 0.21.0 step type's reviewed gate exactly (see
-    ``contracts``): a few run-local additive records sit at L0 because 0.21.0 ran them without
-    review, and bounded NetOps auto-remediation keeps its host-fenced L2 gate. Reclassifying any
-    of them is a policy change for a later version, never a silent edit.
+    L0 contained: local reads and model reasoning whose records stay inside the run.
+    L1 reach: reads of configured or remote sources, public-web reads (per-use consent), model
+    fan-out, child-run planning, execution in the host's attested isolated runner.
+    L2 draft write: reversible writes to the run's own working copy and its artifacts.
+    L3 shared or prepared: changes other members and their runs see (notes, tags, tasks,
+    knowledge, evidence), an external prepare, or code the contract cannot classify.
+    L4 external commit: a change to an external system or device.
+    L5 autonomous repeated commit: never admitted automatically.
+
+    L3 and above always ask a member. A built-in's level may differ from its 0.21.0 plan tier;
+    the plan tier is carried separately (``ActionDescriptor.plan_tier``) so plan mode is
+    unchanged.
     """
 
-    L0 = 0  # contained: local reads, model reasoning, run-local additive records
-    L1 = 1  # reviewable reach: configured read-only infrastructure, public-web reads, model
-    #         fan-out, and contained execution in an attested isolated runner
-    L2 = 2  # draft write: reversible writes to the run's sandbox or the member's project
-    L3 = 3  # external prepare, or code the contract cannot classify
-    L4 = 4  # external commit
-    L5 = 5  # autonomous repeated commit: never admitted automatically
+    L0 = 0
+    L1 = 1
+    L2 = 2
+    L3 = 3
+    L4 = 4
+    L5 = 5
 
 
 class Idempotency(enum.StrEnum):
     """How an action may be recovered when its outcome was not observed.
 
     ``replay_safe``: re-running it has no effect beyond the first run (reads, model reasoning,
-    execution on an immutable snapshot); an objective-mode drive retries it once automatically,
-    under a new retry generation, with an explicit record. ``idempotency_keyed``: the host can
-    make a repeat harmless through its own key (for example a compare-and-swap write); the engine
-    still ends the drive and the host resolves it. ``manual``: anything with an external or
-    persistent effect; the drive ends and a member resolves it.
+    execution on an immutable snapshot); an objective-mode drive retries it once per action, under
+    a new retry generation, with an explicit record. ``idempotency_keyed``: the host can make a
+    repeat harmless through its own key (for example a compare-and-swap write); the engine still
+    ends the drive and the host resolves it. ``manual``: anything with an external or persistent
+    effect; the drive ends and a member resolves it.
     """
 
     REPLAY_SAFE = "replay_safe"
@@ -64,10 +81,11 @@ class Idempotency(enum.StrEnum):
     MANUAL = "manual"
 
 
-# Plan-mode review tiers, derived from a descriptor (never stored next to it).
+# Plan-mode review tiers (the 0.21.0 vocabulary), carried as a legacy descriptor field.
 AUTO_SAFE: Final = "auto_safe"
 REVIEW_RECOMMENDED: Final = "review_recommended"
 HARD_GATED: Final = "hard_gated"
+PLAN_TIERS: frozenset[str] = frozenset({AUTO_SAFE, REVIEW_RECOMMENDED, HARD_GATED})
 
 # Capability classes: informational UI vocabulary carried by every descriptor.
 READ: Final = "read"
@@ -80,6 +98,12 @@ CAPABILITY_CLASSES: frozenset[str] = frozenset(
     {READ, MODEL, EXTERNAL, WRITE, PERSISTENT, ORCHESTRATION}
 )
 
+# Kinds of resource claim a descriptor may require its arguments to yield.
+CLAIM_WRITES: Final = "writes"
+CLAIM_COMMANDS: Final = "commands"
+CLAIM_DESTINATIONS: Final = "destinations"
+CLAIM_KINDS: frozenset[str] = frozenset({CLAIM_WRITES, CLAIM_COMMANDS, CLAIM_DESTINATIONS})
+
 # Effect classes of the general ``run_command`` action (derived from its arguments).
 SANDBOX_COMPUTE: Final = "sandbox_compute"
 WORKING_COPY_WRITE: Final = "working_copy_write"
@@ -89,42 +113,53 @@ EGRESS: Final = "egress"
 # scope names it; nothing else implies it.
 PACKAGE_REGISTRIES: Final = "package_registries"
 
+# The longest wall time a command may request (the host runner may enforce less).
+MAX_COMMAND_WALL_SECONDS: Final = 1800
+
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+# Characters that make a command line a shell program rather than one argv.
+_SHELL_CHARS = frozenset(";&|<>()$`\\\n\r!{}*?[]~#'\"")
 
 
 class IncompleteDescriptor(ValueError):
     """A descriptor is missing a field the policy needs; it can never be registered."""
 
 
-class InvalidArguments(ValueError):
-    """An action's arguments do not match its descriptor; approval cannot repair them."""
-
-
 @dataclass(frozen=True)
 class ResourceClaims:
     """What an action reaches: sandbox-relative files it writes, command lines it executes, and
-    off-machine destinations it contacts. Reads are not claims: reading is L0 and scope governs
-    effects. ``writes`` may be empty for an action whose files are known only afterwards (a
-    command's file delta): the host checks those with :meth:`Mandate.write_verdict`."""
+    off-machine destinations it contacts. Reads are not claims: scope governs effects. A command
+    line is matched against the mandate as one argv when it holds no shell syntax, and as a
+    shell program otherwise (admitted only by ``"*"``)."""
 
     writes: tuple[str, ...] = ()
     commands: tuple[str, ...] = ()
     destinations: tuple[str, ...] = ()
 
+    def lacks(self, kinds: Iterable[str]) -> bool:
+        """Whether any of the required claim kinds is empty."""
+        return any(not getattr(self, kind) for kind in kinds)
+
 
 @dataclass(frozen=True)
 class ActionProfile:
-    """One action's evaluated effect: its level, recovery class, claims and effect class."""
+    """One action's evaluated effect: its level, recovery class, claims and effect class.
+
+    ``established`` is false when the claims could not be derived from visible, valid arguments;
+    such an action is out of scope until a member decides."""
 
     level: EffectLevel
     idempotency: Idempotency
     claims: ResourceClaims = field(default_factory=ResourceClaims)
     effect_class: str = ""
+    established: bool = True
 
 
 type ArgumentMap = Mapping[str, Any]
 # Derives an action's profile from its (already schema-checked) arguments. ``None`` means the
-# arguments are not visible; the function must then return its most restrictive profile.
+# arguments are not visible; the function must then return its most restrictive profile, with
+# ``established=False``, at exactly the descriptor's declared level.
 type ProfileFunction = Callable[[ArgumentMap | None], ActionProfile]
 
 
@@ -139,16 +174,32 @@ class ActionDescriptor:
     level: EffectLevel
     idempotency: Idempotency
     grant: str | None = None
-    # The sentence the approval gate shows. Required for every gated descriptor; an empty
-    # reason on an ungated one falls back to the tier's default text.
+    # Plan mode only (the 0.21.0 vocabulary): the legacy review tier and the approval sentence
+    # the plan gate shows. ``None`` means the action is not part of the plan vocabulary: a plan
+    # step of that type is an unrecognized type, exactly as in 0.21.0.
+    plan_tier: str | None = None
     reason: str = ""
-    # Every use needs a member's decision or an explicit pre-approval (only L1 reads qualify).
+    # Every use needs a member's decision or an explicit pre-approval (fixed L1 reads only).
     per_use_consent: bool = False
     arguments_schema: Mapping[str, Any] = field(default_factory=lambda: {"type": "object"})
     derive: ProfileFunction | None = None
     claims: Callable[[ArgumentMap], ResourceClaims] | None = None
+    # The claim kinds the arguments must yield (empty ones leave the claims unestablished).
+    claim_kinds: frozenset[str] = frozenset()
+    # An indirect write (for example applying a staged patch): its arguments cannot show what it
+    # writes, so the host resolves the claims at admission (``ObjectiveHost.resolve_claims``).
+    host_claims: bool = False
     # A rule the schema subset cannot express (for example "exactly one of argv or command").
     extra_check: Callable[[ArgumentMap], str | None] | None = None
+
+    @property
+    def declares_claims(self) -> bool:
+        """Whether the action reaches scoped resources, so its claims must be established."""
+        return self.claims is not None or self.derive is not None or self.host_claims
+
+    @property
+    def plan_vocabulary(self) -> bool:
+        return self.plan_tier is not None
 
     def check_arguments(self, arguments: object) -> str | None:
         """Why ``arguments`` do not match this descriptor, or ``None`` when they do."""
@@ -158,29 +209,31 @@ class ActionDescriptor:
         return problem
 
     def profile(self, arguments: ArgumentMap | None) -> ActionProfile:
-        """The effect of this action with these arguments (``None``: not visible)."""
-        if self.derive is not None:
-            return self.derive(arguments)
-        claims = (
-            self.claims(arguments)
-            if self.claims is not None and arguments is not None
-            else ResourceClaims()
-        )
-        return ActionProfile(self.level, self.idempotency, claims)
+        """The effect of this action with these (already checked) arguments.
 
-    def tier(self, arguments: ArgumentMap | None = None) -> str:
-        """The plan-mode review tier this action receives (derived, never stored)."""
-        profile = self.profile(arguments)
-        if profile.level >= EffectLevel.L3 or self.per_use_consent or profile.claims.destinations:
-            return HARD_GATED
-        if profile.level == EffectLevel.L0:
-            return AUTO_SAFE
-        return REVIEW_RECOMMENDED
+        ``None`` means not visible: a claims-declaring action is then unestablished. A derived
+        level above the declared level is a descriptor fault and is reported unestablished at the
+        declared level."""
+        if self.derive is not None:
+            derived = self.derive(arguments)
+            if derived.level > self.level:
+                return ActionProfile(self.level, Idempotency.MANUAL, established=False)
+            return derived
+        if self.host_claims:
+            return ActionProfile(self.level, self.idempotency, established=False)
+        if self.claims is None:
+            return ActionProfile(self.level, self.idempotency)
+        if arguments is None:
+            return ActionProfile(self.level, self.idempotency, established=False)
+        claims = self.claims(arguments)
+        return ActionProfile(
+            self.level, self.idempotency, claims, established=not claims.lacks(self.claim_kinds)
+        )
 
     @property
     def preapprovable(self) -> bool:
-        """Whether a member may pre-approve every use for one run: L1 per-use reads only."""
-        return self.per_use_consent and self.level == EffectLevel.L1
+        """Whether a member may pre-approve every use for one run: fixed L1 per-use reads."""
+        return self.per_use_consent and self.level == EffectLevel.L1 and self.derive is None
 
 
 class ActionCatalog:
@@ -221,6 +274,11 @@ class ActionCatalog:
     def descriptors(self) -> tuple[ActionDescriptor, ...]:
         return tuple(self._descriptors.values())
 
+    @property
+    def plan_names(self) -> tuple[str, ...]:
+        """The plan vocabulary: descriptors that carry a legacy plan tier."""
+        return tuple(d.name for d in self._descriptors.values() if d.plan_vocabulary)
+
     def family(self, family: str) -> tuple[str, ...]:
         """The names in one family, in registration order."""
         return tuple(d.name for d in self._descriptors.values() if d.family == family)
@@ -238,21 +296,39 @@ def _incompleteness(descriptor: ActionDescriptor, grants: frozenset[str]) -> str
     # Read as plain objects: a host can construct a descriptor without a type checker.
     level: object = descriptor.level
     idempotency: object = descriptor.idempotency
+    plan_tier: object = descriptor.plan_tier
     if not isinstance(level, EffectLevel):
         return "the effect level must be an EffectLevel"
     if not isinstance(idempotency, Idempotency):
         return "the idempotency class must be an Idempotency"
     if descriptor.grant is not None and descriptor.grant not in grants:
         return f"the grant {descriptor.grant!r} is not part of the grant vocabulary"
-    if descriptor.per_use_consent and level != EffectLevel.L1:
-        return "per-use consent applies to L1 reads only; L3 and above always ask"
+    if plan_tier is not None and plan_tier not in PLAN_TIERS:
+        return "the plan tier must be auto_safe, review_recommended, hard_gated or None"
+    if descriptor.per_use_consent and (level != EffectLevel.L1 or descriptor.derive is not None):
+        return "per-use consent applies to fixed L1 reads only; L3 and above always ask"
+    if (
+        not isinstance(descriptor.claim_kinds, frozenset)
+        or not descriptor.claim_kinds <= CLAIM_KINDS
+    ):
+        return "claim kinds must be a frozenset of writes, commands and destinations"
+    sources = [descriptor.claims is not None, descriptor.derive is not None, descriptor.host_claims]
+    if sum(sources) > 1:
+        return "declare one source of claims: an extractor, a profile function or the host"
+    if descriptor.claim_kinds and not descriptor.declares_claims:
+        return "required claim kinds need a source of claims"
     schema = descriptor.arguments_schema
     if not isinstance(schema, Mapping) or schema.get("type") != "object":
         return "the arguments schema must describe a JSON object"
-    if descriptor.derive is not None and descriptor.claims is not None:
-        return "declare either a profile function or a claims extractor, not both"
-    if descriptor.tier() != AUTO_SAFE and not descriptor.reason.strip():
-        return "a gated action needs its own approval reason"
+    unsupported = unsupported_schema_keywords(schema)
+    if unsupported:
+        return f"the arguments schema uses unsupported keywords: {', '.join(unsupported)}"
+    if plan_tier in (REVIEW_RECOMMENDED, HARD_GATED) and not descriptor.reason.strip():
+        return "a gated plan action needs its own approval reason"
+    if descriptor.derive is not None:
+        ceiling = descriptor.derive(None)
+        if ceiling.level != level or ceiling.established:
+            return "a profile function must return the declared level, unestablished, for unseen arguments"
     return None
 
 
@@ -267,36 +343,99 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
     "number": (int, float),
     "null": (type(None),),
 }
+SUPPORTED_SCHEMA_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "enum",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "description",
+    }
+)
+
+
+def unsupported_schema_keywords(schema: Mapping[str, Any]) -> list[str]:
+    """Every keyword (or keyword shape) the subset does not enforce, anywhere in ``schema``."""
+    found: list[str] = []
+    for key, value in schema.items():
+        if key not in SUPPORTED_SCHEMA_KEYWORDS:
+            found.append(key)
+        elif key == "type" and (not isinstance(value, str) or value not in _JSON_TYPES):
+            found.append("type (must name one JSON type)")
+        elif key == "additionalProperties" and not isinstance(value, bool):
+            found.append("additionalProperties (must be a boolean)")
+        elif key == "properties":
+            if not isinstance(value, Mapping):
+                found.append("properties (must be an object)")
+            else:
+                for sub in value.values():
+                    found.extend(
+                        unsupported_schema_keywords(sub)
+                        if isinstance(sub, Mapping)
+                        else ["properties (each must be a schema)"]
+                    )
+        elif key == "items":
+            found.extend(
+                unsupported_schema_keywords(value)
+                if isinstance(value, Mapping)
+                else ["items (must be a schema)"]
+            )
+        elif key == "enum" and not isinstance(value, list):
+            found.append("enum (must be an array)")
+        elif key == "required" and not (
+            isinstance(value, list) and all(isinstance(item, str) for item in value)
+        ):
+            found.append("required (must be an array of names)")
+    return found
+
+
+def _same_json_value(left: object, right: object) -> bool:
+    """JSON equality that never confuses a boolean with a number."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left is right
+    return left == right
 
 
 def schema_error(schema: Mapping[str, Any], value: object, where: str) -> str | None:
-    """Check ``value`` against a small JSON-schema subset: ``type``, ``properties``,
-    ``required``, ``additionalProperties`` (boolean), ``items``, ``enum``, ``minItems``,
-    ``minLength`` and ``minimum``. Booleans never count as integers or numbers."""
+    """Check ``value`` against the supported JSON-schema subset (see
+    :data:`SUPPORTED_SCHEMA_KEYWORDS`). A schema using anything else is refused, never ignored.
+    Booleans never count as integers or numbers, nor match numeric enum values."""
+    unsupported = unsupported_schema_keywords(schema)
+    if unsupported:
+        return f"{where}: the schema uses unsupported keywords: {', '.join(unsupported)}"
     expected = schema.get("type")
     if isinstance(expected, str):
-        kinds = _JSON_TYPES.get(expected)
-        if kinds is None:
-            return f"{where}: the schema names an unknown type {expected!r}"
+        kinds = _JSON_TYPES[expected]
         if not isinstance(value, kinds) or (
             isinstance(value, bool) and expected in ("integer", "number")
         ):
             return f"{where} must be {expected}"
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(_same_json_value(value, item) for item in schema["enum"]):
         return f"{where} must be one of {list(schema['enum'])!r}"
-    if isinstance(value, str) and len(value) < int(schema.get("minLength", 0)):
-        return f"{where} is too short"
-    minimum = schema.get("minimum")
-    if (
-        minimum is not None
-        and isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and value < minimum
-    ):
-        return f"{where} must be at least {minimum}"
+    if isinstance(value, str):
+        if len(value) < int(schema.get("minLength", 0)):
+            return f"{where} is too short"
+        if "maxLength" in schema and len(value) > int(schema["maxLength"]):
+            return f"{where} is too long"
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        minimum, maximum = schema.get("minimum"), schema.get("maximum")
+        if minimum is not None and value < minimum:
+            return f"{where} must be at least {minimum}"
+        if maximum is not None and value > maximum:
+            return f"{where} must be at most {maximum}"
     if isinstance(value, list):
         if len(value) < int(schema.get("minItems", 0)):
             return f"{where} needs at least {schema['minItems']} items"
+        if "maxItems" in schema and len(value) > int(schema["maxItems"]):
+            return f"{where} allows at most {schema['maxItems']} items"
         items = schema.get("items")
         if isinstance(items, Mapping):
             for index, item in enumerate(value):
@@ -318,10 +457,22 @@ def schema_error(schema: Mapping[str, Any], value: object, where: str) -> str | 
     return None
 
 
+def action_digest(action_type: str, arguments: Mapping[str, Any] | None) -> str:
+    """A stable digest of one action (type and arguments). Binds asks and admissions to the exact
+    action and detects identical repeats; it is not the host's exact-action receipt digest."""
+    canonical = json.dumps(
+        {"type": action_type, "arguments": arguments if arguments is not None else None},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 # --------------------------------------------------------------------------- scope matching
 
 
-def normalized_path(path: str) -> str | None:
+def normalized_path(path: object) -> str | None:
     """A sandbox-relative POSIX path, or ``None`` when it is absolute, empty or escapes."""
     if not isinstance(path, str) or not path.strip() or "\x00" in path:
         return None
@@ -339,29 +490,24 @@ def path_matches(path: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
 
 
-def command_line(arguments: ArgumentMap) -> tuple[str, bool]:
-    """The displayed command and whether it is a shell line (``command``) or argv."""
-    argv = arguments.get("argv")
-    if isinstance(argv, list):
-        return shlex.join(str(part) for part in argv), False
-    return str(arguments.get("command") or ""), True
+def command_allowed(command: str, allowed: Sequence[str]) -> bool:
+    """Whether one claimed command line is inside the allowed command prefixes.
 
-
-def command_allowed(arguments: ArgumentMap, allowed: Sequence[str]) -> bool:
-    """Whether a command action is inside the allowed command prefixes.
-
-    ``"*"`` admits any command (the isolated runner, not the command list, is the boundary).
-    Otherwise an argv must start with the tokens of one allowed entry; a shell line is admitted
-    only by ``"*"``, because a shell can chain anything after an allowed prefix.
+    ``"*"`` admits any command (the host's attested isolated runner, not the list, is then the
+    boundary). Otherwise a line without shell syntax must start with the tokens of one allowed
+    entry; a line with shell syntax (``;``, ``&&``, pipes, substitutions, quotes, globs …) is a
+    shell program and only ``"*"`` admits it, because it can chain anything after a prefix.
     """
     if "*" in allowed:
         return True
-    argv = arguments.get("argv")
-    if not isinstance(argv, list) or not argv:
+    if not isinstance(command, str) or not command.strip() or _SHELL_CHARS & set(command):
         return False
-    tokens = [str(part) for part in argv]
+    tokens = command.split()
     for entry in allowed:
-        prefix = shlex.split(entry)
+        try:
+            prefix = shlex.split(entry)
+        except ValueError:
+            continue
         if prefix and tokens[: len(prefix)] == prefix:
             return True
     return False
@@ -383,14 +529,25 @@ def path_claims(arguments: ArgumentMap) -> ResourceClaims:
     return ResourceClaims(writes=tuple(found))
 
 
+def check_command_claims(arguments: ArgumentMap) -> ResourceClaims:
+    """``run_check``: one host-allowlisted check command line."""
+    command = arguments.get("command")
+    return ResourceClaims(commands=(command,) if isinstance(command, str) else ())
+
+
 RUN_COMMAND_SCHEMA: Mapping[str, Any] = {
     "type": "object",
     "properties": {
-        "argv": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
-        "command": {"type": "string", "minLength": 1},
-        "cwd": {"type": "string"},
+        "argv": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "minItems": 1,
+            "maxItems": 64,
+        },
+        "command": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "cwd": {"type": "string", "minLength": 1, "maxLength": 1024},
         "env": {"type": "object"},
-        "wall_seconds": {"type": "integer", "minimum": 1},
+        "wall_seconds": {"type": "integer", "minimum": 1, "maximum": MAX_COMMAND_WALL_SECONDS},
         "network": {"type": "string", "enum": ["none", "fetch"]},
         "apply": {"type": "boolean"},
     },
@@ -401,19 +558,22 @@ RUN_COMMAND_SCHEMA: Mapping[str, Any] = {
 def run_command_profile(arguments: ArgumentMap | None) -> ActionProfile:
     """``run_command``'s effect class, derived from its parameters.
 
-    ``sandbox_compute`` (offline, results discarded) is L1 and replay-safe: it runs on an
-    immutable snapshot. ``working_copy_write`` (offline, file delta applied) is L2.
-    ``egress`` (dependency fetch) also claims :data:`PACKAGE_REGISTRIES`, which only an explicit
-    mandate scope admits. Unseen arguments get the most restrictive profile.
+    ``sandbox_compute`` (offline, results only) is L1 and replay-safe: it runs on an immutable
+    snapshot. ``working_copy_write`` (offline, file delta applied) is L2; the host checks the
+    delta's paths with ``Mandate.write_verdict`` when it applies it. ``egress`` (dependency fetch)
+    also claims :data:`PACKAGE_REGISTRIES`, which only an explicit mandate scope admits. Unseen
+    arguments are the declared ceiling (L2), unestablished.
     """
     if arguments is None:
         return ActionProfile(
-            EffectLevel.L2,
-            Idempotency.MANUAL,
-            ResourceClaims(commands=("",), destinations=(PACKAGE_REGISTRIES,)),
-            EGRESS,
+            EffectLevel.L2, Idempotency.MANUAL, effect_class=EGRESS, established=False
         )
-    shown, _shell = command_line(arguments)
+    argv = arguments.get("argv")
+    shown = (
+        shlex.join(str(part) for part in argv)
+        if isinstance(argv, list)
+        else str(arguments.get("command") or "")
+    )
     fetch = arguments.get("network") == "fetch"
     apply = arguments.get("apply") is True
     level = EffectLevel.L2 if apply else EffectLevel.L1
@@ -425,11 +585,28 @@ def run_command_profile(arguments: ArgumentMap | None) -> ActionProfile:
         effect = SANDBOX_COMPUTE
     idempotency = Idempotency.REPLAY_SAFE if effect == SANDBOX_COMPUTE else Idempotency.MANUAL
     claims = ResourceClaims(commands=(shown,), destinations=(PACKAGE_REGISTRIES,) if fetch else ())
-    return ActionProfile(level, idempotency, claims, effect)
+    return ActionProfile(level, idempotency, claims, effect, established=bool(shown.strip()))
 
 
 def run_command_arguments_error(arguments: ArgumentMap) -> str | None:
-    """``run_command`` takes exactly one of ``argv`` or ``command``."""
+    """``run_command`` takes exactly one of ``argv`` or ``command``, a working directory inside
+    the sandbox, and an environment of plain string names and values (the host runner owns which
+    names it accepts)."""
     if ("argv" in arguments) == ("command" in arguments):
         return "arguments must name exactly one of argv or command"
+    parts = arguments.get("argv") or [arguments.get("command")]
+    if any("\x00" in str(part) for part in parts):
+        return "arguments must not contain NUL bytes"
+    cwd = arguments.get("cwd")
+    if cwd is not None and cwd != "." and normalized_path(cwd) is None:
+        return "arguments.cwd must be a path inside the sandbox"
+    env = arguments.get("env")
+    if env is not None and not all(
+        isinstance(key, str)
+        and _ENV_KEY.match(key)
+        and isinstance(value, str)
+        and "\x00" not in value
+        for key, value in env.items()
+    ):
+        return "arguments.env must map variable names to strings"
     return None

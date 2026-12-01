@@ -3,8 +3,9 @@
 * **Approval policy** (`classify_step` / `requires_stop`): whether a *permitted* step stops for a
   member. From 0.22.0 both are views of one effect-level predicate
   (:func:`slimx_agent.mandate.level_gate`): each stored ``approval_policy`` maps to the highest
-  automatically admitted effect level (:data:`POLICY_AUTO_LEVEL`), L3 and above always stop, and
-  a plan-mode step's tier is derived from its action descriptor, never stored beside it.
+  automatically admitted effect level (:data:`POLICY_AUTO_LEVEL`), and L3 and above always stop.
+  A plan step's tier is the descriptor's explicit legacy plan tier (the 0.21.0 answer), kept
+  apart from its effect level so plan mode never moves when an effect level is corrected.
 * **Tool policy** (`required_grant` / `permission_block_reason` / `normalize_grants`): whether a
   step is *permitted at all* for a run, based on its per-run grant list.
 
@@ -37,7 +38,7 @@ from slimx_agent.actions import (
     EffectLevel,
 )
 from slimx_agent.contracts import BUILTIN_ACTIONS, GRANTABLE_TOOLS
-from slimx_agent.mandate import level_gate
+from slimx_agent.mandate import POLICY_AUTO_LEVEL, level_gate, policy_auto_level
 from slimx_agent.store import RunView, StepView
 
 __all__ = [
@@ -74,27 +75,23 @@ _REASON_BY_TIER: dict[str, str] = {
     HARD_GATED: "Safety checkpoint — always requires approval, even in Auto-complete.",
 }
 
-# Derived read-only views of the built-in catalog (no second table exists).
-_TIER_BY_TYPE: Mapping[str, str] = {d.name: d.tier() for d in BUILTIN_ACTIONS.descriptors}
-_GRANT_BY_TYPE: Mapping[str, str] = {
-    d.name: d.grant for d in BUILTIN_ACTIONS.descriptors if d.grant is not None
+# The plan vocabulary: built-in descriptors that carry a legacy plan tier. Objective-only
+# actions (``run_command``) are not part of it, exactly as in 0.21.0.
+_PLAN: Mapping[str, ActionDescriptor] = {
+    d.name: d for d in BUILTIN_ACTIONS.descriptors if d.plan_tier is not None
 }
-CAPABILITY_BY_TYPE: Mapping[str, str] = {d.name: d.capability for d in BUILTIN_ACTIONS.descriptors}
-# Step types a member may pre-authorize for the rest of ONE run ("approve all web research"):
-# exactly the L1 per-use-consent reads. Writes, commits and plugins can never be pre-approved.
-PREAPPROVABLE_STEP_TYPES: frozenset[str] = frozenset(
-    d.name for d in BUILTIN_ACTIONS.descriptors if d.preapprovable
-)
 
-# The highest effect level each stored policy admits automatically (``None``: none), and whether
-# it honors a planner's per-step review mark. Unknown policy strings behave like ``manual``.
-POLICY_AUTO_LEVEL: Mapping[str, EffectLevel | None] = {
-    "manual": EffectLevel.L0,
-    "review_checkpoints": EffectLevel.L0,
-    "auto_complete": EffectLevel.L2,
-    "every_action": None,
+# Derived read-only views of the plan vocabulary (no second table exists).
+_TIER_BY_TYPE: Mapping[str, str] = {name: d.plan_tier or "" for name, d in _PLAN.items()}
+_GRANT_BY_TYPE: Mapping[str, str] = {
+    name: d.grant for name, d in _PLAN.items() if d.grant is not None
 }
-_HONORS_REVIEW_MARKS: frozenset[str] = frozenset({"manual", "review_checkpoints", "every_action"})
+CAPABILITY_BY_TYPE: Mapping[str, str] = {name: d.capability for name, d in _PLAN.items()}
+# Step types a member may pre-authorize for the rest of ONE run ("approve all web research"):
+# exactly the fixed L1 per-use-consent reads. Writes, commits and plugins can never be.
+PREAPPROVABLE_STEP_TYPES: frozenset[str] = frozenset(
+    name for name, d in _PLAN.items() if d.preapprovable
+)
 
 # A plan-mode tier's representative effect level for the shared predicate. A classification
 # outside the three tiers keeps its 0.21.0 meaning (only a review mark stops it).
@@ -105,13 +102,6 @@ _TIER_LEVEL: Mapping[str, EffectLevel] = {
 }
 
 
-def policy_auto_level(policy: str) -> tuple[EffectLevel | None, bool]:
-    """``(automatic level, honors review marks)`` for a stored policy (unknown → ``manual``)."""
-    if policy in POLICY_AUTO_LEVEL:
-        return POLICY_AUTO_LEVEL[policy], policy in _HONORS_REVIEW_MARKS
-    return POLICY_AUTO_LEVEL["manual"], True
-
-
 def step_arguments(step: object) -> Mapping[str, Any] | None:
     """A step's arguments when the host exposes them (``arguments``), else ``None``."""
     value = getattr(step, "arguments", None)
@@ -119,23 +109,17 @@ def step_arguments(step: object) -> Mapping[str, Any] | None:
 
 
 def classify_step(step: StepView) -> tuple[str, str]:
-    """Classify a step into a plan-mode tier with a plain-language reason (deterministic).
+    """Classify a plan step into its legacy tier with a plain-language reason (deterministic).
 
-    The tier derives from the descriptor's effect profile for the step's visible arguments; an
-    action whose level depends on unseen or invalid arguments receives its most restrictive
-    tier. A type outside the catalog is review-recommended (and cannot dispatch anyway)."""
-    descriptor = BUILTIN_ACTIONS.get(step.type)
-    if descriptor is None:
+    Plan mode reads the descriptor's explicit legacy plan tier and reason, never its effect level
+    or its arguments, so plan answers are those of 0.21.0. A type outside the plan vocabulary
+    (including an objective-only action) is review-recommended and cannot dispatch in plan
+    mode."""
+    descriptor = _PLAN.get(step.type)
+    if descriptor is None or descriptor.plan_tier is None:
         return REVIEW_RECOMMENDED, f"Unrecognized step type {step.type!r} — review before it runs."
-    tier = descriptor.tier(_valid_arguments(descriptor, step))
+    tier = descriptor.plan_tier
     return tier, descriptor.reason or _REASON_BY_TIER[tier]
-
-
-def _valid_arguments(descriptor: ActionDescriptor, step: object) -> Mapping[str, Any] | None:
-    arguments = step_arguments(step)
-    if arguments is None or descriptor.check_arguments(dict(arguments)) is not None:
-        return None
-    return arguments
 
 
 def requires_stop(
@@ -193,8 +177,9 @@ GRANT_LABELS: dict[str, str] = {
 
 
 def required_grant(step_type: str) -> str | None:
-    """The grant key ``step_type`` needs to run, or ``None`` when it needs no explicit grant."""
-    descriptor = BUILTIN_ACTIONS.get(step_type)
+    """The grant key a plan step of ``step_type`` needs, or ``None`` when it needs none (a type
+    outside the plan vocabulary needs none here and cannot dispatch in plan mode)."""
+    descriptor = _PLAN.get(step_type)
     return descriptor.grant if descriptor is not None else None
 
 

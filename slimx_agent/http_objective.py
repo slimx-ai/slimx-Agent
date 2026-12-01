@@ -4,13 +4,17 @@ The standalone service holds no model credentials and no database, so in objecti
 decider is the HOST's decider, reached through :meth:`HostClient.decide`, and every other
 objective seam is a host callback too. Every answer is parsed strictly at this trust boundary.
 
+- A host that answers the mandate callback with 404, 405 or 501 does not implement protocol 2:
+  :class:`~slimx_agent.objective.ProtocolMismatch`, raised before the drive writes anything.
 - A decision that is not observed — a transport failure, a host refusal, an answer outside the
-  wire shape — is :class:`~slimx_agent.objective.DecisionOutcomeUnknown`: the engine writes
-  nothing and ends the drive. The host may already have persisted the proposed actions; the next
-  drive finds them in the log and gates them like any other action.
+  wire shape — is :class:`~slimx_agent.objective.DecisionOutcomeUnknown`: the engine records a
+  ``decision_unobserved`` pause (when the host still answers) and ends the drive. The host may
+  already have persisted the proposed actions; the next drive finds them in the log and gates
+  them like any other action.
 - A host answer of ``{"kind": "failed"}`` is an honest :class:`DecisionFailed` (paused).
 - An admission refused with 409 or 403 is :class:`AdmissionRefused` (parked for a member); any
-  other admission failure propagates as a host error and ends the drive.
+  other admission failure propagates as a host error and ends the drive. The admission body
+  carries the verdict's mandate and action digests so the host can refuse a stale one.
 - ``observe`` is a no-op here: the host recorded the outcome when it answered ``invoke``.
   ``check_lease`` is a no-op too: every callback carries the attempt's lease headers and the
   host fences each one.
@@ -22,6 +26,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from slimx_agent.actions import ResourceClaims
 from slimx_agent.host_client import HostClient, HostError, HostProtocolError
 from slimx_agent.http_store import RunSnapshot, StepSnapshot
 from slimx_agent.mandate import Mandate, MandateInvalid, Verdict
@@ -36,6 +41,7 @@ from slimx_agent.objective import (
     Guidance,
     Observation,
     ProgressSignature,
+    ProtocolMismatch,
     Usage,
 )
 from slimx_agent.runtime import ProfileView
@@ -79,11 +85,31 @@ class RemoteObjectiveHost:
         self._client = client
 
     def mandate(self, run: RunSnapshot, /) -> Mandate:
-        data = self._client.get_mandate(run.id)
+        try:
+            data = self._client.get_mandate(run.id)
+        except HostError as exc:
+            if exc.status_code in (404, 405, 501):
+                raise ProtocolMismatch(
+                    "the host serves an objective run but does not implement the objective "
+                    f"protocol (protocol 2): {exc.detail}"
+                ) from exc
+            raise
         try:
             return Mandate.from_wire(data)
         except MandateInvalid as exc:
             raise HostProtocolError(f"the mandate is malformed ({exc})") from exc
+
+    def resolve_claims(self, run: RunSnapshot, step: StepSnapshot, /) -> ResourceClaims | None:
+        data = self._client.resolve_claims(run.id, step.id)
+        if data is None:
+            return None
+        claims: dict[str, tuple[str, ...]] = {}
+        for kind in ("writes", "commands", "destinations"):
+            value = data.get(kind, [])
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise HostProtocolError(f"claims field {kind!r} must be an array of strings")
+            claims[kind] = tuple(value)
+        return ResourceClaims(**claims)
 
     def pending_guidance(self, run: RunSnapshot, /) -> Sequence[Guidance]:
         items: list[Guidance] = []
@@ -146,6 +172,8 @@ class RemoteObjectiveHost:
                     "level": int(verdict.level),
                     "idempotency": str(verdict.idempotency),
                     "effect_class": verdict.effect_class,
+                    "mandate_digest": verdict.mandate_digest,
+                    "action_digest": verdict.action_digest,
                 },
             )
         except HostError as exc:

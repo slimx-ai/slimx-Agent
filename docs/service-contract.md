@@ -5,12 +5,18 @@ drives. The service owns the engine loop only. It has no database or provider cr
 drives the host's `/internal/agent-host/*` callback API for persistence, tool execution and, for
 objective runs, decisions.
 
-**Protocol versions.** Protocol 1 is the plan-mode callback set below, byte-for-byte as in
-0.21.0. Protocol 2 (0.22.0) adds the [objective-mode callbacks](#objective-mode-protocol-2),
-each sent with `X-SlimX-Agent-Protocol: 2`, and two optional snapshot fields (`drive_mode`,
-`arguments`). A host that implements only protocol 1 keeps working for plan runs: the service
-makes no protocol-2 call unless a run snapshot says `drive_mode: "objective"`. `/health` reports
-the service's `protocol`.
+**Protocol versions.** Protocol 1 is the plan-mode callback set below. Protocol 2 (0.22.0) adds
+the [objective-mode callbacks](#objective-mode-protocol-2) and two optional snapshot fields
+(`drive_mode`, `arguments`). From 0.22.0 **every** callback, plan-mode ones included, carries
+`X-SlimX-Agent-Protocol: 2`, and `/health` reports the service's `protocol`.
+
+- A host that implements only protocol 1 keeps working for plan runs: the service makes no
+  protocol-2 call unless a run snapshot says `drive_mode: "objective"`. Given an objective run,
+  the service's first protocol-2 callback (`/mandate`) answers 404, 405 or 501 and the drive fails
+  closed with `ProtocolMismatch` (409) before anything is written or dispatched.
+- **A host must serve an objective run only to callbacks that carry protocol 2.** An engine older
+  than 0.22.0 ignores `drive_mode` and would drive the run as a plan, without its mandate; a host
+  answers such a callback with a refusal (for example 409) instead of the run snapshot.
 
 ## Auth
 
@@ -65,9 +71,9 @@ with its own authoritative routing and re-resolves everything else from its reco
 | 404 | The host has no such run |
 | 409, other 4xx | The host refused a callback (for example a stale execution lease); its status and bounded detail are relayed |
 | 409 | From 0.21.0, also: a step an interrupted drive left `running` no longer holds its tool grant. The step is neither re-entered nor skipped, and no callback writes anything for it |
-| 409 | From 0.22.0, also: the run snapshot names an unknown `drive_mode` (nothing is written) |
+| 409 | From 0.22.0, also: the run snapshot names an unknown `drive_mode`, or the host serves an objective run without the objective callbacks (`ProtocolMismatch`); nothing is written |
 | 422 | Invalid body or run id, or missing/incomplete execution lease; no callback was made |
-| 502 | The host returned 5xx, a transport failure left no observed response, the host answered outside the wire shape, or a step outcome or decision was not observed |
+| 502 | The host returned 5xx, a transport failure left no observed response, the host answered outside the wire shape, or a step outcome was not observed |
 | 503 | `SLIMX_AGENT_HOST_URL` is not configured |
 
 Error details are bounded to 500 characters.
@@ -124,8 +130,10 @@ A **step snapshot** has these fields:
   or `skipped`. Anything else is a protocol error, and the step is never dispatched;
 - `title`: a string or null;
 - `requires_approval`: a boolean or null;
-- `arguments` (protocol 2): an object or null. The effect-level policy evaluates it; an action
-  whose level depends on its arguments receives its strictest level when they are absent.
+- `arguments` (protocol 2): an object or null — the action's arguments as the decider proposed
+  them, never a host's private step markers. The effect-level policy evaluates them. An action
+  that reaches scoped resources and has no visible or valid arguments cannot establish its claims,
+  so it is asked about, never admitted automatically.
 
 An **event** is an object with an integer `sequence`.
 
@@ -159,25 +167,32 @@ The service never replays a callback. A lost response to a mutating callback may
 been applied, and only the host can tell. A failed read ends the drive without side effects.
 The one engine-level retry is in objective mode: an action whose descriptor is `replay_safe` and
 whose outcome was not observed is put back to `pending` through the `retry` callback (the host
-opens a new retry generation) and dispatched once more, with `agent.action.retried` recorded.
+opens a new retry generation) and dispatched once more — once per action, counted across drives
+through `agent.action.retried`.
 
 ## Objective mode (protocol 2)
 
 A run whose snapshot says `drive_mode: "objective"` is driven by the host's own decider: the
 service holds no model credentials. Every callback below carries the lease headers and
-`X-SlimX-Agent-Protocol: 2`.
+`X-SlimX-Agent-Protocol: 2`. A drive reads `/mandate` before it writes anything.
 
 | Callback | Request | Response |
 | --- | --- | --- |
-| `GET /runs/{run}/mandate` | — | The run's mandate (below), read at every decision and action boundary |
+| `GET /runs/{run}/mandate` | — | The run's mandate (below), read before the drive writes and at every decision and action boundary; 404/405/501 means the host lacks protocol 2 |
 | `POST /runs/{run}/decide` | `{context, profile}` | A decision (below). The host persists proposed actions as `pending` steps before answering |
 | `GET /runs/{run}/guidance` | — | Array of `{id, text}` pending member guidance (text clipped to 4,000 characters) |
 | `POST /runs/{run}/guidance/applied` | `{guidance_ids, decision_id}` | Any 2xx; the host marks them applied |
 | `GET /runs/{run}/progress` | — | `{workspace_digest, failing_checks?: [string], phase?: string, evidence?: string}` |
 | `GET /runs/{run}/usage` | — | `{tokens: integer or null, cost: number or null}`; read only when a token or cost budget is set |
 | `POST /runs/{run}/finish` | `{decision_id}` | `{accepted: boolean, reason?: string}` |
-| `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else ends the drive |
+| `GET /runs/{run}/steps/{step}/claims` | — | For an indirect write (`apply_patch_sandbox`): `{writes?, commands?, destinations?}` (arrays of strings), or `null` when the host cannot tell — the action is then asked about |
+| `POST /runs/{run}/steps/{step}/admit` | `{verdict: {decision, reason_code, level, idempotency, effect_class, mandate_digest, action_digest}}` | Any 2xx admits; 403 or 409 refuses (the action parks for a member); anything else ends the drive. The host binds its receipt to both digests and refuses one that no longer matches its current mandate or action |
 | `POST /runs/{run}/steps/{step}/retry` | `{reason_code: "outcome_unknown"}` | The step snapshot, back to `pending` under a new retry generation |
+
+**Effective mandate.** The engine caps the host's mandate with the run's stored
+`approval_policy` (the lower automatic level; a null or unknown policy caps like `manual`).
+`mandate_digest` in the decision context, in asks and in admissions is the digest of that
+effective mandate (`Mandate.effective(policy).digest()`).
 
 **Decision context** sent to `/decide`: `iteration`, `mandate_digest`, `guidance_ids`,
 `signature` (the progress-signature digest), `unchanged_signatures`, `executed_actions`,
@@ -192,22 +207,27 @@ service holds no model credentials. Every callback below carries the lease heade
 | `blocked` | the run pauses with `reason_code: "decider_blocked"` for a member |
 | `failed` | the decider could not decide; the run pauses with `decider_failed` |
 
-Any other answer, a host error or a transport failure is an **unobserved decision**: the drive
-ends with no write (502). Proposed actions the host already persisted are found in the log on the
-next drive and gated like any other action. `independent: true` is recorded; batches still run
-one action at a time.
+Any other answer, a host error or a transport failure is an **unobserved decision**: no decision
+is recorded and the run pauses with `decision_unobserved` (when the host still accepts the
+pause). Proposed actions the host already persisted are found in the log on the next drive and
+gated like any other action. `independent: true` is recorded; batches still run one action at a
+time.
 
 **Mandate** shape (unknown fields at any level are a protocol error):
 `{brief_digest, actor, auto_level: 0|1|2|null, grants: [string],
 scope: {sandbox, file_globs, protected_paths, allowed_commands, destinations},
 budgets: {max_actions, max_decisions, max_wall_seconds, max_tokens, max_cost,
 no_progress_limit}, consented: [string], honor_review_marks}`. Omitted budgets default to 60
-actions and 1,800 seconds per drive; `null` clears a limit.
+actions and 1,800 seconds per drive; `null` clears a mandate limit, but the engine's own ceilings
+(100 decisions and 250 actions per drive) always apply.
 
 **Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
-`limit`), `no_progress`, `repeated_action`, `no_action`, `decider_blocked`, `decider_failed`. An
-action the mandate asks about parks at `awaiting_approval` with `agent.mandate.asked`; a refused
-one is skipped with `agent.mandate.refused`.
+`limit`), `engine_ceiling` (with `limit`), `no_progress`, `repeated_action`, `finish_rejected`,
+`no_action`, `decider_blocked`, `decider_failed`, `decider_error`, `decision_unobserved`. An
+action the mandate asks about parks at `awaiting_approval` with `agent.mandate.asked`, which
+records the mandate and action digests; a member's approval binds to them, and an approval or
+admission whose digests no longer match is evaluated again. A refused action is skipped with
+`agent.mandate.refused`.
 
 ## Command execution
 
@@ -215,8 +235,8 @@ This service executes no command. `run_check` and `run_command` are ordinary act
 supplies their handlers through an isolated runner it attests, and the mandate governs their
 effect class. The former `/internal/run-check` endpoint ran commands in a mutable directory on a
 shared workspace mount, beside the service's token, and could never bind a result to an exact
-snapshot; it was retired in 0.22.0. Starting the service with `SLIMX_AGENT_ENABLE_RUN_CHECK` set
-now fails with that explanation. Remove the flag and the workspace mount.
+snapshot; it was retired in 0.22.0. Starting the service while `SLIMX_AGENT_ENABLE_RUN_CHECK` is
+set to any value now fails with that explanation. Remove the variable and the workspace mount.
 
 ## Streaming
 

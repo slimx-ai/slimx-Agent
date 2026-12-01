@@ -26,21 +26,35 @@ Rules for coding agents and contributors working in this repository.
 ## Invariants
 
 - **Nothing undeclared dispatches.** Every action is a complete `ActionDescriptor` (the
-  catalog refuses anything less). A built-in descriptor also needs:
-  - a row in `tests/test_policy_matrix.py` (its plan tier, grant and approval reason);
+  catalog refuses anything less, including schema keywords the subset does not enforce). A
+  built-in descriptor also needs:
+  - its real effect level, decided from the `EffectLevel` definitions, and — for the plan
+    vocabulary — its explicit legacy plan tier and reason, with a row in
+    `tests/test_policy_matrix.py`; a level that differs from the plan tier is recorded in
+    `tests/test_mandate.py`;
+  - a strict argument schema when it reaches scoped resources, or host-resolved claims when its
+    arguments cannot show what it writes;
   - a host handler, coordinated with the host.
 
   The policy tables are derived from descriptors; never add a second table beside them.
+- **Fail closed where a claim cannot be established.** An action whose claims are unseen,
+  invalid or missing a required kind asks; it is never admitted automatically.
 - **Never weaken the gates or the boundary:**
   - permission-before-approval, including re-checking approved and running steps;
   - L3 and above always ask, and an automatic decision never clears them;
   - a missing grant is refused, and approval never supplies it;
-  - the read-only (L1 per-use) pre-approval allowlist;
-  - no terminal step state without an authoritative outcome;
-  - no automatic retry, except one recorded retry of a `replay_safe` objective action;
-  - plan mode stays byte-compatible (`tests/test_plan_equivalence.py`);
-  - per-request lease fencing, and the lease checked before every objective decision and
-    dispatch;
+  - the stored approval policy caps an objective mandate;
+  - an ask or admission is bound to the mandate and action digests; a mismatch is evaluated
+    again;
+  - the read-only (fixed L1 per-use) pre-approval allowlist;
+  - no terminal step state without an authoritative outcome (objective mode: an undeclared
+    exception from an action is an unknown outcome);
+  - no automatic retry, except one recorded retry per `replay_safe` objective action;
+  - plan mode stays byte-compatible (`tests/test_plan_equivalence.py`) and keeps the 0.21.0
+    vocabulary;
+  - per-request lease fencing, and in objective mode the lease checked before every store write
+    and host call;
+  - engine ceilings no mandate can remove;
   - strict wire parsing, mandates included (unknown fields refused).
 - **Policy semantics are persisted.** Changing what a stored `approval_policy` or a mandate
   field means is a new, versioned contract with a migration plan, never a silent edit.
