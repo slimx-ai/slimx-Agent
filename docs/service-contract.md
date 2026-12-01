@@ -204,10 +204,15 @@ effective mandate (`Mandate.effective(policy).digest()`).
 
 **Guidance** is taken before the next action that has not started — `pending`, parked on an ask
 (`awaiting_approval`) or `approved` — and supersedes every such action: each is skipped with
-`agent.step.skipped` (`reason_code: "superseded_by_guidance"`, `superseded_status`) and listed
-in `superseded_action_ids` for the decider's next turn. An approval never carries over to a
+`agent.step.skipped` (`reason_code: "superseded_by_guidance"`, `superseded_status`, `prepared`)
+and listed in `superseded_action_ids` for the decider's next turn. A superseded step is closed:
+its ask or admission binding is dropped, and whatever status a host writes on it later (a stale
+approval, say) it is never dispatched again — it is skipped once more with
+`agent.mandate.refused` (`reason_code: "superseded"`). An approval never carries over to a
 re-proposed action, which is a new step. An action already dispatched (`running`) is never
-superseded.
+superseded. `prepared: true` marks a two-stage action whose generation was dispatched, prepared
+its effect and was re-parked before its commit: the commit never runs, and the host discards
+the prepared effect.
 
 **Decision** answer: `{decision_id, kind, actions?, reason?, independent?}`.
 
@@ -221,9 +226,9 @@ superseded.
 Only `act` carries actions: a `finish` or `blocked` answer with a non-empty `actions` array is
 outside the wire shape. Such an answer, any other answer outside the shape, a host error or a
 transport failure is an **unobserved decision**: no decision is recorded and the run pauses with
-`decision_unobserved` (when the host still accepts the pause). Proposed actions the host already persisted are found in the log on the next drive and
-gated like any other action. `independent: true` is recorded; batches still run one action at a
-time.
+`decision_unobserved` (when the host still accepts the pause). Proposed actions the host already
+persisted are found in the log on the next drive and gated like any other action.
+`independent: true` is recorded; batches still run one action at a time.
 
 **Mandate** shape (unknown fields at any level are a protocol error):
 `{brief_digest, actor, auto_level: 0|1|2|null, grants: [string],
@@ -245,7 +250,29 @@ absolute, no empty, `.` or `..` segment, no trailing `/`, no NUL or control char
 action is refused (`invalid_arguments`). A `/claims` answer naming such a path is refused
 (`invalid_claims`). `file_globs` and `protected_paths` must be canonical patterns by the same
 rule, or the mandate is malformed. Unicode look-alikes of `/` and `.` are ordinary characters to
-the matcher, as they are to POSIX.
+the matcher, as they are to POSIX. A path that `path`, `paths` or `new_files` names in any
+other shape (a non-string entry, say) refuses the action; nothing is dropped, and a descriptor
+that claims from its arguments must close its schema (`additionalProperties: false`).
+
+**One write rule** (`Mandate.write_verdict` and the policy alike). The engine cannot tell a
+claimed file from a claimed directory, so a claim counts as both. A claimed path is protected
+(`protected_path`) when it matches a protected pattern, or when its segments agree with the
+pattern's **literal prefix** (the segments before the first one holding `*`, `?` or `[`) as far
+as both go and either the pattern has a glob after that prefix or the lengths differ: `tests`
+and `tests/unit` under `tests/unit/**`, `src` under `src/checks.py`, `src/a` under
+`src/*.lock`. A pattern with a glob in its first segment (`**/secrets.*`, `*.lock`) cannot be
+proven disjoint from any claim and protects every claim, so protected patterns should start
+with a literal directory. Otherwise a claim is in scope only when it matches a `file_globs`
+pattern; the directory rule never widens scope.
+
+**Limits hosts must honour.**
+
+- Matching is case-sensitive and exact to the code point. A host on a case-insensitive or
+  Unicode-normalizing filesystem must canonicalize (case, NFC/NFD) before it claims a path.
+- `*`, `?`, `[`, `~`, a leading `-` and `:(...)` are legal in a canonical path, so handlers
+  treat paths literally: no shell, no git pathspec magic, `--` before paths.
+- Reads are not path-checked; scope governs effects.
+- Bidirectional-control and zero-width characters are not refused.
 
 **Stops** are pauses with a typed `reason_code` on `agent.run.paused`: `budget_exhausted` (with
 `limit`), `engine_ceiling` (with `limit`), `no_progress`, `repeated_action`, `finish_rejected`,

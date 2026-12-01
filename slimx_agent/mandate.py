@@ -48,7 +48,9 @@ from typing import Any, Final
 
 from slimx_agent.actions import (
     ActionDescriptor,
+    ActionProfile,
     ArgumentMap,
+    ClaimError,
     EffectLevel,
     Idempotency,
     ResourceClaims,
@@ -56,6 +58,7 @@ from slimx_agent.actions import (
     command_allowed,
     path_matches,
     path_problem,
+    path_protected,
 )
 
 # Verdicts.
@@ -81,6 +84,7 @@ REASON_UNREGISTERED: Final = "unregistered"
 REASON_HOST_REFUSED: Final = "host_refused"
 REASON_DESCRIPTOR_ERROR: Final = "descriptor_error"
 REASON_INVALID_CLAIMS: Final = "invalid_claims"
+REASON_SUPERSEDED: Final = "superseded"
 
 _REASON_TEXT: dict[str, str] = {
     REASON_ADMITTED: "Inside this run's mandate — admitted under the member's delegated authority.",
@@ -99,6 +103,7 @@ _REASON_TEXT: dict[str, str] = {
     REASON_HOST_REFUSED: "The host refused automatic admission — asks a member.",
     REASON_DESCRIPTOR_ERROR: "The action's descriptor could not evaluate it — refused.",
     REASON_INVALID_CLAIMS: "The host named a file in a form other than its exact one — refused.",
+    REASON_SUPERSEDED: "Superseded by member guidance — it never runs; the decider may propose it.",
 }
 
 MAX_AUTOMATIC_LEVEL: Final = EffectLevel.L2
@@ -478,7 +483,12 @@ def _evaluate(
         problem = "arguments must be an object"
     else:
         problem = descriptor.check_arguments(dict(seen))
-    profile = descriptor.profile(arguments if problem is None else None)
+    try:
+        profile = descriptor.profile(arguments if problem is None else None)
+    except ClaimError as exc:
+        # An argument the extractor cannot read as a resource is never dropped: refused.
+        problem = str(exc)
+        profile = ActionProfile(descriptor.level, Idempotency.MANUAL, established=False)
     if problem is None and arguments is not None:
         # The files the arguments name are checked as the exact strings the handler receives:
         # a spelling that is not canonical is refused, never rewritten.
@@ -554,11 +564,15 @@ def _paths_problem(paths: Iterable[object]) -> str | None:
 
 
 def _write_reason(paths: tuple[str, ...], scope: ResourceScope) -> str | None:
-    """Scope for exact paths. A spelling that is not canonical is never in scope."""
+    """The one write rule, for the policy and :meth:`Mandate.write_verdict` alike: a spelling
+    that is not canonical is never in scope; a path that may touch anything a protected pattern
+    covers (:func:`~slimx_agent.actions.path_protected`, directories above it included) asks
+    ``protected_path``; otherwise a path is in scope only when it matches a ``file_globs``
+    pattern."""
     for path in paths:
         if path_problem(path) is not None:
             return REASON_OUT_OF_SCOPE
-        if path_matches(path, scope.protected_paths):
+        if path_protected(path, scope.protected_paths):
             return REASON_PROTECTED_PATH
         if not path_matches(path, scope.file_globs):
             return REASON_OUT_OF_SCOPE

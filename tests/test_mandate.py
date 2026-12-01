@@ -150,6 +150,9 @@ def _schema_with(name: str, schema: dict[str, object]) -> dict[str, object]:
     return {"arguments_schema": {"type": "object", "properties": {name: schema}}}
 
 
+CLOSED = {"type": "object", "additionalProperties": False}
+
+
 def _derive_without_writes(arguments):
     """A host profile function that claims established effects but yields no writes."""
     if arguments is None:
@@ -165,6 +168,7 @@ def test_a_derived_profile_missing_a_declared_claim_kind_is_unestablished():
         idempotency=Idempotency.MANUAL,
         derive=_derive_without_writes,
         claim_kinds=frozenset({"writes"}),
+        arguments_schema=CLOSED,
     )
     ActionCatalog(contracts.GRANTABLE_TOOLS, [descriptor])
     assert descriptor.profile({}).established is False
@@ -181,7 +185,9 @@ def test_a_descriptor_that_raises_while_evaluating_is_refused_never_an_abort():
     def broken(arguments):
         raise RuntimeError("extractor bug")
 
-    descriptor = _probe_descriptor(claims=broken, claim_kinds=frozenset({"writes"}))
+    descriptor = _probe_descriptor(
+        claims=broken, claim_kinds=frozenset({"writes"}), arguments_schema=CLOSED
+    )
     ActionCatalog(contracts.GRANTABLE_TOOLS, [descriptor])
     verdict = evaluate(descriptor, {}, _mandate(), run_grants=[])
     assert (verdict.decision, verdict.reason_code) == (REFUSE, "descriptor_error")
@@ -519,9 +525,55 @@ def test_command_claims_match_argv_prefixes_and_shell_needs_the_wildcard(
 
 
 def test_path_claims_read_the_conventional_arguments():
-    claims = actions.path_claims({"path": "a", "paths": ["b", 3], "new_files": ["c"]})
+    claims = actions.path_claims({"path": "a", "paths": ["b"], "new_files": ["c"]})
     assert claims == ResourceClaims(writes=("a", "b", "c"))
     assert claims.lacks({"commands"}) and not claims.lacks({"writes"})
+    assert actions.path_claims({"other": 1}) == ResourceClaims()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"path": "src/a.py", "paths": ["src/b.py", 5]},
+        {"paths": "src/b.py"},
+        {"new_files": [None]},
+        {"path": None},
+        {"path": ["src/a.py"]},
+    ],
+)
+def test_path_claims_never_drop_what_they_cannot_read(arguments):
+    with pytest.raises(actions.ClaimError):
+        actions.path_claims(arguments)
+    # A host descriptor with a loose (but closed) schema: refused, never admitted.
+    loose = {
+        "type": "object",
+        "properties": {"path": {}, "paths": {}, "new_files": {}},
+        "additionalProperties": False,
+    }
+    descriptor = _probe_descriptor(
+        name="host_write",
+        capability=actions.WRITE,
+        level=L2,
+        idempotency=Idempotency.MANUAL,
+        claims=actions.path_claims,
+        claim_kinds=frozenset({"writes"}),
+        arguments_schema=loose,
+    )
+    ActionCatalog(contracts.GRANTABLE_TOOLS, [descriptor])
+    whole = _mandate(scope=ResourceScope(file_globs=("**",)))
+    verdict = evaluate(descriptor, arguments, whole, run_grants=[])
+    assert (verdict.decision, verdict.reason_code) == (REFUSE, "invalid_arguments")
+
+
+def test_a_descriptor_that_claims_from_its_arguments_must_close_its_schema():
+    for source in ({"claims": actions.path_claims}, {"derive": _derive_without_writes}):
+        with pytest.raises(IncompleteDescriptor, match="close its schema"):
+            ActionCatalog(
+                contracts.GRANTABLE_TOOLS,
+                [_probe_descriptor(level=L2, idempotency=Idempotency.MANUAL, **source)],
+            )
+    # Host-resolved claims do not come from the arguments: no such requirement.
+    ActionCatalog(contracts.GRANTABLE_TOOLS, [_probe_descriptor(host_claims=True)])
 
 
 def test_action_digests_distinguish_unseen_from_empty_arguments():
@@ -1161,3 +1213,51 @@ def test_hosts_check_a_command_delta_with_the_same_write_rule():
     assert mandate.write_verdict(["src/a.py", "README.md"]) is None
     assert mandate.write_verdict(["src/a.py", "tests/test_a.py"]) == "protected_path"
     assert mandate.write_verdict(["setup.cfg"]) == "out_of_scope"
+
+
+# --------------------------------------------------------------------------- protected directories
+
+
+@pytest.mark.parametrize(
+    ("path", "pattern", "protected"),
+    [
+        ("tests", "tests/**", True),
+        ("tests/unit", "tests/**", True),
+        ("tests", "tests/unit/**", True),
+        ("tests/unit", "tests/unit/**", True),
+        ("tests/other", "tests/unit/**", False),
+        ("tests2", "tests/**", False),
+        ("src", "tests/**", False),
+        ("tests", "**/secrets.*", True),
+        ("tests/unit", "**/secrets.*", True),
+        ("src/a.py", "**/secrets.*", True),
+        ("tests", "*.lock", True),
+        ("tests/unit", "*.lock", True),
+        ("x", "?", True),
+        ("x", "[abc]/y", True),
+        ("src", "src/checks.py", True),
+        ("src/checks.py/x", "src/checks.py", True),
+        ("src/a.py", "src/checks.py", False),
+        ("src/checks.py.bak", "src/checks.py", False),
+        ("src/a", "src/*.lock", True),
+        ("docs/a", "src/*.lock", False),
+    ],
+)
+def test_a_claim_is_protected_when_it_may_touch_anything_a_protected_pattern_covers(
+    path, pattern, protected
+):
+    assert actions.path_protected(path, [pattern]) is protected
+    whole = _mandate(scope=ResourceScope(file_globs=("**",), protected_paths=(pattern,)))
+    # One rule for a host's file delta and for the policy.
+    assert whole.write_verdict([path]) == ("protected_path" if protected else None)
+    verdict = evaluate(
+        _get("stage_files"), {"paths": [path]}, whole, run_grants=contracts.GRANTABLE_TOOLS
+    )
+    assert verdict.reason_code == ("protected_path" if protected else "admitted")
+
+
+def test_the_directory_rule_never_widens_scope():
+    scoped = _mandate(scope=ResourceScope(file_globs=("tests/**",)))
+    assert scoped.write_verdict(["tests"]) == "out_of_scope"
+    assert scoped.write_verdict(["tests/a.py"]) is None
+    assert actions.path_protected("tests", []) is False

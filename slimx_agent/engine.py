@@ -38,7 +38,8 @@ earlier drive and is treated the same way, so the engine itself never dispatches
 objective-host seam that raises after the drive started pauses the run with ``host_error``
 (naming the callback) instead of leaving it ``running`` without a recorded reason. Guidance
 supersedes every action that has not started (pending, parked on an ask, or approved), never
-one already dispatched. Only an ``act`` decision carries actions, and an accepted finish never
+one already dispatched; a superseded action stays closed whatever status a host writes on it
+later. Only an ``act`` decision carries actions, and an accepted finish never
 completes a run while a proposed action has not run.
 
 The engine holds no model transport, persistence or host capability — hosts provide those via
@@ -66,6 +67,7 @@ from slimx_agent.mandate import (
     ASK,
     REASON_GRANT_MISSING,
     REASON_HOST_REFUSED,
+    REASON_SUPERSEDED,
     REASON_UNREGISTERED,
     REFUSE,
     Budgets,
@@ -135,6 +137,8 @@ ENGINE_MAX_ACTIONS_PER_DRIVE: Final = 250
 _SETTLED_OBJECTIVE: Final = ("completed", "skipped", "failed")
 # Statuses of an action that has not started: guidance supersedes every one of them.
 _NOT_STARTED: Final = ("pending", "awaiting_approval", "approved")
+# ``reason_code`` of the skip that closes an action guidance superseded.
+SUPERSEDED_BY_GUIDANCE: Final = "superseded_by_guidance"
 
 
 class UnknownStepStatus(RuntimeError):
@@ -613,6 +617,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.retried: set[str] = set()
         self.bindings: dict[str, tuple[str, str]] = {}
         self.superseded: list[HostId] = []
+        # Steps guidance superseded: never evaluated or dispatched again, whatever status a host
+        # later writes on them.
+        self.closed: set[str] = set()
+        # Steps whose current generation was dispatched (``agent.step.started``) and has not been
+        # retried since: re-parked after a prepare, such a step holds a prepared effect.
+        self.started: set[str] = set()
 
     # --- setup --------------------------------------------------------------------------
 
@@ -631,9 +641,21 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             step_id = event.get("agent_step_id")
             if kind == contracts.DECISION_MADE:
                 self._restore_decision(payload, status)
-            elif kind == contracts.ACTION_RETRIED and step_id is not None:
+            elif step_id is None:
+                continue
+            elif kind == contracts.ACTION_RETRIED:
                 self.retried.add(str(step_id))
-            elif step_id is not None and (
+                self.started.discard(str(step_id))
+            elif kind == contracts.STEP_STARTED:
+                self.started.add(str(step_id))
+            elif (
+                kind == contracts.STEP_SKIPPED
+                and payload.get("reason_code") == SUPERSEDED_BY_GUIDANCE
+            ):
+                # A superseded step keeps no binding: an approval written on it later is stale.
+                self.closed.add(str(step_id))
+                self.bindings.pop(str(step_id), None)
+            elif str(step_id) not in self.closed and (
                 kind == contracts.MANDATE_ASKED
                 or (kind == contracts.APPROVAL_GRANTED and payload.get("policy") == "mandate")
             ):
@@ -927,6 +949,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             # on, so a ``running`` step was left by an earlier drive: its outcome is unknown, and
             # the engine never dispatches it again on its own.
             return self._unknown_outcome(run, step, descriptor, arguments)
+        if str(step.id) in self.closed:
+            # Guidance superseded this action. Whatever status a host has written on it since (a
+            # stale approval, say), it is never evaluated or dispatched again: the decider
+            # proposes a new action if it is still wanted.
+            return self._refuse(run, step, REASON_SUPERSEDED)
         if step.status in _NOT_STARTED and self._guidance(run):
             # Guidance is taken at the next action boundary, never mid-action: every action that
             # has not started — pending, parked on an ask, or approved — is superseded and the
@@ -967,6 +994,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 return _Control.STOP
         self.host.check_lease()
         self.drive_actions += 1
+        self.started.add(str(step.id))
         try:
             ran = run_step(
                 self.store,
@@ -1003,6 +1031,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         whatever becomes of the call (it may take effect and still fail to answer)."""
         if self._replay_safe(descriptor, arguments) and str(step.id) not in self.retried:
             self.retried.add(str(step.id))
+            self.started.discard(str(step.id))  # the retry generation has not started
             self.store.append_event(
                 run.id,
                 contracts.ACTION_RETRIED,
@@ -1058,11 +1087,18 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
 
     def _supersede(self, run: RunT, steps: Sequence[StepT]) -> None:
         """Close every action that has not started; a parked ask or an approval closes with it
-        (the event records the status it was superseded from). A running action is untouched."""
+        (the event records the status it was superseded from) and its binding is dropped, so the
+        step is never dispatched again. A running action is untouched.
+
+        A generation that was dispatched and then re-parked by a two-stage handler (``prepared``)
+        holds a prepared effect the commit stage will now never apply: the event says so
+        (``prepared: true``) so the host can discard it."""
         for waiting in steps:
             status = waiting.status
             if status not in _NOT_STARTED:
                 continue
+            step_id = str(waiting.id)
+            prepared = step_id in self.started
             self.store.set_step_state(waiting.id, "skipped", error=None)
             self.store.append_event(
                 run.id,
@@ -1070,11 +1106,20 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 step_id=waiting.id,
                 payload={
                     "type": waiting.type,
-                    "reason": "Superseded: member guidance arrived before this action started.",
-                    "reason_code": "superseded_by_guidance",
+                    "reason": (
+                        "Superseded: member guidance arrived after this action prepared its "
+                        "effect and before it was committed; the host discards the prepared "
+                        "generation."
+                        if prepared
+                        else "Superseded: member guidance arrived before this action started."
+                    ),
+                    "reason_code": SUPERSEDED_BY_GUIDANCE,
                     "superseded_status": status,
+                    "prepared": prepared,
                 },
             )
+            self.closed.add(step_id)
+            self.bindings.pop(step_id, None)
             self.superseded.append(waiting.id)
 
     def _refuse(self, run: RunT, step: StepT, reason_code: str) -> _Control:

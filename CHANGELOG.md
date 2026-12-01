@@ -60,10 +60,16 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   segment, trailing `/`, NUL or control character — or the action is refused
   (`invalid_arguments`, `invalid_claims`); nothing is rewritten, so scope is checked against the
   very string the handler receives, and scope globs and protected paths must be canonical
-  patterns too; L3 and above ask; claims that cannot be established
-  (arguments not visible, a required claim kind missing from an extractor's or a profile
-  function's claims, an indirect write the host cannot resolve) ask; writes outside the globs or
-  to protected paths, claimed commands or destinations outside the scope ask; a per-use read asks
+  patterns too; a path argument the extractor cannot read (a non-string entry, say) is refused,
+  never dropped, and a descriptor that claims from its arguments must close its schema
+  (`additionalProperties: false`) to be registered; L3 and above ask; claims that cannot be
+  established (arguments not visible, a required claim kind missing from an extractor's or a
+  profile function's claims, an indirect write the host cannot resolve) ask; writes outside the
+  globs ask, and so do writes that may touch anything a protected pattern covers — the claim
+  matches it, or (a claim may name a directory) agrees with the pattern's literal prefix as far
+  as both go where a glob follows the prefix or the lengths differ, so `tests` is protected by
+  `tests/**` and every claim by a pattern that starts with a glob; claimed commands or
+  destinations outside the scope ask; a per-use read asks
   without consent at its fixed L1; above the effective automatic level asks. Every verdict carries
   the effective mandate's digest and the action's digest, which for an indirect write covers the
   claims the host resolved.
@@ -91,9 +97,12 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     (naming the callback); a host without `resolve_claims` makes an indirect write ask;
   - pending guidance taken at an action boundary supersedes every action that has not started —
     `pending`, parked on an ask, or `approved` — with `agent.step.skipped` recording the status
-    it superseded; an approval never carries over to a re-proposal (a new step, bound to
-    nothing); an action already dispatched is never superseded; guidance resets the stall state
-    and never changes the mandate;
+    it superseded and whether a two-stage action had already prepared its effect
+    (`prepared: true`: the commit never runs and the host discards it); a superseded step is
+    closed, its binding dropped, and it is never dispatched again whatever status a host later
+    writes on it (refused with `superseded`); an approval never carries over to a re-proposal (a
+    new step, bound to nothing); an action already dispatched is never superseded; guidance
+    resets the stall state and never changes the mandate;
   - only `act` decisions carry actions: `Decision`, the wire parser (an unobserved decision) and
     the engine all refuse a `finish` or `blocked` with actions, and an accepted finish never
     completes a run while proposed actions have not run (it pauses with `open_actions`).
@@ -184,6 +193,16 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   claims it resolved once per dispatch into the admitted action digest but cannot see what the
   handler applies; the host freezes the staged content at admission and refuses to run content
   that differs, or it can apply files the mandate never admitted.
+- **Paths are matched literally.** Matching is case-sensitive and exact to the code point: a
+  host on a case-insensitive or Unicode-normalizing filesystem canonicalizes (case, NFC/NFD)
+  before it claims a path. `*`, `?`, `[`, `~`, a leading `-` and `:(...)` are legal in a
+  canonical path, so handlers use no shell and no git pathspec magic and pass `--` before
+  paths. Reads are not path-checked, and bidirectional-control and zero-width characters are
+  not refused. Give protected patterns a literal first directory: one that starts with a glob
+  protects every claim.
+- An action superseded by guidance stays closed: a host must not re-open it by writing a status
+  on it (the engine refuses it with `superseded`). A `prepared: true` skip leaves a prepared
+  effect for the host to discard.
 
 ## 0.21.0 — unreleased (not tagged or published)
 

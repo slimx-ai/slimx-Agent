@@ -1091,6 +1091,9 @@ def _host_catalog(*descriptors: Any) -> Any:
     return contracts.BUILTIN_ACTIONS.extended(descriptors)
 
 
+CLOSED = {"type": "object", "additionalProperties": False}
+
+
 def test_a_derived_host_profile_missing_its_declared_claim_kind_asks():
     def derive(arguments):
         if arguments is None:
@@ -1106,6 +1109,7 @@ def test_a_derived_host_profile_missing_its_declared_claim_kind_asks():
         Idempotency.MANUAL,
         derive=derive,
         claim_kinds=frozenset({"writes"}),
+        arguments_schema=CLOSED,
     )
     store, host, decider = _setup([("act", [("host_write", {})])])
     registry = _registry()
@@ -1128,6 +1132,7 @@ def test_a_host_descriptor_that_raises_is_refused_and_the_drive_continues():
         Idempotency.MANUAL,
         claims=broken,
         claim_kinds=frozenset({"writes"}),
+        arguments_schema=CLOSED,
     )
     store, host, decider = _setup([("act", [("host_write", {})]), ("finish",)])
     registry = _registry()
@@ -1630,3 +1635,95 @@ def test_an_accepted_finish_never_completes_over_actions_that_have_not_run():
     assert paused["reason_code"] == "open_actions" and paused["action_ids"] == ["a9"]
     assert contracts.RUN_COMPLETED not in store.types()
     assert store.steps[0].status == "pending"
+
+
+# --------------------------------------------------------------------------- superseded actions
+
+
+def test_a_superseded_ask_is_never_dispatched_whatever_status_a_host_writes_later():
+    docs = ("write_file", {"path": "docs/x.md"})
+    store, host, decider = _setup([("act", [docs])])
+    _drive(store, host, decider)
+    asked = store.payloads(contracts.MANDATE_ASKED)[0]
+    dispatched: list[str] = []
+    registry = _registry(write_file=lambda c, r, s, p: dispatched.append(s.id) or {})
+    host.guidance = [Guidance("g1", "not under docs")]
+
+    def stale_approval_then_act(context):
+        store.steps[0].status = "approved"  # a stale approve click the host accepted
+        step = Step("a2", "model_call", arguments={})
+        store.steps.append(step)
+        return Decision(ACT, "d2", (step,))
+
+    decider.script = [stale_approval_then_act]
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=registry)
+    # In the same drive: refused with a clear reason, never dispatched.
+    assert dispatched == [] and store.steps[0].status == "skipped"
+    assert store.payloads(contracts.MANDATE_REFUSED) == [
+        {"type": "write_file", "reason_code": "superseded"}
+    ]
+    # On resume the restored state has dropped the binding and still refuses it.
+    store.steps[0].status = "approved"
+    restored = engine._ObjectiveDrive(
+        store, _registry(), decider, host, contracts.BUILTIN_ACTIONS, None
+    )
+    restored.preflight(store.run)
+    assert "a1" in restored.closed and "a1" not in restored.bindings
+    assert host.mandate_value.effective("auto_complete").digest() == asked["mandate_digest"]
+    store.run.status = "planned"
+    _drive(store, host, decider, registry=registry)
+    assert dispatched == [] and store.steps[0].status == "skipped"
+    assert [p["reason_code"] for p in store.payloads(contracts.MANDATE_REFUSED)] == [
+        "superseded",
+        "superseded",
+    ]
+
+
+def test_a_superseded_action_records_whether_it_had_prepared_an_effect():
+    def prepare_for_review(ctx, run, step, profile):
+        step.status = "awaiting_approval"
+        raise StepActionPrepared("prepared for review")
+
+    store, host, decider = _setup([("act", [WRITE])])
+    _drive(store, host, decider, registry=_registry(write_file=prepare_for_review))
+    assert store.steps[0].status == "awaiting_approval"
+    committed: list[str] = []
+    host.guidance = [Guidance("g1", "drop it")]
+    store.run.status = "planned"
+    _drive(
+        store,
+        host,
+        decider,
+        registry=_registry(write_file=lambda c, r, s, p: committed.append(s.id) or {}),
+    )
+    assert committed == []  # the commit stage never runs
+    skipped = store.payloads(contracts.STEP_SKIPPED)[0]
+    assert skipped["reason_code"] == "superseded_by_guidance"
+    assert skipped["prepared"] is True and skipped["superseded_status"] == "awaiting_approval"
+    assert "discards the prepared generation" in skipped["reason"]
+    # In the same drive: a generation re-parked as approved, then guidance before its commit.
+    store2, host2, decider2 = _setup([("act", [WRITE])])
+
+    def prepare_then_guide(ctx, run, step, profile):
+        step.status = "approved"
+        host2.guidance = [Guidance("g2", "stop")]
+        raise StepActionPrepared("prepared")
+
+    _drive(store2, host2, decider2, registry=_registry(write_file=prepare_then_guide))
+    skipped2 = store2.payloads(contracts.STEP_SKIPPED)[0]
+    assert skipped2["prepared"] is True and skipped2["superseded_status"] == "approved"
+    # A retried replay-safe action that is superseded had prepared nothing.
+    store3, host3, decider3 = _setup([])
+    store3.steps.append(Step("x1", "model_call", status="running", arguments={}))
+    store3.append_event("r", contracts.STEP_STARTED, step_id="x1", payload={"type": "model_call"})
+    original_retry = host3.retry
+
+    def retry_and_guide(run, step):
+        host3.guidance = [Guidance("g3", "stop")]
+        return original_retry(run, step)
+
+    host3.retry = retry_and_guide
+    _drive(store3, host3, decider3)
+    skipped3 = store3.payloads(contracts.STEP_SKIPPED)[0]
+    assert skipped3["prepared"] is False and skipped3["superseded_status"] == "pending"

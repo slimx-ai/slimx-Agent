@@ -99,11 +99,13 @@ ceiling to match the other.
     descriptor are refused before any ask, so no approval can make them dispatchable, and so is
     a file path (in the arguments or in the host's claims) that is not in its one exact,
     canonical form: scope is checked against the very string the handler receives, never a
-    rewritten one (`actions.path_problem`). It asks
-    whenever an action's claims cannot be established — arguments not visible, a required claim
-    kind missing, or an indirect write the host cannot resolve. Scope fails closed: the host
-    states it, and an omitted or empty scope puts nothing in scope, so every write and command
-    asks.
+    rewritten one (`actions.path_problem`). It asks whenever an action's claims cannot be
+    established — arguments not visible, a required claim kind missing, or an indirect write the
+    host cannot resolve — and whenever a claimed path may touch anything a protected pattern
+    covers, directories above it included (`actions.path_protected`). Scope fails closed: the
+    host states it, and an omitted or empty scope puts nothing in scope, so every write and
+    command asks. The limits hosts must honour (literal, case-sensitive matching among them) are
+    listed in [`docs/service-contract.md`](docs/service-contract.md).
   - Legacy runs with `approval_policy` null consult only the planner flag in plan mode; hosts
     must hard-gate them at their own dispatch boundary. In objective mode a null policy caps the
     mandate like `manual`.
@@ -125,7 +127,9 @@ ceiling to match the other.
   a request the host verifies, and an accepted one never completes a run while a proposed action
   has not run (`open_actions`). Guidance is advisory and never changes the mandate; it supersedes
   every action that has not started — pending, parked on an ask, or approved — and never one
-  already dispatched, and an approval never carries over to a re-proposal.
+  already dispatched. A superseded action stays closed whatever a host writes on it later
+  (`superseded`), its skip says whether a two-stage action had prepared its effect, and an
+  approval never carries over to a re-proposal.
 - **Outcomes.**
   - `completed`, `skipped`, and `failed` are the only terminal step states the engine writes.
   - What a handler raises decides which. This is the whole contract, and

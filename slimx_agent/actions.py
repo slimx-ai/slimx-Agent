@@ -11,8 +11,10 @@ policy can evaluate without trusting the model that proposed it:
 - the **idempotency class** that decides recovery after an unobserved outcome;
 - the **resources** it claims (files it writes, commands it runs, destinations it reaches), from
   its own arguments or, for an indirect write, from the host at admission;
-- a JSON-schema subset for its **arguments** (unsupported keywords are refused), and a display
-  **label**;
+- a JSON-schema subset for its **arguments** (unsupported keywords are refused; a descriptor
+  that claims resources from its arguments must close its schema with
+  ``additionalProperties: false``, because only the keys its extractor knows are claimed), and a
+  display **label**;
 - for the 0.21.0 plan vocabulary only, the **legacy plan tier** and the plan-mode approval
   **reason**, carried explicitly so plan mode never moves when an effect level is corrected.
 
@@ -129,6 +131,12 @@ _SHELL_CHARS = frozenset(";&|<>()$`\\\n\r!{}*?[]~#'\"")
 
 class IncompleteDescriptor(ValueError):
     """A descriptor is missing a field the policy needs; it can never be registered."""
+
+
+class ClaimError(ValueError):
+    """A claim extractor or profile function met an argument it cannot read as a resource (for
+    example a path entry that is not a string). The policy refuses the action as invalid
+    arguments; an extractor never drops what it does not understand."""
 
 
 @dataclass(frozen=True)
@@ -341,6 +349,12 @@ def _incompleteness(descriptor: ActionDescriptor, grants: frozenset[str]) -> str
             faulty = True
         if faulty:
             return "a profile function must return the declared level, unestablished, for unseen arguments"
+    if (descriptor.claims is not None or descriptor.derive is not None) and schema.get(
+        "additionalProperties"
+    ) is not False:
+        # Only the keys an extractor knows are claimed: an open schema would let any other key
+        # carry a resource past the policy unseen.
+        return "a descriptor that claims from its arguments must close its schema (additionalProperties: false)"
     return None
 
 
@@ -530,7 +544,16 @@ def path_problem(path: object, *, pattern: bool = False) -> str | None:
     refused instead — whitespace at either end, a backslash, a leading ``/``, an empty, ``.`` or
     ``..`` segment (which covers ``//`` and a trailing ``/``), NUL or any other control character.
     Unicode look-alikes of ``/`` and ``.`` need no rule: the matcher and POSIX both treat them as
-    ordinary characters, so the string matched is the file touched."""
+    ordinary characters, so the string matched is the file touched.
+
+    Limits hosts must honour (scope matching does not cover them):
+
+    - matching is case-sensitive and exact to the code point: a host on a case-insensitive or
+      Unicode-normalizing filesystem must canonicalize (case, NFC/NFD) before it claims a path;
+    - ``*``, ``?``, ``[``, ``~``, a leading ``-`` and ``:(...)`` are legal in a canonical path, so a
+      handler must treat a path literally: no shell, no git pathspec magic, ``--`` before paths;
+    - reads are not path-checked: scope governs effects;
+    - bidirectional-control and zero-width characters are not refused."""
     what = "a scope pattern" if pattern else "a path"
     if not isinstance(path, str) or not path:
         return f"{what} must be a non-empty string"
@@ -549,8 +572,49 @@ def path_problem(path: object, *, pattern: bool = False) -> str | None:
 
 def path_matches(path: str, patterns: Sequence[str]) -> bool:
     """Whether a canonical path matches any glob (``*`` and ``**`` both cross ``/``), compared
-    as exact strings."""
+    as exact strings. This alone decides whether a write is in scope (``file_globs``)."""
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+
+
+_GLOB_CHARACTERS: frozenset[str] = frozenset("*?[")
+
+
+def path_protected(path: str, patterns: Sequence[str]) -> bool:
+    """Whether writing ``path`` may touch something a protected pattern covers.
+
+    The engine cannot tell a claimed file from a claimed directory, so a claim counts as both.
+    Split a pattern into its **literal prefix** (the ``/``-separated segments before the first
+    segment holding ``*``, ``?`` or ``[``) and the rest. ``path`` is protected when:
+
+    1. it matches the pattern; or
+    2. its segments and the literal prefix agree as far as both go, and either the pattern has a
+       glob after its prefix or the two differ in length. That covers a directory above
+       everything the pattern protects (``tests`` under ``tests/**``; ``tests`` and
+       ``tests/unit`` under ``tests/unit/**``; ``src`` under ``src/checks.py``), anything below a
+       literal protected path (``src/checks.py/x``), and a path past the prefix that a glob
+       crossing ``/`` might still reach (``src/a`` under ``src/*.lock``).
+
+    A pattern whose first segment holds a glob (``**/secrets.*``, ``*.lock``) has an empty
+    literal prefix, so it can never be proven disjoint and protects every claim: fail closed.
+    Protected patterns should therefore start with a literal directory. Where the literal
+    prefixes differ the path is provably disjoint. Scope is never widened by this rule: a write
+    is in scope only when it matches a ``file_globs`` pattern (:func:`path_matches`)."""
+    segments = path.split("/")
+    for pattern in patterns:
+        if fnmatch.fnmatchcase(path, pattern):
+            return True
+        parts = pattern.split("/")
+        literal: list[str] = []
+        for part in parts:
+            if _GLOB_CHARACTERS & set(part):
+                break
+            literal.append(part)
+        common = min(len(segments), len(literal))
+        if segments[:common] != literal[:common]:
+            continue
+        if len(literal) < len(parts) or len(segments) != len(literal):
+            return True
+    return False
 
 
 def command_allowed(command: str, allowed: Sequence[str]) -> bool:
@@ -580,15 +644,25 @@ def command_allowed(command: str, allowed: Sequence[str]) -> bool:
 
 
 def path_claims(arguments: ArgumentMap) -> ResourceClaims:
-    """Writes named by the conventional ``path``/``paths``/``new_files`` arguments."""
+    """Writes named by the conventional ``path`` (a string) and ``paths``/``new_files`` (arrays
+    of strings) arguments. Nothing is dropped: a present key whose value is not of that shape
+    raises :class:`ClaimError`, which refuses the action as invalid arguments.
+
+    Only these keys are claimed, so a descriptor using this extractor must close its schema
+    (``additionalProperties: false``); the catalog refuses one that does not."""
     found: list[str] = []
-    path = arguments.get("path")
-    if isinstance(path, str):
+    if "path" in arguments:
+        path = arguments["path"]
+        if not isinstance(path, str):
+            raise ClaimError("arguments.path must be a string path")
         found.append(path)
     for key in ("paths", "new_files"):
-        values = arguments.get(key)
-        if isinstance(values, list):
-            found.extend(item for item in values if isinstance(item, str))
+        if key not in arguments:
+            continue
+        values = arguments[key]
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            raise ClaimError(f"arguments.{key} must be an array of string paths")
+        found.extend(values)
     return ResourceClaims(writes=tuple(found))
 
 
