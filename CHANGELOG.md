@@ -435,9 +435,10 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   which step it repeats, and `same_as` (`objective.SAME_AS_REF`) naming that step, without
   running; the engine leaves such an answer out of the progress signature, so it is no
   progress. The fingerprint (`reference.host.workspace_view`) covers every path and its type
-  (directories, empty ones included), permission bits, file content and link targets (file and
-  directory links, never followed), with size and modification time for content inside the
-  metadata directories; it is bounded at 20,000 entries and 128 MiB of content
+  (directories, empty ones included), permission bits and modification times (nanoseconds,
+  of every file, directory and link: a `touch` that changes no byte moves it), file content and
+  link targets (file and directory links, never followed), with size and modification time for
+  content inside the metadata directories; it is bounded at 20,000 entries and 128 MiB of content
   (`FINGERPRINT_MAX_ENTRIES`, `FINGERPRINT_MAX_BYTES`; about 0.7 s per fingerprint at the bound,
   taken before and after each command and once per decision), past which it raises
   `WorkspaceTooLarge`, the memory is off for the run and the strategy goes on without a view.

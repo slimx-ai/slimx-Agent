@@ -80,13 +80,15 @@ def workspace_view(
     ``fingerprint``, a digest of what can change a command's result inside the workspace.
 
     The fingerprint covers every entry's path and type (directories, empty ones included,
-    regular files, links and anything else), every entry's permission bits (``mode & 0o7777``),
-    each regular file's content, and each link's target, read and never followed (a link to a
-    directory is a link, never walked). Inside the metadata directories (``.git``,
-    ``node_modules`` and the like) each entry's size and modification time stand for its
-    content. An entry that cannot be read counts as unreadable. Past ``max_entries`` entries or
-    ``max_bytes`` bytes of content it raises :class:`WorkspaceTooLarge` instead of answering for
-    part of the workspace (``None``: no bound)."""
+    regular files, links and anything else), every entry's permission bits (``mode & 0o7777``)
+    and modification time (nanoseconds, the link's own for a link: a ``touch`` that changes no
+    byte still moves it, as it can change what ``make`` does), each regular file's content, and
+    each link's target, read and never followed (a link to a directory is a link, never
+    walked). Inside the metadata directories (``.git``, ``node_modules`` and the like) each
+    file's size and modification time stand for its content. An entry that cannot be read
+    counts as unreadable. Past ``max_entries`` entries or ``max_bytes`` bytes of content it
+    raises :class:`WorkspaceTooLarge` instead of answering for part of the workspace (``None``:
+    no bound)."""
     files: dict[str, str] = {}
     digest = hashlib.sha256()
     root = workspace.root
@@ -96,7 +98,8 @@ def workspace_view(
         digest.update(b"unreadable-directory:" + os.fsencode(error.filename or "") + b"\x00")
 
     def mode(found: os.stat_result) -> bytes:
-        return f"{stat.S_IFMT(found.st_mode):o}:{stat.S_IMODE(found.st_mode):o}:".encode()
+        kind, bits = stat.S_IFMT(found.st_mode), stat.S_IMODE(found.st_mode)
+        return f"{kind:o}:{bits:o}:{found.st_mtime_ns}:".encode()
 
     try:
         digest.update(b"root:" + mode(os.lstat(root)) + b"\x00")

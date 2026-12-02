@@ -492,8 +492,9 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   (`slimx_agent.native.ports`: a fingerprint and a digest per file), taken once per decision: a
   fingerprint that moved with no change the run knows of makes no command result current, and
   only the files whose content is unchanged stay. The reference host's fingerprint covers every
-  path and its type (directories, empty ones included), permission bits, file content and link
-  targets (never followed), with size and modification time standing for content inside
+  path and its type (directories, empty ones included), permission bits and modification times
+  (nanoseconds, of every file, directory and link), file content and link targets (never
+  followed), with size and modification time standing for content inside
   metadata directories; it is bounded (20,000 entries, 128 MiB of content), and its finish
   check compares the same fingerprint, unbounded.
 - **The reference host** (`slimx_agent.reference`: `run_objective`, the `slimx-agent` command

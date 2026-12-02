@@ -227,7 +227,8 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   no change and the fingerprint did not move, and anything that reports or may make a change (a
   write, an edit, a command that reports one or fails) drops everything remembered. The
   fingerprint covers every path and its type (directories, empty ones included), permission
-  bits, file content and link targets (links to files or directories, never followed); inside
+  bits and modification times (so a `touch` that changes no byte still counts), file content
+  and link targets (links to files or directories, never followed); inside
   `.git`, `node_modules` and the other metadata directories, size and modification time stand
   for content. It is bounded at 20,000 entries and 128 MiB of content (about 0.7 s per
   fingerprint at the bound; it is taken before and after each command and once per decision):

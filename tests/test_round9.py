@@ -264,7 +264,8 @@ def test_any_action_that_may_change_the_world_drops_the_memory():
     assert not remembered()  # a write, even one that failed, drops it
 
 
-def test_a_write_that_leaves_the_fingerprint_as_it_was_still_drops_the_memory(tmp_path):
+def test_a_write_of_identical_bytes_still_drops_the_memory(tmp_path):
+    # The write's own report drops it (the guard), whatever the fingerprint shows.
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "a.py").write_text("ALPHA = 1\n")
@@ -286,6 +287,75 @@ def test_a_write_that_leaves_the_fingerprint_as_it_was_still_drops_the_memory(tm
     )
     assert len(runner.requests) == 2  # the report (a write) comes first, then the fingerprint
     assert all("same_as" not in (step.output_refs or {}) for step in _steps(state))
+
+
+def test_a_touch_that_changes_no_byte_makes_the_same_command_run_again(tmp_path):
+    # `touch src/a.c` then `make`: a modification time is part of what a command may depend on.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.c").write_text("int main(void) { return 0; }\n")
+    space = Workspace(ws)
+    before = workspace_fingerprint(space)
+    stamp = os.stat(ws / "a.c").st_mtime_ns + 5_000_000_000
+    os.utime(ws / "a.c", ns=(stamp, stamp))
+    assert workspace_fingerprint(space) != before  # the same bytes, a later time
+    make = ("run_command", {"argv": ["make"]})
+
+    def touch_then_make(request: Any) -> ModelReply:
+        later = os.stat(ws / "a.c").st_mtime_ns + 5_000_000_000
+        os.utime(ws / "a.c", ns=(later, later))  # by a person, or a runner that works in place
+        return say("actions", make)
+
+    model = ScriptedModel([say("actions", make), touch_then_make, finish("actions")], CAPS)
+    state = tmp_path / "state"
+    runner = ScriptedRunner({"make": {"output": "make: Nothing to be done.\n"}})
+    run_objective(
+        OBJECTIVE,
+        workspace=ws,
+        model=model,
+        mandate=_commands("make"),
+        runner=runner,
+        state_dir=state,
+    )
+    assert len(runner.requests) == 2  # run again, not answered from memory
+    assert all("same_as" not in (step.output_refs or {}) for step in _steps(state))
+
+
+def test_a_command_without_apply_leaves_the_fingerprint_so_its_result_is_reused(tmp_path):
+    # The example runner works on a copy: a command that writes and touches files there, without
+    # `apply`, leaves the real workspace's fingerprint (times included) as it was; keeping its
+    # changes moves it.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("alpha\n")
+    space = Workspace(ws)
+    runner = example_runner.runner(max_wall_seconds=60)
+    busy = ("sh", "-c", "echo x > b.txt; touch a.txt; mkdir -p d")
+    before = workspace_fingerprint(space)
+    request = CommandRequest(argv=busy, shown=shlex.join(busy))
+    result = runner.run(space, request, writes_allowed=lambda paths: None)
+    assert result.changed and not result.applied
+    assert workspace_fingerprint(space) == before
+    kept = runner.run(
+        space,
+        CommandRequest(argv=busy, shown=shlex.join(busy), apply=True),
+        writes_allowed=lambda paths: None,
+    )
+    assert kept.applied and workspace_fingerprint(space) != before
+    # End to end: the same command without `apply` is answered from memory the second time.
+    cat = ("run_command", {"argv": ["cat", "a.txt"]})
+    model = ScriptedModel([say("actions", cat), say("actions", cat), finish("actions")], CAPS)
+    state = tmp_path / "state"
+    run_objective(
+        OBJECTIVE,
+        workspace=ws,
+        model=model,
+        mandate=_commands("cat"),
+        runner=runner,
+        state_dir=state,
+    )
+    first, again = _steps(state)
+    assert "same_as" not in first.output_refs and again.output_refs["same_as"] == str(first.id)
 
 
 # --------------------------------------------------------------------------- B2 the evidence
