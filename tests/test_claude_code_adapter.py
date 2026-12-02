@@ -2224,3 +2224,98 @@ def test_review_e_a_budget_over_an_uncounted_figure_is_reported_unenforced(works
     assert result.unenforced_budgets == ("tokens", "cost")
     after = core.remaining_after(core.RemainingBudget(tokens=1_000), result.consumed)
     assert after.tokens is None and "tokens" in after.unknown  # not 985
+
+
+# --------------------------------------------------------------------------- review fixes: F
+
+# What Claude Code 2.1.332 writes for a model it does not price (one behind a gateway): its
+# tokens, and a numeric costUSD of 0 (it records "unpriced" in a flag the result does not carry).
+GATEWAY_MODEL = {
+    "inputTokens": 5_000_000,
+    "outputTokens": 200_000,
+    "cacheReadInputTokens": 0,
+    "cacheCreationInputTokens": 0,
+    "costUSD": 0.0,
+}
+
+
+def test_review_f_a_model_with_tokens_and_a_zero_cost_is_unpriced():
+    mixed = {"m1": model_usage(100, 50, 0.5), "gateway-model": GATEWAY_MODEL}
+    usage = usage_from_result(_plain_result(model_usage=mixed, total_cost_usd=0.5), None)
+    assert (usage.cost, usage.cost_basis) == (0.5, core.LOWER_BOUND)
+    alone = {"gateway-model": GATEWAY_MODEL}
+    usage = usage_from_result(_plain_result(model_usage=alone, total_cost_usd=0.0), None)
+    assert (usage.cost, usage.cost_basis) == (0.0, core.LOWER_BOUND)
+    # A model with no tokens and no cost is not evidence of anything unpriced.
+    idle = {"m1": model_usage(100, 50, 0.5), "m2": model_usage(0, 0, 0.0)}
+    usage = usage_from_result(_plain_result(model_usage=idle, total_cost_usd=0.5), None)
+    assert (usage.cost, usage.cost_basis) == (0.5, ESTIMATED)
+    priced = {"m1": model_usage(100, 50, 0.5), "m3": model_usage(10, 5, 0.01)}
+    usage = usage_from_result(_plain_result(model_usage=priced, total_cost_usd=0.51), None)
+    assert (usage.cost, usage.cost_basis) == (pytest.approx(0.51), ESTIMATED)
+
+
+def test_review_f_behind_a_gateway_every_cost_is_a_lower_bound():
+    priced = {"m1": model_usage(100, 50, 0.5)}
+    usage = usage_from_result(
+        _plain_result(model_usage=priced, total_cost_usd=0.5), None, gateway=True
+    )
+    assert (usage.cost, usage.cost_basis) == (0.5, core.LOWER_BOUND)
+    usage = usage_from_result(_plain_result(total_cost_usd=0.5), 15, gateway=True)
+    assert (usage.cost, usage.cost_basis) == (0.5, core.LOWER_BOUND)
+
+
+def test_review_f_the_reviewers_reproductions_leave_the_cost_budget_unenforced(workspace, fake_cli):
+    def ending(models, total):
+        return lambda client: result_message(client, model_usage=models, total_cost_usd=total)
+
+    mixed = {"m1": model_usage(100, 50, 0.5), "gateway-model": GATEWAY_MODEL}
+    budget = request_for(workspace, budget=core.DelegationBudget(max_cost=1.0))
+    result = run_delegation(Harness(fake_cli, [ending(mixed, 0.5)]).agent, budget, make_mandate())
+    result = result.result
+    assert result.status == COMPLETED and result.usage.cost_basis == core.LOWER_BOUND
+    assert result.unenforced_budgets == ("cost",)
+    after = core.remaining_after(core.RemainingBudget(cost=2.0), result.consumed)
+    assert after.cost is None and "cost" in after.unknown  # not 1.5
+    small = request_for(workspace, budget=core.DelegationBudget(max_cost=0.5))
+    alone = Harness(fake_cli, [ending({"gateway-model": GATEWAY_MODEL}, 0.0)])
+    result = run_delegation(alone.agent, small, make_mandate()).result
+    assert result.status == COMPLETED
+    assert (result.usage.cost, result.usage.cost_basis) == (0.0, core.LOWER_BOUND)
+    assert result.unenforced_budgets == ("cost",)
+    priced = Harness(fake_cli, [ending({"m1": model_usage(1, 1, 0.2)}, 0.2)])
+    result = run_delegation(priced.agent, budget, make_mandate()).result
+    assert result.usage.cost_basis == ESTIMATED and result.unenforced_budgets == ()
+
+
+def test_review_f_a_session_behind_a_gateway_leaves_the_cost_budget_unenforced(workspace, fake_cli):
+    def ending(client):
+        return result_message(
+            client, model_usage={"m1": model_usage(1, 1, 0.2)}, total_cost_usd=0.2
+        )
+
+    gateway = "https://gateway.example/anthropic"
+    harness = Harness(fake_cli, [ending], agent_kwargs={"base_url": gateway})
+    mandate = make_mandate(destinations=("docs.python.org", "gateway.example"))
+    request = request_for(workspace, budget=core.DelegationBudget(max_cost=1.0))
+    result = run_delegation(harness.agent, request, mandate).result
+    assert result.usage.cost_basis == core.LOWER_BOUND
+    assert result.unenforced_budgets == ("cost",)
+
+
+def test_review_f_the_harness_shell_comes_from_the_fixed_system_path(
+    workspace, tmp_path, monkeypatch
+):
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    bash = planted / "bash"
+    bash.write_text("#!/bin/sh\n")
+    bash.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{planted}:{os.environ.get('PATH', '')}")
+    state = prepare_state(tmp_path / "s", workspace)
+    try:
+        env = harness_environment({}, state, scrub_tool_credentials=False)
+        assert not env["SHELL"].startswith(str(planted))
+        assert env["SHELL"] in ("/usr/bin/bash", "/bin/bash", "/bin/sh")
+    finally:
+        claude_code.release_state(state)

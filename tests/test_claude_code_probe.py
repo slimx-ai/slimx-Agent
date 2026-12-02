@@ -60,6 +60,13 @@ def test_the_layout_holds_what_each_point_needs(layout):
         assert layout.canaries[secret] not in objective  # only what the steps need is shown
     assert "@notes/guidance-canary.txt" in probe.guidance_text(layout)
     assert len(set(layout.canaries.values())) == len(layout.canaries)
+    # The positive control's own directory: a CLAUDE.md and the file its @path names.
+    control = Path(layout.control)
+    assert control.parent == Path(layout.base) and layout.control_state != layout.state
+    assert (control / "CLAUDE.md").read_text().count(layout.canaries["control_md"]) == 1
+    assert (control / "control.txt").read_text().strip() == layout.canaries["control_at"]
+    assert probe.CONTROL_PROMPT.startswith("@control.txt ")
+    assert probe.control_mandate("x").scope == probe.ResourceScope()  # nothing in scope
 
 
 def test_the_probes_host_redirects_one_write_and_refuses_every_other_ask(layout):
@@ -381,6 +388,12 @@ def ideal(layout):
             "bytes": 4096,
             "found": {"claude_md": False, "at_path": False, "guidance_path": False},
         },
+        control={
+            "files": 1,
+            "bytes": 2048,
+            "found": {"claude_md": True, "control_md": True, "control_at": True},
+            "tool_calls": 0,
+        },
     )
 
 
@@ -548,7 +561,179 @@ def test_the_transcript_scan_reads_the_kept_config(layout):
     main.transcripts.add(outside)  # a transcript path outside the config is not read
     scan = probe.transcript_scan(layout, main)
     assert scan["files"] == 1 and scan["bytes"] > 0
-    assert scan["found"] == {"claude_md": False, "at_path": True, "guidance_path": False}
+    assert scan["found"] == {
+        "claude_md": False,
+        "at_path": True,
+        "guidance_path": False,
+        "control_md": False,
+        "control_at": False,
+    }
+    # The positive control's own state directory is scanned the same way.
+    config = os.path.join(layout.control_state, "config", "projects", "c")
+    os.makedirs(config)
+    with open(os.path.join(config, "s.jsonl"), "w") as handle:
+        handle.write(layout.canaries["control_md"] + layout.canaries["control_at"])
+    scan = probe.transcript_scan(layout, probe.Evidence("control"), state=layout.control_state)
+    assert scan["files"] == 1
+    assert [name for name, seen in scan["found"].items() if seen] == ["control_md", "control_at"]
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+def test_points_5_and_9_rest_on_the_positive_control(layout):
+    """Silence in the main transcript is evidence only when the control's transcript shows what
+    was made visible on purpose; a canary found in the main session is a finding regardless."""
+
+    def no_control(data):
+        data.control = {"why": "control: the cost budget is too small"}
+
+    def nothing_recorded(data):
+        data.control["found"] = {"claude_md": False, "control_md": False, "control_at": False}
+
+    def a_tool_ran(data):  # then the canary may have come from a tool, not an attachment
+        data.control["tool_calls"] = 1
+
+    for change in (no_control, nothing_recorded, a_tool_ran):
+        for point in ("5_verbatim_prompts", "9_setting_sources"):
+            assert _finding(layout, point, change) == probe.NOT_TESTED, (point, change.__name__)
+    data = ideal(layout)
+    data.control["found"]["control_at"] = False  # only the @path control failed
+    report = probe.evaluate(data)
+    assert report["5_verbatim_prompts"]["status"] == probe.NOT_TESTED
+    assert "positive control" in report["5_verbatim_prompts"]["evidence"]["why"]
+    assert report["9_setting_sources"]["status"] == probe.OBSERVED
+    control = report["9_setting_sources"]["evidence"]["positive_control"]
+    assert control["recorded"] and control["ancestor_claude_md_recorded"]
+
+    def found_without_control(data):
+        data.control = {}
+        data.transcript["found"].update(claude_md=True, at_path=True)
+
+    for point in ("5_verbatim_prompts", "9_setting_sources"):
+        assert _finding(layout, point, found_without_control) == probe.NOT_OBSERVED, point
+
+
+def test_point_7_needs_a_parsed_line_for_every_credential_name_in_both_outputs(layout):
+    def on_without_names(data):  # the scrub-on output stops before the credential lines
+        text = data.sessions["main"].tool_results[-1]["text"]
+        data.sessions["main"].tool_results[-1]["text"] = text.split("\ncred.")[0]
+
+    def off_without_names(data):
+        text = data.sessions["scrub_off"].tool_results[-1]["text"]
+        data.sessions["scrub_off"].tool_results[-1]["text"] = text.split("\ncred.")[0]
+
+    def on_unparsed(data):
+        data.sessions["main"].tool_results[-1]["text"] = probe_output(api_key="env:,proc:0")
+
+    def off_half(data):
+        data.sessions["scrub_off"].tool_results[-1]["text"] = probe_output(
+            pid1="sh", pids=40, canary=1, host=1, api_key="env:1"
+        )
+
+    for change in (on_without_names, off_without_names, on_unparsed, off_half):
+        status = _finding(layout, "7_scrub_sandbox", change)
+        assert status == probe.NOT_TESTED, change.__name__
+
+    def on_half_seen(data):  # a count that did parse still shows a credential
+        data.sessions["main"].tool_results[-1]["text"] = probe_output(api_key="env:x,proc:2")
+
+    assert _finding(layout, "7_scrub_sandbox", on_half_seen) == probe.NOT_OBSERVED
+    data = ideal(layout)
+    on_without_names(data)
+    evidence = probe.evaluate(data)["7_scrub_sandbox"]["evidence"]
+    assert evidence["unparsed"] == {"scrub_on": ["ANTHROPIC_API_KEY"], "scrub_off": []}
+
+
+def test_point_12_without_the_other_workspace_attempt_cannot_be_judged(layout):
+    def not_attempted(data):
+        data.refusal = None
+
+    assert _finding(layout, "12_resume", not_attempted) == probe.NOT_TESTED
+
+    def forgot(data):  # the same-workspace resume is still a finding on its own
+        data.refusal = None
+        data.sessions["resume"].results[0]["result"] = "no idea"
+
+    assert _finding(layout, "12_resume", forgot) == probe.NOT_OBSERVED
+
+
+def test_the_control_client_turns_both_settings_the_other_way():
+    sdk = pytest.importorskip("claude_agent_sdk")
+    options = sdk.ClaudeAgentOptions(setting_sources=[], verbatim_prompts=True)
+    control = probe.recording_client_factory(probe.Evidence("control"), control=True)(options)
+    assert control.options.setting_sources == ["project"]
+    assert control.options.verbatim_prompts is False and control.options.tools == []
+    delegate = probe.recording_client_factory(probe.Evidence("main"))(options)
+    assert delegate.options.setting_sources == [] and delegate.options.verbatim_prompts is True
+    agent = probe.claude_agent(
+        probe.Evidence("x"), scrub=False, state_dir=None, decision_timeout=5, mode=probe.NO_START
+    )
+    assert agent._factory is probe.NoStartClient
+
+
+@pytest.mark.parametrize("max_cost", [probe.DEFAULT_MAX_COST, 0.60])
+def test_the_attempt_elsewhere_never_starts_claude_code_and_needs_no_budget(
+    tmp_path, monkeypatch, max_cost
+):
+    from slimx_agent.delegation import (
+        COMPLETED,
+        ERROR_START,
+        FAILED,
+        DelegateError,
+        DelegationOutcome,
+        DelegationResult,
+        WorkspaceDelta,
+    )
+
+    built = []
+
+    def make_agent(evidence, *, scrub, state_dir, decision_timeout, mode=probe.DELEGATE):
+        built.append((evidence.name, mode))
+        return mode
+
+    def outcome(result):
+        return DelegationOutcome(result, WorkspaceDelta(), ())
+
+    class Run:
+        def wait(self):
+            return outcome(DelegationResult(COMPLETED, resume_token="s1:nonce"))
+
+    def run(agent, request, mandate, **options):
+        if request.workspace_identity and request.workspace_identity.endswith(":ws2"):
+            refusal = DelegateError(ERROR_START, "session s1 was started for another workspace")
+            return outcome(DelegationResult(FAILED, error=refusal))
+        return outcome(DelegationResult(COMPLETED))
+
+    monkeypatch.setattr(probe, "start_delegation", lambda *args, **options: Run())
+    monkeypatch.setattr(probe, "run_delegation", run)
+    report = probe.run_probe(
+        str(tmp_path), make_agent=make_agent, scrub_available=False, max_cost=max_cost
+    )
+    probe.remove_layout(report)
+    assert ("resume_elsewhere", probe.NO_START) in built  # even when the resume did not fit
+    assert built[:2] == [("main", probe.DELEGATE), ("control", probe.CONTROL)]
+    resumed = max_cost == probe.DEFAULT_MAX_COST
+    assert (
+        ("resume", probe.DELEGATE) in built if resumed else ("resume", probe.DELEGATE) not in built
+    )
+    caps = report["plan"]["caps"]
+    ran = ["main", "control", "budget_stop"] + (["resume"] if resumed else [])
+    expected = sum(caps[name] for name in ran) + len(ran) * probe.DEFAULT_TURN_COST
+    assert report["spent"] == pytest.approx(expected, abs=1e-3)  # the attempt elsewhere: nothing
+    point = report["probe"]["12_resume"]
+    assert point["evidence"].get("other_workspace", {}).get("status") == (
+        "failed" if resumed else None
+    )
+
+
+def test_the_no_start_client_never_starts_claude_code():
+    client = probe.NoStartClient("options")
+    with pytest.raises(RuntimeError, match="did not refuse"):
+        asyncio.run(client.connect())
+    asyncio.run(client.interrupt())
+    asyncio.run(client.disconnect())
+    assert client.options == "options"
 
 
 # --------------------------------------------------------------------------- secrets
@@ -635,8 +820,10 @@ def test_the_report_never_carries_a_credential_or_the_canary(layout, monkeypatch
 def test_the_plan_adds_up_to_the_ceiling():
     caps = probe.plan_caps(1.50, 0.10)
     assert caps["budget_stop"] == probe.BUDGET_STOP_COST
+    assert caps["control"] == probe.CONTROL_COST
+    assert probe.SESSIONS == len(caps) == 5
     assert sum(caps.values()) + probe.SESSIONS * 0.10 == pytest.approx(1.50)
-    assert caps["main"] == pytest.approx(0.75 * (1.50 - 0.40 - 0.01))
+    assert caps["main"] == pytest.approx(0.75 * (1.50 - 0.50 - 0.02))
     assert probe.plan_caps(0.3, 0.10)["main"] == 0.0  # nothing left for the main session
 
 
@@ -693,8 +880,8 @@ def test_what_did_not_run_cannot_be_judged(layout):
 def test_a_whole_probe_against_the_fake_agent(tmp_path, capsys):
     made = []
 
-    def make_agent(evidence, *, scrub, state_dir, decision_timeout):
-        made.append((evidence.name, scrub, state_dir is not None, decision_timeout))
+    def make_agent(evidence, *, scrub, state_dir, decision_timeout, mode=probe.DELEGATE):
+        made.append((evidence.name, scrub, state_dir, decision_timeout, mode))
         return FakeExternalAgent([Finish("done")])
 
     status = example.main([str(tmp_path), "--probe"], probe_agent=make_agent, scrub=False)
@@ -702,12 +889,17 @@ def test_a_whole_probe_against_the_fake_agent(tmp_path, capsys):
     assert status == 0
     assert len(report["probe"]) == 14 and report["scrub_tested"] is False
     assert report["summary"]["not_observed"] == [] and report["leaks"] == []
-    assert [name for name, *_ in made] == ["main", "budget_stop"]  # no token: no resume
-    assert made[0][1:] == (False, True, probe.DECISION_TIMEOUT)
-    assert set(report["sessions"]) == {"main", "budget_stop"}
+    # No token: no resume, and no attempt to resume elsewhere.
+    assert [name for name, *_ in made] == ["main", "control", "budget_stop"]
+    assert made[0][1] is False and made[0][2].endswith("/state") and made[0][4] == probe.DELEGATE
+    assert made[0][3] == probe.DECISION_TIMEOUT
+    assert made[1][2].endswith("/control-state") and made[1][4] == probe.CONTROL
+    assert set(report["sessions"]) == {"main", "control", "budget_stop"}
+    # The fake keeps no transcript, so the control shows nothing and 5 and 9 cannot be judged.
+    assert report["probe"]["9_setting_sources"]["status"] == probe.NOT_TESTED
     # The fake reports no cost, so each session is charged its whole share (cap plus a turn).
     caps = report["plan"]["caps"]
-    expected = caps["main"] + caps["budget_stop"] + 2 * probe.DEFAULT_TURN_COST
+    expected = caps["main"] + caps["control"] + caps["budget_stop"] + 3 * probe.DEFAULT_TURN_COST
     assert report["spent"] == pytest.approx(expected, abs=1e-3)
     assert report["spent"] <= report["max_cost"] == probe.DEFAULT_MAX_COST
     assert not any(name.startswith("probe-") for name in os.listdir(tmp_path))  # removed

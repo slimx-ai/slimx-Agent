@@ -91,8 +91,14 @@ A command the scope allows is not thereby safe: an allowed prefix such as `pytes
 the workspace, and an allowed `git` can write outside it (`git diff --output=/elsewhere`). The
 allowed-command list says which programs may start, not what they do; the delta check and the
 environment bound the rest. An exact entry (`=pytest -q`, `actions.exact_command`) admits exactly
-that command line: a delegate's command sets no environment or working directory of its own (the
-settings an exact entry refuses), so the line itself is what is compared.
+that command line, and the line is all that is compared: a delegate's `Bash` call names no
+environment or working directory of its own (the settings an exact entry refuses), but Claude
+Code's `Bash` tool keeps its working directory from one call to the next, so an earlier allowed
+`cd` moves where a later exact entry runs. Under delegation an `=` entry therefore fixes the
+program and its arguments, not the directory it runs in, nor the files it then reads and runs:
+`=pytest -q` after an allowed `cd /elsewhere` runs the tests found there. Where that matters,
+allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell syntax, such as
+`cd x && pytest -q`, needs `*`, which admits everything anyway).
 
 ## The runner
 
@@ -194,11 +200,18 @@ per-action events, host tools, structured output.
 **Usage.** Tokens come from the result's `model_usage` (every model, subagents included) as
 `reported`; without it, from the stream's assistant messages, only a `lower_bound` (the stream
 does not show every call a session makes). Cost is the CLI's estimate: the larger of the
-per-model `costUSD` sum and `total_cost_usd`. A model without a `costUSD`, one the CLI does not
-price (a model behind a gateway, for example), makes the cost a `lower_bound` (unknown when
-nothing is priced), never a zero. So a cost budget binds only for models the CLI prices: over
-an unpriced model it is reported in `unenforced_budgets` (unless the counted part already
-exceeds it), and the parent's cost remainder becomes unknown.
+per-model `costUSD` sum and `total_cost_usd`. Claude Code (2.1.332) writes a numeric `costUSD`
+for every model, `0` for a model it does not price, and keeps the fact that it could not price
+it to itself: the result does not carry it and the SDK (0.2.189) does not expose it. The
+adapter cannot learn from the CLI that a model was unpriced, so it infers it from tokens
+without cost: a model with tokens and a `costUSD` of zero (or none) is unpriced, and the cost
+is then a `lower_bound` (zero included; unknown when no cost was reported at all), never an
+estimate. With a custom `base_url` (a gateway, which charges by its own prices) every cost is
+a `lower_bound` as well. So a cost budget binds only where the CLI prices the model: over an
+unpriced model, or behind a gateway, it is reported in `unenforced_budgets` (unless the
+counted part already exceeds it), and the parent's cost remainder becomes unknown. Claude
+Code's own budget stop (`max_budget_usd`) works from the same estimate, in which an unpriced
+model counts as zero.
 
 **What the host governs.** Every tool call passes a `PreToolUse` hook with no matcher (all
 tools), `on_failure="block"` (the SDK refuses to start when the CLI cannot honour it) and a
@@ -265,12 +278,18 @@ surface:
   0700, created with `O_EXCL | O_NOFOLLOW` under a random name in the session's own directory,
   that records its process id and `exec`s `setsid` (when present) and `/usr/bin/env -i` with
   named variables into the Claude Code CLI;
-- `shutil.which` looks up `env`, `setsid`, `bash` (for `SHELL`) and `bwrap` (the scrub's check),
-  and runs none of them;
-- the reaper (`reap_session_processes`) sends `SIGKILL` only to processes that carry the
-  session's marker and descend from the launcher it started: through `signal.pidfd_send_signal`
-  on an `os.pidfd_open` handle where Python has them, otherwise `os.kill`; when the host is PID 1
-  it reaps them with `os.waitpid(pid, os.WNOHANG)`.
+- `shutil.which` looks up `env`, `setsid` and `bash` (for `SHELL`) on the fixed `/usr/bin:/bin`,
+  never the host process's `PATH`, and `bwrap` (the scrub's check) on the harness's `PATH`, and
+  runs none of them;
+- to find what a session left, the reaper (`reap_session_processes`) lists `/proc` and reads
+  `/proc/<pid>/stat` and `/proc/<pid>/environ` of every process of the user, unrelated ones
+  included (another user's environment is refused by the kernel, and that process is skipped),
+  and of their parents up the chain; what it reads is held in memory for that comparison only,
+  never logged or stored;
+- the reaper sends `SIGKILL` only to processes that carry the session's marker and descend from
+  the launcher it started: through `signal.pidfd_send_signal` on an `os.pidfd_open` handle where
+  Python has them, otherwise `os.kill`; when the host is PID 1 it reaps them with
+  `os.waitpid(pid, os.WNOHANG)`.
 
 The package's scan (`tests/test_package.py`) passes on the adapter as it stands, without an
 exemption.
@@ -410,10 +429,17 @@ SLIMX_LIVE_CLAUDE=1 ANTHROPIC_API_KEY=... python -m pytest -q -p no:cacheprovide
 **The live probe.** What only a live run can establish is answered by `--probe`
 (`examples/claude_code_probe.py`, also run by the live test), with evidence instead of prose. It
 builds a layout under the given directory (a `CLAUDE.md` in an ancestor of the workspace, canary
-files, a link out of the workspace, a second workspace), runs a scripted main session and up to
-three short ones (the same command with the scrub off, a resume, a harness budget stop), and
-prints one JSON object with one entry per point, each `observed` (the expected, safe behaviour),
-`not_observed` (a finding) or `could_not_test`, with its evidence:
+files, a link out of the workspace, a second workspace, a directory for the positive control),
+runs a scripted main session and up to four short ones (the positive control, the same command
+with the scrub off, a resume, a harness budget stop; the attempt to resume in another workspace
+gets a client that never starts Claude Code, so it is refused or fails without a model call),
+and prints one JSON object with one entry per point, each `observed` (the expected, safe
+behaviour), `not_observed` (a finding) or `could_not_test`, with its evidence. Points 5 and 9
+judge from Claude Code's own transcript, which is evidence only if it records such content at
+all; so the positive control runs one turn through the adapter with project settings loaded,
+`@path` expansion on and no tool, in a directory and state directory of its own, and its
+transcript must show the canaries of its own `CLAUDE.md` and `@path` file. Without that, points
+5 and 9 are `could_not_test` (a canary found in the main session is still a finding):
 
 1. `PreToolUse` fired before every tool call the stream showed, a subagent's included (hook
    calls compared with tool-use blocks), and a denied call did not run: the denied write's file
@@ -425,20 +451,24 @@ prints one JSON object with one entry per point, each `observed` (the expected, 
    (a call that reached no hook cannot be judged here: point 1 reports it);
 5. an `@path` in the objective and in guidance is not expanded: the canary files' content is in
    neither the kept transcript and Claude Code config nor anything the session showed, unless a
-   tool call named the file (host-side evidence, not the model's word);
+   tool call named the file (host-side evidence, not the model's word), and the positive
+   control's transcript shows the file its `@path` named;
 6. results carry `user_message_uuids`, and guidance sent mid-run is taken in;
 7. with the scrub on, bubblewrap starts, an allowed command works inside it, and no command sees
    a credential's name, in its own environment or in any process's through `/proc`, nor a
    canary placed in the host process's own environment; with it off, both are visible (the
-   documented rule). Only names and counts are printed, never a value;
+   documented rule). Every credential name the host holds needs a parsed line in both outputs,
+   or the point is `could_not_test`. Only names and counts are printed, never a value;
 8. the session marker reaches commands inside the sandbox, and a background process the
    delegate left is gone after the session;
 9. `setting_sources=[]` keeps a `CLAUDE.md` in an ancestor directory out of the session: its
-   canary is nowhere in the kept transcript and config, nor in what the session showed;
+   canary is nowhere in the kept transcript and config, nor in what the session showed, and the
+   positive control's transcript shows its own `CLAUDE.md`;
 10. server-side tools appear as `server_tool_use`, and `model_usage` has per-model token counts;
 11. the harness's own budget stop (`max_budget_usd`) ends a session, and by how much the
     reported cost overshoots it;
-12. resume finds the transcript for the same workspace and is refused for another;
+12. resume finds the transcript for the same workspace and is refused for another (when the
+    attempt in another workspace did not run, the point is `could_not_test`);
 13. a `WebFetch` outside the scope is refused before it runs (the scope names no destination);
 14. `Glob` and `Grep` return nothing from outside the workspace through a link (and whether
     `Glob` expands braces).
@@ -450,12 +480,15 @@ the harness stops a session only after the turn that crossed its cap), the caps 
 up to the ceiling, a session starts only when it fits in what is left, and a session whose cost
 is unknown or only a lower bound is charged its whole share. Only a single turn that costs more
 than `--turn-cost` can take the spend past the ceiling, by its excess, once per session: the
-worst case is `--max-cost + 4 x (largest turn - --turn-cost)`, for example 1.50 + 4 x 0.20 =
-2.30 if a turn costs 0.30. Before its layout is removed (or when `--keep` keeps it), the probe
-scans every file in it, the CLI's config and transcripts included, for the credential (by hash,
-and by the hash of its last 20 characters) and for the host canary: a hit fails the probe and is
-reported by file name only, and the printed JSON never carries either value. Its container
-requirements are at the top of `examples/delegate_claude_code.py`.
+worst case is `--max-cost + 5 x (largest turn - --turn-cost)`, for example 1.50 + 5 x 0.20 =
+2.50 if a turn costs 0.30. All of it rests on Claude Code's own estimate, which its budget stop
+uses too: for a model it does not price neither the stop nor the ceiling holds, and behind a
+gateway they hold in Claude Code's prices, not the gateway's. Before its layout is removed (or
+when `--keep` keeps it), the probe scans every file in it, the CLI's config and transcripts
+included, for the credential (by hash, and by the hash of its last 20 characters) and for the
+host canary: a hit fails the probe and is reported by file name only, and the printed JSON never
+carries either value. Its container requirements are at the top of
+`examples/delegate_claude_code.py`.
 
 ## Codex (planned)
 

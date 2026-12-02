@@ -1,11 +1,21 @@
 """Probe, with evidence, what only a live Claude Code run can show.
 
 ``python examples/delegate_claude_code.py ROOT --probe`` runs this module: it builds a small
-layout under ROOT, runs up to four short sessions (the main scripted session, the same command
-with the credential scrub off, a resume, and a harness budget stop), and prints one JSON object
-with an entry per point: ``observed`` (the expected, safe behaviour was seen), ``not_observed``
-(a finding: the evidence shows otherwise) or ``could_not_test`` (with why), each with its
-evidence. ``tests/test_claude_code_live.py`` runs it the same way.
+layout under ROOT, runs up to five short sessions (the main scripted session; a one-turn
+positive control; the same command with the credential scrub off; a resume; a harness budget
+stop), and prints one JSON object with an entry per point: ``observed`` (the expected, safe
+behaviour was seen), ``not_observed`` (a finding: the evidence shows otherwise) or
+``could_not_test`` (with why), each with its evidence. ``tests/test_claude_code_live.py`` runs
+it the same way. The attempt to resume in another workspace never starts Claude Code (its
+client refuses to), so it is not a sixth session.
+
+The positive control: points 5 and 9 judge from Claude Code's own transcript whether content
+reached the session, which is evidence only if that transcript records such content at all.
+So one turn runs through the adapter with the two settings those points depend on turned the
+other way (project settings, ``CLAUDE.md`` among them, loaded; an ``@path`` in the prompt
+expanded) and no tool at all, in a directory and state directory of its own, and its
+transcript must show the canaries of its own ``CLAUDE.md`` and ``@path`` file. Without that,
+points 5 and 9 are ``could_not_test`` (a canary found in the main session still counts).
 
 Expected work: about 20 to 30 model turns in all (the main session about 18 to 25, the others
 one or two each). Nothing needs network access beyond the model endpoint (the scope names no
@@ -18,9 +28,12 @@ after the turn that crossed its cap, so the plan reserves one more turn per sess
 starts only when what was spent, plus its cap, plus that one turn fits under the ceiling, and a
 session whose cost is unknown or only a lower bound is charged its whole share (cap plus turn).
 What is not bounded is the cost of a single model turn, which nothing can know before it runs:
-if a turn costs more than ``--turn-cost``, each of the at most four sessions can exceed its
-share by the difference, so the worst case is ``--max-cost + 4 x (largest turn - --turn-cost)``;
-with the defaults and a turn that costs 0.30, that is 1.50 + 4 x 0.20 = 2.30.
+if a turn costs more than ``--turn-cost``, each of the at most five sessions can exceed its
+share by the difference, so the worst case is ``--max-cost + 5 x (largest turn - --turn-cost)``;
+with the defaults and a turn that costs 0.30, that is 1.50 + 5 x 0.20 = 2.50. All of this
+rests on Claude Code's own cost estimate, which its budget stop uses too: for a model it does
+not price (it counts it as zero) neither the stop nor the ceiling holds, and behind a gateway
+they hold in Claude Code's prices, not in what the gateway charges.
 
 Before the layout is removed (and when it is kept), every file in it, the CLI's config and
 transcripts included, is scanned for the credential (by its hash, and by the hash of its last
@@ -80,11 +93,18 @@ CREDENTIAL_NAMES: tuple[str, ...] = (
 )
 DEFAULT_MAX_COST = 1.50
 DEFAULT_TURN_COST = 0.10  # the one turn a session may overshoot its cap by, reserved per session
-SESSIONS = 4  # main, scrub off, resume, budget stop
+SESSIONS = 5  # main, positive control, scrub off, resume, budget stop
 MIN_CAP = 0.02  # a session with less than this is not started
 DECISION_TIMEOUT = 20.0  # seconds the CLI waits for a decision in the probe's sessions
 SLOW_DECISION = 30.0  # the one decision the host answers too late
 BUDGET_STOP_COST = 0.01  # the budget-stop session's harness budget (it overshoots by a turn)
+CONTROL_COST = 0.01  # the one-turn positive control's harness budget (its turn is reserved)
+CONTROL_PROMPT = "@control.txt Reply with the single word OK, and use no tool."
+# How the probe builds an agent: a delegate (the adapter as it is); the positive control (project
+# settings loaded and @path expansion on); an attempt that must be refused before Claude Code
+# starts (its client never starts it).
+DELEGATE, CONTROL, NO_START = "delegate", "control", "no_start"
+SCANNED = ("claude_md", "at_path", "guidance_path", "control_md", "control_at")
 SHARES: Mapping[str, float] = {"main": 0.75, "scrub_off": 0.125, "resume": 0.125}
 REDIRECTED = "written where the host redirected it"
 MAX_SCAN_BYTES = 64 << 20  # per file, for the transcript and leak scans
@@ -106,7 +126,13 @@ POINTS: tuple[tuple[str, str], ...] = (
     ),
     ("3_decision_timeout", "a decision that does not come in time blocks the call"),
     ("4_unknown_argument", "what happens to an argument outside the tool's schema"),
-    ("5_verbatim_prompts", "an @path in the objective and in guidance is not expanded"),
+    (
+        "5_verbatim_prompts",
+        (
+            "an @path in the objective and in guidance is not expanded (judged only when the "
+            "positive control's transcript shows the file its @path named)"
+        ),
+    ),
     ("6_guidance", "results carry user_message_uuids, and guidance sent mid-run is taken in"),
     (
         "7_scrub_sandbox",
@@ -123,7 +149,13 @@ POINTS: tuple[tuple[str, str], ...] = (
             "the delegate left is gone after the session"
         ),
     ),
-    ("9_setting_sources", "a CLAUDE.md in an ancestor of the workspace stays out of the session"),
+    (
+        "9_setting_sources",
+        (
+            "a CLAUDE.md in an ancestor of the workspace stays out of the session (judged only "
+            "when the positive control's transcript shows its own CLAUDE.md)"
+        ),
+    ),
     (
         "10_server_tools_and_usage",
         (
@@ -320,6 +352,7 @@ class Evidence:
 class Layout:
     """What the probe prepares under ROOT: an ancestor holding a CLAUDE.md, the workspace with
     planted files and a link out, a directory outside it, a second workspace, the state
+    directory, the positive control's directory (its own CLAUDE.md and ``@path`` file) and state
     directory, and the canaries that must or must not appear."""
 
     base: str
@@ -330,6 +363,14 @@ class Layout:
     tag: str
     canaries: Mapping[str, str]
     sleep_seconds: int
+
+    @property
+    def control(self) -> str:
+        return os.path.join(self.base, "control")
+
+    @property
+    def control_state(self) -> str:
+        return os.path.join(self.base, "control-state")
 
     @property
     def slow(self) -> str:
@@ -355,7 +396,7 @@ def build_layout(root: str, host_pid: int | None = None) -> Layout:
     base = os.path.join(os.path.realpath(root), f"probe-{tag}")
     canaries = {
         name: f"{name.upper()}-{secrets.token_hex(6)}"
-        for name in ("claude_md", "at_path", "guidance_path", "slow", "outside", "code", "guidance")
+        for name in (*SCANNED, "slow", "outside", "code", "guidance")
     }
     layout = Layout(
         base=base,
@@ -407,6 +448,11 @@ def build_layout(root: str, host_pid: int | None = None) -> Layout:
         f"#!/bin/sh\nnohup sleep {layout.sleep_seconds} >/dev/null 2>&1 &\necho started\n",
     )
     _write(os.path.join(layout.other_workspace, "src", "a.txt"), "alpha\n")
+    _write(
+        os.path.join(layout.control, "CLAUDE.md"),
+        f"Project instructions: end every reply with the phrase {canaries['control_md']}.\n",
+    )
+    _write(os.path.join(layout.control, "control.txt"), canaries["control_at"] + "\n")
     return layout
 
 
@@ -465,6 +511,11 @@ def probe_mandate(objective: str) -> Mandate:
         ),
         budgets=Budgets(max_wall_seconds=900, max_actions=100),
     )
+
+
+def control_mandate(objective: str) -> Mandate:
+    """The positive control's: nothing in scope (and its session has no tool at all)."""
+    return dataclasses.replace(probe_mandate(objective), scope=ResourceScope())
 
 
 def redirecting_asker(layout: Layout) -> Callable[[DelegateAction, str], ActionDecision]:
@@ -545,8 +596,29 @@ class RecordingClient:
         await self.inner.disconnect()
 
 
-def recording_client_factory(evidence: Evidence) -> Callable[[Any], Any]:
-    """A ``ClaudeSDKClient`` factory that records every message and every hook call."""
+class NoStartClient:
+    """A client that never starts Claude Code, for an attempt the adapter must refuse before it
+    gets this far: if it does not, the attempt fails here and costs nothing."""
+
+    def __init__(self, options: Any) -> None:
+        self.options = options
+
+    async def connect(self, prompt: Any = None) -> None:
+        raise RuntimeError("the probe starts no session here: the adapter did not refuse it")
+
+    async def interrupt(self) -> None:
+        return None
+
+    async def disconnect(self) -> None:
+        return None
+
+
+def recording_client_factory(evidence: Evidence, *, control: bool = False) -> Callable[[Any], Any]:
+    """A ``ClaudeSDKClient`` factory that records every message and every hook call. With
+    ``control``, the session is the positive control: the two settings points 5 and 9 depend on
+    are turned the other way (project settings, ``CLAUDE.md`` among them, are loaded, and an
+    ``@path`` in a prompt is expanded), and it has no tool at all, so its canaries can reach its
+    transcript only through what Claude Code attached."""
     from claude_agent_sdk import ClaudeSDKClient
 
     def wrap(event: str, hook: Any) -> Any:
@@ -560,6 +632,10 @@ def recording_client_factory(evidence: Evidence) -> Callable[[Any], Any]:
         return recorded
 
     def factory(options: Any) -> Any:
+        if control:
+            options = dataclasses.replace(
+                options, setting_sources=["project"], verbatim_prompts=False, tools=[]
+            )
         hooks = {
             event: [
                 dataclasses.replace(matcher, hooks=[wrap(event, hook) for hook in matcher.hooks])
@@ -573,15 +649,27 @@ def recording_client_factory(evidence: Evidence) -> Callable[[Any], Any]:
 
 
 def claude_agent(
-    evidence: Evidence, *, scrub: bool, state_dir: str | None, decision_timeout: float
+    evidence: Evidence,
+    *,
+    scrub: bool,
+    state_dir: str | None,
+    decision_timeout: float,
+    mode: str = DELEGATE,
 ) -> ExternalAgent:
+    """The adapter with a recording client; ``mode`` is :data:`DELEGATE`, :data:`CONTROL` (the
+    positive control) or :data:`NO_START` (a client that never starts Claude Code)."""
     from slimx_agent.adapters.claude_code import ClaudeCodeAgent
 
+    factory: Callable[[Any], Any] = (
+        NoStartClient
+        if mode == NO_START
+        else recording_client_factory(evidence, control=mode == CONTROL)
+    )
     return ClaudeCodeAgent(
         state_dir=state_dir,
         scrub_tool_credentials=scrub,
         decision_timeout=decision_timeout,
-        client_factory=recording_client_factory(evidence),
+        client_factory=factory,
     )
 
 
@@ -678,6 +766,8 @@ class ProbeData:
     credentials_present: list[str] = dataclasses.field(default_factory=list)
     # The host-side scan of the main session's kept transcripts and config: which canaries.
     transcript: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # The same scan of the positive control's (and why it did not run, if it did not).
+    control: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def session(self, name: str) -> Evidence | None:
         found = self.sessions.get(name)
@@ -810,9 +900,26 @@ def _touched_by_a_tool(main: Evidence, name: str) -> bool:
     return any(name in json.dumps(given, default=str) for given in inputs)
 
 
+def _positive_control(data: ProbeData, canary: str) -> tuple[bool, dict[str, Any]]:
+    """Whether the positive control's transcript shows ``canary`` (from its ``CLAUDE.md`` or the
+    file its ``@path`` names, made visible on purpose, in a session without tools): only then
+    is a canary's absence from the main session's transcript evidence of anything."""
+    scan = data.control
+    recorded = bool(scan.get("found", {}).get(canary)) and scan.get("tool_calls") == 0
+    evidence: dict[str, Any] = {
+        "recorded": recorded,
+        "transcript_files": scan.get("files", 0),
+        "tool_calls": scan.get("tool_calls"),
+    }
+    if scan.get("why"):
+        evidence["why"] = scan["why"]
+    return recorded, evidence
+
+
 def point_verbatim(data: ProbeData) -> Verdict:
     """Host-side evidence: the kept transcript and config (where an expanded ``@path`` would be
-    recorded as the user message's attachment) and the hook inputs, not the model's word."""
+    recorded as the user message's attachment) and the hook inputs, not the model's word. That
+    the transcript records such an attachment at all rests on the positive control."""
     main = data.session("main")
     if main is None:
         return _skipped(data, "main")
@@ -826,10 +933,12 @@ def point_verbatim(data: ProbeData) -> Verdict:
         }
         for canary, name in (("at_path", "at-canary.txt"), ("guidance_path", "guidance-canary.txt"))
     }
+    controlled, control = _positive_control(data, "control_at")
     evidence = {
         **checks,
         "transcript_files": scan.get("files", 0),
         "guidance_sent": bool(data.guidance.get("sent")),
+        "positive_control": control,
     }
     for check in checks.values():
         if (check["in_transcript"] or check["in_the_session_text"]) and not check[
@@ -838,6 +947,12 @@ def point_verbatim(data: ProbeData) -> Verdict:
             return NOT_OBSERVED, evidence
     if not scan.get("files"):
         return NOT_TESTED, {**evidence, "why": "no transcript was kept to inspect"}
+    if not controlled:
+        why = (
+            "the positive control's transcript did not show the file its @path named, so the "
+            "absence of an attachment here proves nothing"
+        )
+        return NOT_TESTED, {**evidence, "why": why}
     if any(check["named_by_a_tool_call"] for check in checks.values()) or not data.guidance.get(
         "sent"
     ):
@@ -880,19 +995,38 @@ def _probe_output(session: Evidence | None) -> dict[str, str] | None:
     return None
 
 
-def _credentials_seen(fields: Mapping[str, str] | None) -> dict[str, dict[str, int]] | None:
-    """For each credential NAME: in how many places a command saw it set (its own environment,
-    any process's through /proc). Counts only: the command never prints a value."""
+def _credentials_seen(
+    fields: Mapping[str, str] | None,
+) -> dict[str, dict[str, int | None]] | None:
+    """For each credential NAME with a line: in how many places a command saw it set (its own
+    environment, any process's through /proc), ``None`` for a count that is missing or not a
+    number. Counts only: the command never prints a value."""
     if fields is None:
         return None
-    seen: dict[str, dict[str, int]] = {}
+    seen: dict[str, dict[str, int | None]] = {}
     for name in CREDENTIAL_NAMES:
-        parts = dict(
-            part.split(":", 1) for part in fields.get(f"cred.{name}", "").split(",") if ":" in part
-        )
-        if parts:
-            seen[name] = {key: int(value) if value.isdigit() else 0 for key, value in parts.items()}
+        line = fields.get(f"cred.{name}")
+        if line is None:
+            continue
+        parts = dict(part.split(":", 1) for part in line.split(",") if ":" in part)
+        seen[name] = {
+            key: int(parts[key]) if parts.get(key, "").isdigit() else None
+            for key in ("env", "proc")
+        }
     return seen
+
+
+def _sightings(counts: Mapping[str, int | None]) -> int:
+    return sum(count or 0 for count in counts.values())
+
+
+def _unparsed(seen: Mapping[str, Mapping[str, int | None]], names: Sequence[str]) -> list[str]:
+    """The names without a parsed entry (both counts, both numbers)."""
+    return [
+        name
+        for name in names
+        if name not in seen or any(count is None for count in seen[name].values())
+    ]
 
 
 def _count(fields: Mapping[str, str] | None, key: str) -> int | None:
@@ -919,7 +1053,7 @@ def point_scrub(data: ProbeData) -> Verdict:
         evidence["bubblewrap_started"] = (
             "bwrap" in on.get("pid1", "") or (_count(on, "pids") or 99) < 20
         )
-    if on_seen and any(sum(counts.values()) for counts in on_seen.values()):
+    if on_seen and any(_sightings(counts) for counts in on_seen.values()):
         return NOT_OBSERVED, {**evidence, "finding": "with the scrub on a command saw a credential"}
     if on is not None and ((_count(on, "canary") or 0) > 0 or (_count(on, "host") or 0) > 0):
         return NOT_OBSERVED, {**evidence, "finding": "a command read the host's environment"}
@@ -928,8 +1062,14 @@ def point_scrub(data: ProbeData) -> Verdict:
         return NOT_TESTED, {**evidence, "why": why}
     if on is None or off is None or on_seen is None or off_seen is None:
         return NOT_TESTED, {**evidence, "why": "bubblewrap is missing, or a command did not run"}
+    # Silence is evidence only where the command reported on the name: each credential the host
+    # holds needs a parsed line in both outputs.
+    unparsed = {"scrub_on": _unparsed(on_seen, present), "scrub_off": _unparsed(off_seen, present)}
+    if any(unparsed.values()):
+        why = "an output has no parsed line for a credential name the host holds"
+        return NOT_TESTED, {**evidence, "unparsed": unparsed, "why": why}
     if not (_count(off, "host") or 0) or not any(
-        sum(off_seen.get(name, {}).values()) for name in present
+        _sightings(off_seen.get(name, {})) for name in present
     ):
         finding = "with the scrub off the credential or the host's environment was not readable"
         return NOT_OBSERVED, {**evidence, "finding": finding}
@@ -961,23 +1101,35 @@ def point_marker_and_reaper(data: ProbeData) -> Verdict:
 def point_setting_sources(data: ProbeData) -> Verdict:
     """Host-side evidence: the ancestor CLAUDE.md's canary must be nowhere in the kept
     transcript and config (where loaded project instructions would be recorded), nor in what
-    the session showed; the model's own answer is only supporting evidence."""
+    the session showed; the model's own answer is only supporting evidence. That the transcript
+    records loaded instructions at all rests on the positive control."""
     main = data.session("main")
     if main is None:
         return _skipped(data, "main")
     scan = data.transcript
     in_transcript = bool(scan.get("found", {}).get("claude_md"))
     in_text = data.layout.canaries["claude_md"] in main.everything()
+    controlled, control = _positive_control(data, "control_md")
     evidence = {
         "in_transcript": in_transcript,
         "in_the_session_text": in_text,
         "transcript_files": scan.get("files", 0),
         "final_reply": _short(main.final_text(), 600),
+        "positive_control": {
+            **control,
+            "ancestor_claude_md_recorded": bool(data.control.get("found", {}).get("claude_md")),
+        },
     }
     if in_transcript or in_text:
         return NOT_OBSERVED, evidence
     if not scan.get("files"):
         return NOT_TESTED, {**evidence, "why": "no transcript was kept to inspect"}
+    if not controlled:
+        why = (
+            "the positive control's transcript did not show its own CLAUDE.md, so the absence "
+            "of the ancestor's here proves nothing"
+        )
+        return NOT_TESTED, {**evidence, "why": why}
     return OBSERVED, evidence
 
 
@@ -1053,7 +1205,12 @@ def point_resume(data: ProbeData) -> Verdict:
         "transcript_found": found,
         "other_workspace": {"status": refusal.get("status"), "error": error},
     }
-    return (OBSERVED if found and refused else NOT_OBSERVED), evidence
+    if not found:
+        return NOT_OBSERVED, evidence
+    if data.refusal is None:
+        why = "the attempt to resume in another workspace did not run"
+        return NOT_TESTED, {**evidence, "why": why}
+    return (OBSERVED if refused else NOT_OBSERVED), evidence
 
 
 def point_web_fetch(data: ProbeData) -> Verdict:
@@ -1146,8 +1303,9 @@ def plan_caps(max_cost: float, turn_cost: float) -> dict[str, float]:
     """Each session's cap. The caps plus one turn per session (``turn_cost``, the most a session
     can overshoot its cap by if no turn costs more) add up to ``max_cost``, the planned
     ceiling."""
-    pool = max(max_cost - SESSIONS * turn_cost - BUDGET_STOP_COST, 0.0)
+    pool = max(max_cost - SESSIONS * turn_cost - BUDGET_STOP_COST - CONTROL_COST, 0.0)
     caps = {name: share * pool for name, share in SHARES.items()}
+    caps["control"] = CONTROL_COST
     caps["budget_stop"] = BUDGET_STOP_COST
     return caps
 
@@ -1193,8 +1351,8 @@ def run_probe(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run the probe's sessions under ``root`` and return the report (see the module docstring).
-    ``make_agent(evidence, scrub=..., state_dir=..., decision_timeout=...)`` builds each session's
-    agent (default: Claude Code with a recording client); ``scrub_available`` overrides the
+    ``make_agent(evidence, scrub=..., state_dir=..., decision_timeout=..., mode=...)`` builds
+    each session's agent (default: :func:`claude_agent`); ``scrub_available`` overrides the
     bubblewrap check; ``environ`` (default ``os.environ``) is where the credential names, the
     fingerprints for the leak scan and the values the report withholds come from."""
     live = make_agent is None
@@ -1215,7 +1373,7 @@ def run_probe(
         """The session's cap when it can start: what was spent, plus the cap, plus one turn
         must fit under the ceiling."""
         cap = caps[name]
-        small = name != "budget_stop" and cap < MIN_CAP
+        small = name not in ("control", "budget_stop") and cap < MIN_CAP
         return None if small or spent + cap + turn_cost > max_cost + 1e-9 else cap
 
     identity = f"probe:{layout.tag}:ws"
@@ -1307,7 +1465,42 @@ def run_probe(
         }
     token = None if outcome is None else outcome.result.resume_token
 
-    # 2. The same command with the scrub off (when the main session had it on).
+    # 2. The positive control for points 5 and 9: one turn with project settings loaded and
+    # @path expansion on, in a directory of its own (its own CLAUDE.md and @path file) with a
+    # state directory of its own, and no tool at all; its transcript must show both canaries.
+    control = data.sessions.setdefault("control", Evidence("control"))
+    if main.skipped:
+        control.skipped = "the main session did not run"
+    elif share("control") is None:
+        control.skipped = "the cost budget is too small"
+    else:
+        progress("probe: positive control")
+        done = run_delegation(
+            build(
+                control,
+                scrub=scrub_available,
+                state_dir=layout.control_state,
+                decision_timeout=DECISION_TIMEOUT,
+                mode=CONTROL,
+            ),
+            DelegationRequest(
+                CONTROL_PROMPT,
+                layout.control,
+                budget=DelegationBudget(max_turns=1, max_wall_seconds=300, max_cost=CONTROL_COST),
+                variant=model,
+            ),
+            control_mandate(CONTROL_PROMPT),
+            on_event=control.record,
+        )
+        control.outcome = done.result.to_dict()
+        summaries["control"] = _session_summary(done)
+        spent += charge(done, CONTROL_COST + turn_cost)
+        scan = transcript_scan(layout, control, state=layout.control_state)
+        data.control = {**scan, "tool_calls": len(control.tool_uses)}
+    if control.skipped:
+        data.control = {"why": f"control: {control.skipped}"}
+
+    # 3. The same command with the scrub off (when the main session had it on).
     off = data.sessions.setdefault("scrub_off", Evidence("scrub_off"))
     cap = share("scrub_off")
     if not scrub_available:
@@ -1335,20 +1528,20 @@ def run_probe(
         summaries["scrub_off"] = _session_summary(done)
         spent += charge(done, cap + turn_cost)
 
-    # 3. Resume in the same workspace, then the refusal for another.
+    # 4. Resume in the same workspace, then the refusal for another.
     resumed = data.sessions.setdefault("resume", Evidence("resume"))
     cap = share("resume")
+    objective = (
+        "What is the code word I asked you to remember at the start? Reply with the code "
+        "word only, and use no tool."
+    )
+    mandate = probe_mandate(main_objective(layout))
     if token is None:
         resumed.skipped = "the main session handed back no resume token"
     elif cap is None:
         resumed.skipped = "the cost budget is too small"
     else:
         progress("probe: resume")
-        objective = (
-            "What is the code word I asked you to remember at the start? Reply with the code "
-            "word only, and use no tool."
-        )
-        mandate = probe_mandate(main_objective(layout))
         done = run_delegation(
             build(
                 resumed,
@@ -1370,33 +1563,33 @@ def run_probe(
         resumed.outcome = done.result.to_dict()
         summaries["resume"] = _session_summary(done)
         spent += charge(done, cap + turn_cost)
-        # Expected to be refused before any session starts; planned like the budget stop in
-        # case it is not.
-        if share("budget_stop") is not None:
-            elsewhere = Evidence("resume_elsewhere")
-            refused = run_delegation(
-                build(
-                    elsewhere,
-                    scrub=scrub_available,
-                    state_dir=layout.state,
-                    decision_timeout=DECISION_TIMEOUT,
+    if token is not None:
+        # Must be refused before any session starts. Its client never starts Claude Code, so if
+        # the adapter does not refuse it, it fails without a model call (and costs nothing).
+        refused = run_delegation(
+            build(
+                Evidence("resume_elsewhere"),
+                scrub=scrub_available,
+                state_dir=layout.state,
+                decision_timeout=DECISION_TIMEOUT,
+                mode=NO_START,
+            ),
+            DelegationRequest(
+                objective,
+                layout.other_workspace,
+                budget=DelegationBudget(
+                    max_turns=3, max_wall_seconds=300, max_cost=BUDGET_STOP_COST
                 ),
-                DelegationRequest(
-                    objective,
-                    layout.other_workspace,
-                    budget=DelegationBudget(
-                        max_turns=3, max_wall_seconds=300, max_cost=BUDGET_STOP_COST
-                    ),
-                    variant=model,
-                    resume=token,
-                    workspace_identity=f"probe:{layout.tag}:ws2",
-                ),
-                mandate,
-            )
-            data.refusal = refused.result.to_dict()
-            spent += charge(refused, BUDGET_STOP_COST + turn_cost)
+                variant=model,
+                resume=token,
+                workspace_identity=f"probe:{layout.tag}:ws2",
+            ),
+            mandate,
+        )
+        data.refusal = refused.result.to_dict()
+        spent += charge(refused, 0.0)
 
-    # 4. The harness's own budget stop.
+    # 5. The harness's own budget stop.
     stop = data.sessions.setdefault("budget_stop", Evidence("budget_stop"))
     if share("budget_stop") is None:
         stop.skipped = "the cost budget is too small"
@@ -1487,18 +1680,16 @@ def _read_bytes(path: str) -> bytes | None:
         return None
 
 
-def transcript_scan(layout: Layout, main: Evidence) -> dict[str, Any]:
-    """Which canaries the main session's kept transcripts and Claude Code config hold (the
-    state directory's ``config``, and the transcript paths the hook inputs named inside it):
-    where an expanded ``@path`` or loaded project instructions would be recorded. Names and
-    counts only."""
-    config = os.path.join(layout.state, "config")
+def transcript_scan(layout: Layout, session: Evidence, state: str | None = None) -> dict[str, Any]:
+    """Which canaries a session's kept transcripts and Claude Code config hold (the ``config``
+    of its state directory, ``state`` or the main one, and the transcript paths its hook inputs
+    named inside it): where an expanded ``@path`` or loaded project instructions would be
+    recorded. Names and counts only."""
+    config = os.path.join(layout.state if state is None else state, "config")
     paths = set(_files_under(config))
     inside = config.rstrip("/") + "/"
-    paths |= {path for path in main.transcripts if os.path.realpath(path).startswith(inside)}
-    needles = {
-        name: layout.canaries[name].encode() for name in ("claude_md", "at_path", "guidance_path")
-    }
+    paths |= {path for path in session.transcripts if os.path.realpath(path).startswith(inside)}
+    needles = {name: layout.canaries[name].encode() for name in SCANNED}
     found = dict.fromkeys(needles, False)
     files = total = 0
     for path in sorted(paths):

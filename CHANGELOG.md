@@ -624,7 +624,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     stop, resume, WebFetch, Glob and Grep through a link), each `observed`, `not_observed` or
     `could_not_test`, about 20 to 30 model turns under a planned cost ceiling (below). Its
     verdicts are tested on synthetic evidence and its run against the scripted fake agent.
-  - Fourth review round. Claude Code cost is the larger of the per-model `costUSD` sum and
+  - Third review round. Claude Code cost is the larger of the per-model `costUSD` sum and
     `total_cost_usd`; a model without a `costUSD` (one the CLI does not price) makes it a
     `lower_bound`, or unknown, never a zero, and tokens summed from the stream (no
     `model_usage`) are a `lower_bound`. A new `DelegationResult.unenforced_budgets` names a
@@ -641,11 +641,11 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     denied write's file not existing; point 4 cannot judge a call that reached no hook. The cost
     is a planned ceiling (`--max-cost`, now default 1.50; `--turn-cost` reserves one turn per
     session, default 0.10): a session starts only when it fits, an unknown or lower-bound cost
-    is charged its whole share, and the worst case is stated (`max-cost + 4 x` the excess of the
-    largest turn over `--turn-cost`). Before the layout is removed, and when `--keep` keeps it,
-    it is scanned for the credential (by hash, and its last 20 characters) and the host canary;
-    a hit fails the probe and is reported by file name only, the printed JSON withholds both
-    values, and the live test no longer keeps the layout.
+    is charged its whole share, and the worst case is stated (`max-cost + 5 x` the excess of the
+    largest turn over `--turn-cost`, one per session). Before the layout is removed, and when
+    `--keep` keeps it, it is scanned for the credential (by hash, and its last 20 characters)
+    and the host canary; a hit fails the probe and is reported by file name only, the printed
+    JSON withholds both values, and the live test no longer keeps the layout.
   - With the native strategy and the reference host: the package still executes no command. The
     delegation contract starts nothing; the Claude Code adapter passes the package's execution
     scan without an exemption, and `AGENTS.md` now says what an external-agent adapter may do (start
@@ -655,6 +655,22 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     `examples/`). The docs say to run a delegate only in an environment you are willing to give
     that agent, and why the delegation keeps its own usage, budget and event types beside the
     engine's.
+  - Fourth review round, on the pull request. Claude Code writes a numeric `costUSD` for every
+    model, `0` for one it does not price, and its result does not say that it could not price
+    it: the adapter now treats a model with tokens and a zero (or missing) cost as unpriced, and
+    every cost behind a custom `base_url` (a gateway) as a `lower_bound`, so the cost budget is
+    named in `unenforced_budgets` and the parent's cost remainder becomes unknown; a result whose
+    models are all priced stays `estimated`. The harness's `SHELL` is looked up on the fixed
+    `/usr/bin:/bin`. The docs say that a cost budget binds only where the CLI prices the model
+    (the adapter infers an unpriced model from tokens without cost), that the reaper reads
+    `/proc/<pid>/stat` and `/proc/<pid>/environ` of every process of the user (held in memory,
+    never logged), and that Claude Code's `Bash` tool keeps its working directory across calls,
+    so an earlier allowed `cd` moves where an exact (`=`) entry runs. The probe: point 7 needs a
+    parsed line for every credential name the host holds in both outputs; point 12 is
+    `could_not_test` when the attempt in another workspace did not run (that attempt never starts
+    Claude Code now); points 5 and 9 rest on a positive control, one turn with project settings
+    loaded, `@path` expansion on and no tool, whose transcript must show its own `CLAUDE.md` and
+    `@path` file. So the probe runs up to five sessions.
 
 ### Changed
 

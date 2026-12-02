@@ -1,4 +1,4 @@
-"""The fourth security review: a budget over a figure the agent could not count
+"""The third security review: a budget over a figure the agent could not count
 fully (an unknown or lower-bound cost or token figure) is reported as not enforced, and the
 parent's remainder for it becomes unknown. The commit that adds this counts how many failed
 before it; new names are reached through the module."""

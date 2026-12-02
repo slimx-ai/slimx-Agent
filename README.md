@@ -444,10 +444,13 @@ itself. `env -i` does not keep secrets from commands: a process of the same user
 `/proc/<pid>/environ` of the host process that called `run_delegation`, so that process must
 hold no secret beyond the harness credential (or the CLI must run as another user or in its own
 PID namespace). The package still executes no command: the SDK starts the harness, and the
-adapter only writes its launcher and signals processes of the harness it started (the whole
-surface is listed in [`docs/delegation.md`](docs/delegation.md)). The example and its live probe
-([`examples/delegate_claude_code.py`](examples/delegate_claude_code.py)) are for a disposable
-container.
+adapter only writes its launcher, reads `/proc` (the status and environment of every process of
+the user, held in memory and never logged) to find what a session left running, and signals
+those processes of the harness it started (the whole surface is listed in
+[`docs/delegation.md`](docs/delegation.md)). A cost budget binds only where Claude Code prices
+the model: an unpriced model or a gateway leaves it in `unenforced_budgets`. The example and
+its live probe ([`examples/delegate_claude_code.py`](examples/delegate_claude_code.py)) are for
+a disposable container.
 
 ## Static contracts
 

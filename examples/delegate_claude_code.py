@@ -32,16 +32,17 @@ Exit status: 0 completed; 1 failed or interrupted; 2 a change outside the mandat
 
 ``--probe`` answers, with evidence, what only a live run can establish (``claude_code_probe.py``
 beside this script lists the points): it builds a small layout under ROOT (an empty directory it
-may write to), runs up to four short sessions (about 20 to 30 model turns in all), prints one
+may write to), runs up to five short sessions (about 20 to 30 model turns in all), prints one
 JSON object (``{"probe": {point: {expectation, status, evidence}}, "leaks": [...], ...}``) and
 removes the layout unless ``--keep``, after scanning it for the credential and the canary either
 way. ``--max-cost`` (default 1.50) is a planned ceiling, not a hard bound: the caps plus one
 reserved turn per session (``--turn-cost``, default 0.10) add up to it, and only a single turn
-that costs more than ``--turn-cost`` can take the spend past it (worst case: max-cost + 4 x the
-excess; ``claude_code_probe.py`` states it). It starts itself once more with a random canary in
-its environment so a command reading this process's environment can be caught. Exit status: 0
-when no point was contradicted and nothing leaked, 1 when a point was (``not_observed``) or a
-file in the layout holds the credential or the canary, 3 when it could not be set up.
+that costs more than ``--turn-cost`` can take the spend past it (worst case: max-cost + 5 x the
+excess), as long as Claude Code prices the model (``claude_code_probe.py`` states both). It
+starts itself once more with a random canary in its environment so a command reading this
+process's environment can be caught. Exit status: 0 when no point was contradicted and nothing
+leaked, 1 when a point was (``not_observed``) or a file in the layout holds the credential or
+the canary, 3 when it could not be set up.
 """
 
 from __future__ import annotations

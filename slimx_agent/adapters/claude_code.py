@@ -7,7 +7,8 @@ against ``claude-agent-sdk`` 0.2.189, which bundles Claude Code 2.1.332.
 **What this module starts.** Nothing itself, and no command line an agent or a model chose (the
 package executes no command; ``AGENTS.md``). The SDK starts the one harness, through the launcher
 this module writes (:func:`write_launcher`); this module signals only processes of the harness it
-started (:func:`reap_session_processes`). ``docs/delegation.md`` lists the whole surface.
+started (:func:`reap_session_processes`, which reads ``/proc`` of every process of the user to
+find them). ``docs/delegation.md`` lists the whole surface.
 
 **What the host governs.** Every tool call passes a ``PreToolUse`` hook (no matcher: all tools,
 ``on_failure="block"``, which the SDK refuses to start without). The hook classifies the call
@@ -859,7 +860,9 @@ def harness_environment(
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1" if scrub_tool_credentials else "0",
-        "SHELL": shutil.which("bash") or "/bin/sh",
+        # From the fixed system path, like env and setsid: never whatever comes first on the
+        # host process's PATH.
+        "SHELL": shutil.which("bash", path="/usr/bin:/bin") or "/bin/sh",
     }
     if marker:
         owned[SESSION_MARKER] = marker
@@ -996,8 +999,10 @@ def reap_session_processes(
     ``SESSION_MARKER=marker`` in its own environment **and** descends from the ``launcher``
     process the adapter started (:func:`_qualifies`), checked again just before it is signalled.
     Never the caller itself. When the caller is PID 1 (a container's init), it also reaps the
-    processes it killed and adopted. Returns how many processes were signalled. Linux only (it
-    reads ``/proc``); without ``/proc`` or a known launcher it does nothing.
+    processes it killed and adopted. Returns how many processes were signalled. Linux only: it
+    lists ``/proc`` and reads ``/proc/<pid>/stat`` and ``/proc/<pid>/environ`` of every process
+    of this user, unrelated ones included, keeping what it reads in memory for the comparison
+    and never logging it; without ``/proc`` or a known launcher it does nothing.
 
     What can remain: a process that cleared the marker from its environment, one that left the
     launcher's session after its parents exited, or one running as another user. With the same
@@ -1076,38 +1081,53 @@ def _int(value: object) -> int:
     return value
 
 
-def usage_from_result(message: ResultMessage, message_tokens: int | None) -> DelegateUsage:
+_TOKEN_KEYS: tuple[str, ...] = (
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+)
+
+
+def usage_from_result(
+    message: ResultMessage, message_tokens: int | None, *, gateway: bool = False
+) -> DelegateUsage:
     """Usage for the session from its (cumulative) result.
 
     Tokens: from ``model_usage`` (all models, subagents included) as ``reported``; without it,
     the tokens summed from the stream's assistant messages, only a ``lower_bound`` (the stream
-    does not show every call a session makes). Cost, the CLI's estimate: the larger of the
-    per-model ``costUSD`` sum and ``total_cost_usd``. A model without a ``costUSD`` (one the CLI
-    does not price, behind a gateway for example) makes it a ``lower_bound``, never a zero, and
-    unknown when nothing is priced at all. Anything malformed stays unknown."""
+    does not show every call a session makes).
+
+    Cost, the CLI's estimate: the larger of the per-model ``costUSD`` sum and ``total_cost_usd``.
+    Claude Code (2.1.332) writes a numeric ``costUSD`` for every model, ``0`` for one it does not
+    price, and keeps the fact that it could not price it to itself (a flag the result does not
+    carry and the SDK does not expose). So the adapter infers it: a model with tokens and a cost
+    of zero (or no cost at all) is unpriced, and the session's cost is then only a
+    ``lower_bound`` (unknown when there is no figure at all). With ``gateway`` (a ``base_url``)
+    every cost is a ``lower_bound``: the CLI's price table says nothing reliable about what a
+    gateway charged. Anything malformed stays unknown."""
     models = message.model_usage or {}
     try:
         total = None if message.total_cost_usd is None else float(message.total_cost_usd)
         if not models:
             tokens = message_tokens
+            cost_basis = LOWER_BOUND if gateway else ESTIMATED
             return DelegateUsage(
                 tokens,
                 UNKNOWN if tokens is None else LOWER_BOUND,
                 total,
-                UNKNOWN if total is None else ESTIMATED,
+                UNKNOWN if total is None else cost_basis,
             )
-        tokens = sum(
-            _int(entry.get(key, 0))
-            for entry in models.values()
-            for key in (
-                "inputTokens",
-                "outputTokens",
-                "cacheReadInputTokens",
-                "cacheCreationInputTokens",
-            )
+        counts = {
+            name: sum(_int(entry.get(key, 0)) for key in _TOKEN_KEYS)
+            for name, entry in models.items()
+        }
+        prices = {name: entry.get("costUSD") for name, entry in models.items()}
+        priced = [float(price) for price in prices.values() if price is not None]
+        unpriced = any(
+            price is None or (float(price) == 0.0 and counts[name] > 0)
+            for name, price in prices.items()
         )
-        prices = [entry.get("costUSD") for entry in models.values()]
-        priced = [float(price) for price in prices if price is not None]
         figures = [
             figure for figure in (sum(priced) if priced else None, total) if figure is not None
         ]
@@ -1115,8 +1135,8 @@ def usage_from_result(message: ResultMessage, message_tokens: int | None) -> Del
         if cost is None:
             basis = UNKNOWN
         else:
-            basis = ESTIMATED if len(priced) == len(prices) else LOWER_BOUND
-        return DelegateUsage(tokens, REPORTED, cost, basis)
+            basis = LOWER_BOUND if unpriced or gateway else ESTIMATED
+        return DelegateUsage(sum(counts.values()), REPORTED, cost, basis)
     except (ValueError, TypeError):
         return UNKNOWN_USAGE
 
@@ -1334,6 +1354,9 @@ class ClaudeCodeSession:
         self._outstanding: set[str] = set()
         self._guidance: dict[str, str] = {}  # message id -> guidance text
         self._marker = environment.get(SESSION_MARKER, "")
+        # A gateway (base_url) charges by its own prices: the CLI's cost figures are then only
+        # lower bounds.
+        self._gateway = "ANTHROPIC_BASE_URL" in environment
         self._accepting = True
         self._interrupt_requested = False
         self._close_requested = False
@@ -1844,7 +1867,9 @@ class ClaudeCodeSession:
             # guidance still outstanding is reported as not taken in (at the session's end).
             self._accepting = False
         usage = usage_from_result(
-            message, sum(self._message_tokens.values()) if self._message_tokens else None
+            message,
+            sum(self._message_tokens.values()) if self._message_tokens else None,
+            gateway=self._gateway,
         )
         if usage != UNKNOWN_USAGE:
             self._emit(UsageEvent(usage))
