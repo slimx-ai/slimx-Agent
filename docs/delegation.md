@@ -22,7 +22,7 @@ not claim control or observation the harness does not give it. What crosses the 
 | --- | --- |
 | `DelegationRequest` | objective, deliverables, workspace (absolute path, the delegate's working directory), `ContextReference`s, offered `HostCapability`s (name, description, schema in the engine's subset, effect level), the authority rendered from the mandate and its digest, `DelegationBudget` (turns, wall seconds, tokens, cost, actions), an optional `resume` (the `resume_token` of an earlier result), an optional `workspace_identity` (the host's name for this prepared workspace; ControlRoom passes the source snapshot's digest), an optional model or agent variant, an optional output schema |
 | events | `started` (session, agent, version, model), `progress`, `action` (kind, bounded redacted summary, outcome, exit code where known), `approval_requested`, `usage`, `finished` (text, structured output), `failed` (typed error), `interrupted`; and the runner's own `decision`, `guidance`, `budget_exhausted` records |
-| `DelegationResult` | status (`completed`, `failed`, `interrupted`), summary, session reference, `resume_token` (what a later request passes as `resume`; the host keeps it with the workspace it belongs to), usage, counts of observed actions by kind, `control`, `observation`, what the host refused, violations, typed error, structured output, what it consumed (`Consumption`) |
+| `DelegationResult` | status (`completed`, `failed`, `interrupted`), summary, session reference, `resume_token` (what a later request passes as `resume`; the host keeps it with the workspace it belongs to) or `resume_unavailable` (why there is none when the agent could otherwise resume), usage, counts of observed actions by kind, `control`, `observation`, what the host refused, violations, typed error, structured output, what it consumed (`Consumption`), `over_budget` (each limit it went past) and `unenforced_budgets` |
 
 Action kinds: `read`, `file_change`, `command`, `web`, `tool_call` (an offered host capability),
 `subagent`, `internal` (the harness's own bookkeeping: its task list, the output of its own
@@ -129,7 +129,15 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    grace period is closed, then given up as `did_not_stop`, and the usage it had reported
    becomes a `lower_bound`); `max_actions` refuses further actions where the agent asks before
    each one, and otherwise interrupts once more actions are observed (actions in flight may
-   overshoot, and are reported);
+   overshoot, and are reported). A session that ends between two of the runner's checks cannot
+   slip past a limit: when its result arrives, or the runner gives up on it, every limit already
+   passed (the wall clock beyond `max_wall_seconds`, or a token, cost or action count the agent
+   reported beyond its maximum) is recorded as a `budget_exhausted` event and named in
+   `over_budget`, and a session that otherwise completed is `failed` (`over_budget`). Only a
+   session that stopped when the runner asked keeps `interrupted` (`budget_exhausted`). Every
+   limit is inclusive: a figure exactly at its maximum is within it. The work such a session did
+   still counts: the workspace is inspected and its delta judged as below, and what it consumed
+   is reported;
 6. computes the delta from the directory (created, modified, deleted, with digests), never from
    the harness's report, and checks every change again: a non-canonical path, something that is
    neither a file nor a symbolic link, an entry it could not inspect (a file that vanished while
@@ -266,7 +274,8 @@ they are reported as undecided actions, which withdraws `per_action`. A tool cal
 shows that never reached a hook is reported the same way (except one cut off by an interrupt or
 close before it produced a successful result). A managed policy file on the machine still
 applies. The labels are `per_action` / `per_action` only for a session that connected with the
-hooks registered; otherwise `environment_only` / `final_only`.
+hooks registered; otherwise `environment_only` / `final_only`. An executed call the adapter
+could not report (its `PostToolUse` handling failed) lowers `observation` to `final_only`.
 
 **What the adapter starts, and what it signals.** This package executes no command
 (`AGENTS.md`), and the adapter runs no command line itself; it is not a runner. Its whole process
@@ -364,12 +373,14 @@ container's init) it also reaps the processes it killed and adopted. With the sa
 delegate can copy the marker into an unrelated process, which is why descent is required too;
 and it can clear the marker or leave the launcher's session after its parents exit, which
 escapes the reaping, as does a process of another user or anything on a system without
-`/proc`. In particular, with the bubblewrap scrub off, a `setsid nohup cmd &` survives the
-session with its marker (it leaves the launcher's session and is orphaned, so it no longer
-descends from the launcher); an earlier rule, which killed every marked process, killed it, at
-the price of also killing unrelated processes a delegate had marked. Commands the scrub's bubblewrap starts are in
-a session of their own but still descend from the CLI while it runs, and `--die-with-parent`
-ends them with the CLI (a live run shows which applies; the example's `--probe` reports it).
+`/proc`. A reaper that fails is reported as a `progress` event ("what the session left running
+could not be ended"), and the result still comes. In particular, with the bubblewrap scrub off,
+a `setsid nohup cmd &` survives the session with its marker (it leaves the launcher's session
+and is orphaned, so it no longer descends from the launcher); an earlier rule, which killed
+every marked process, killed it, at the price of also killing unrelated processes a delegate
+had marked. Commands the scrub's bubblewrap starts are in a session of their own but still
+descend from the CLI while it runs, and `--die-with-parent` ends them with the CLI (a live run
+shows which applies; the example's `--probe` reports it).
 The reaping runs at the end of the adapter's session thread: when the runner gives a session up
 as `did_not_stop`, the delegate's processes are bounded by nothing until that thread ends, and
 only the container bounds them if it never does. Guidance is tracked by
@@ -389,15 +400,18 @@ never a symbolic link, outside every workspace) they are kept in its `config`, a
   temporary directory or a launcher an earlier one could have changed;
 - each session is recorded in the state directory (never the workspace) with a random nonce
   minted when it first started, the request's `workspace_identity`, the mandate's digest, and the
-  workspace's path, device and inode. Its result carries `resume_token` (`<session>:<nonce>`),
-  and `resume=` takes only that token: the nonce must match, the request must name the same
-  `workspace_identity` (or none, if the first did not), under the same mandate, and the path,
-  device and inode must still match. Those last three are only a sanity check: a directory
-  removed and recreated at the same path often gets the same device and inode (ext4 does), so
-  the adapter cannot tell it from the original. What tells them apart is the host's
-  `workspace_identity` and the token the host keeps with the workspace it belongs to; a host that
-  recreates a workspace and wants a fresh conversation does not pass the old token. A resume
-  continues that conversation, not its files. The binding protects against reuse (a session
+  workspace's path, device and inode. Its result carries `resume_token` (`<session>:<nonce>`)
+  only once that record exists: when it cannot be written (a state directory that is full or no
+  longer writable), the result has no token and `resume_unavailable` says why (the kind of error,
+  never the path), and so does a `progress` event; a resumed session whose earlier record still
+  matches keeps its token. `resume=` takes only that token: the nonce must match, the request
+  must name the same `workspace_identity` (or none, if the first did not), under the same
+  mandate, and the path, device and inode must still match. Those last three are only a sanity
+  check: a directory removed and recreated at the same path often gets the same device and inode
+  (ext4 does), so the adapter cannot tell it from the original. What tells them apart is the
+  host's `workspace_identity` and the token the host keeps with the workspace it belongs to; a
+  host that recreates a workspace and wants a fresh conversation does not pass the old token. A
+  resume continues that conversation, not its files. The binding protects against reuse (a session
   resumed in another workspace, under another mandate, or from a guessed or logged session id),
   not against a delegate running as the same user that rewrites the records, the transcripts or
   the state directory while it runs.

@@ -917,10 +917,13 @@ class DelegationResult:
     the agent's static capabilities and the runner's own evidence support. It never raises a
     label. ``resume_token`` is what a later request passes as ``resume`` to continue this
     session (``None`` when it cannot be resumed); the host keeps it with the workspace it
-    belongs to. ``over_budget`` names the token or cost figures counted over their limit;
-    ``unenforced_budgets`` the limited ones that could not be checked, because the figure is
-    unknown or only a lower bound under its limit (a cost budget over a model the harness does
-    not price, for example).
+    belongs to, and ``resume_unavailable`` says why there is none when the agent could otherwise
+    resume (a session record that could not be written, for example). ``over_budget`` names
+    each limit the session went past (``tokens``, ``cost``, ``wall_seconds``, ``actions``): a
+    final token or cost figure over its limit, or a limit already passed when the result arrived
+    (:meth:`DelegationRun.wait`); ``unenforced_budgets`` the token or cost limits that could not
+    be checked, because the figure is unknown or only a lower bound under its limit (a cost
+    budget over a model the harness does not price, for example).
     """
 
     status: str
@@ -940,6 +943,7 @@ class DelegationResult:
     over_budget: tuple[str, ...] = ()
     resume_token: str | None = None
     unenforced_budgets: tuple[str, ...] = ()
+    resume_unavailable: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -1857,6 +1861,20 @@ class DelegationRun:
             return BudgetEvent("wall_seconds", round(elapsed, 3), wall)
         return None
 
+    def _crossed(self, at: float) -> tuple[BudgetEvent, ...]:
+        """The limits already passed at ``at`` (a ``time.monotonic()`` value), when a result
+        arrives or the runner gives up on the session: a token, cost or action count the agent
+        reported over its maximum during the run, and the wall clock past ``max_wall_seconds``.
+        Every limit is inclusive: a figure exactly at its maximum is within it."""
+        with self._lock:
+            recorded = self._budget_stop
+        crossed = [] if recorded is None else [recorded]
+        wall = self.request.budget.max_wall_seconds
+        elapsed = at - self._started
+        if wall is not None and elapsed > wall:
+            crossed.append(BudgetEvent(WALL_SECONDS, round(elapsed, 3), wall))
+        return tuple(crossed)
+
     def _stop(self, session: DelegateSession) -> None:
         try:
             if self.capabilities.interrupt:
@@ -1866,13 +1884,17 @@ class DelegationRun:
         except Exception:  # noqa: BLE001, S110 - the close below still ends it
             pass
 
-    def _await_result(self) -> tuple[DelegationResult, BudgetEvent | None, bool]:
-        """The session's result, the budget stop if any, and whether the result is the
-        session's own (``False`` when the runner had to make one up)."""
+    def _await_result(
+        self,
+    ) -> tuple[DelegationResult, BudgetEvent | None, bool, tuple[BudgetEvent, ...]]:
+        """The session's result, the budget stop the runner issued if any, whether the result
+        is the session's own (``False`` when the runner had to make one up), and the limits
+        already passed when the result arrived or the runner gave up (:meth:`_crossed`): a
+        session that finishes between two polls cannot slip past a limit it crossed."""
         session = self._session
         if session is None:
             error = self._start_error or DelegateError(ERROR_START, "the session did not start")
-            return DelegationResult(FAILED, summary=error.message, error=error), None, False
+            return DelegationResult(FAILED, summary=error.message, error=error), None, False, ()
         stop: BudgetEvent | None = None
         stopped_at = 0.0
         closed_at: float | None = None
@@ -1880,11 +1902,12 @@ class DelegationRun:
             try:
                 result = session.wait(timeout=_POLL_SECONDS)
             except Exception as exc:  # noqa: BLE001 - a failing session is a failed delegation
+                crossed = self._crossed(time.monotonic())
                 error = DelegateError(ERROR_INTERNAL, f"{type(exc).__name__}: {exc}")
                 failed = DelegationResult(FAILED, summary="the session failed", error=error)
-                return failed, stop, False
+                return failed, stop, False, crossed
             if result is not None:
-                return result, stop, True
+                return result, stop, True, self._crossed(time.monotonic())
             now = time.monotonic()
             if stop is None:
                 stop = self._limit_reached()
@@ -1901,14 +1924,24 @@ class DelegationRun:
                     closed_at = now
             elif now - closed_at >= self._grace:
                 error = DelegateError(ERROR_DID_NOT_STOP, "the session did not stop when asked")
-                return DelegationResult(FAILED, summary=error.message, error=error), stop, False
+                failed = DelegationResult(FAILED, summary=error.message, error=error)
+                return failed, stop, False, self._crossed(now)
 
     def wait(self) -> DelegationOutcome:
-        """Wait for the session, enforcing the wall-clock, token and cost budgets; then compute
-        the delta from the workspace, check it against the policy, and return the outcome."""
+        """Wait for the session, enforcing the wall-clock, token, cost and action budgets; then
+        compute the delta from the workspace, check it against the policy, and return the
+        outcome.
+
+        A result that arrives after a limit was passed is over that limit, however fast the
+        session finished: the limit is named in ``over_budget`` and recorded as a budget event,
+        and a ``completed`` result becomes ``failed`` (``over_budget``). Only a session that
+        stopped when the runner asked (``interrupted`` after the runner's budget stop) is
+        reported as stopped at the limit instead (``budget_exhausted``). Either way what was
+        consumed is reported, and the workspace is still inspected and its delta judged: the
+        work happened."""
         if self._outcome is not None:
             return self._outcome
-        raw, stop, final = self._await_result()
+        raw, stop, final, crossed = self._await_result()
         self._finished = True
         delta, incomplete = self._inspect()
         violations = self.policy.check_delta(delta)
@@ -1920,7 +1953,23 @@ class DelegationRun:
             # the session gave no result at all (the runner gave up on it), it is only a lower
             # bound: the cut-off turn's usage is missing.
             usage = last_usage if final else lower_bound(last_usage)
-        over = self._over_budget(usage, stop)
+        # Limits already passed when the session ended count, unless it stopped for the runner.
+        stopped = stop is not None and raw.status == INTERRUPTED
+        late = () if stopped else crossed
+        for passed in late:
+            if stop is None or stop.limit != passed.limit:
+                self._emit(passed)
+        recorded = {passed.limit for passed in late}
+        if stop is not None:
+            recorded.add(stop.limit)
+        over = self._over_budget(usage, recorded)
+        for passed in late:
+            if passed.limit not in {figure for figure, _ in over}:
+                text = (
+                    f"the {passed.limit} ({passed.value:g}) had passed the budget "
+                    f"({passed.maximum:g}) when the session ended"
+                )
+                over.append((passed.limit, text))
         with self._lock:
             events = tuple(self._events)
             refused = tuple(self._refused)
@@ -1979,6 +2028,7 @@ class DelegationRun:
             consumed=consumed,
             over_budget=tuple(figure for figure, _ in over),
             unenforced_budgets=self._unenforced(usage, over),
+            resume_unavailable=redact(raw.resume_unavailable, MAX_ERROR_TEXT),
         )
         self._outcome = DelegationOutcome(result, delta, events)
         return self._outcome
@@ -2012,10 +2062,10 @@ class DelegationRun:
         kept = tuple(change for change in delta.changes if change.change != "deleted")
         return WorkspaceDelta(kept), after.incomplete
 
-    def _over_budget(self, usage: DelegateUsage, stop: BudgetEvent | None) -> list[tuple[str, str]]:
+    def _over_budget(self, usage: DelegateUsage, recorded: set[str]) -> list[tuple[str, str]]:
         """Each final usage figure over its limit, with a sentence naming its basis; recorded as
-        a budget event unless the run was already stopped for that figure. Cost reported only at
-        the end is checked here, after the fact."""
+        a budget event unless one was already recorded for that figure (``recorded``). Cost
+        reported only at the end is checked here, after the fact."""
         budget = self.request.budget
         found: list[tuple[str, str]] = []
         for figure, value, maximum, basis in (
@@ -2026,7 +2076,7 @@ class DelegationRun:
                 continue
             counted = f"at least {value:g}" if basis == LOWER_BOUND else f"{value:g}, {basis}"
             found.append((figure, f"the {figure} ({counted}) exceeded the budget ({maximum:g})"))
-            if stop is None or stop.limit != figure:
+            if figure not in recorded:
                 self._emit(BudgetEvent(figure, value, maximum))
         return found
 

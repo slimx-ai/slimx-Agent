@@ -2319,3 +2319,113 @@ def test_review_f_the_harness_shell_comes_from_the_fixed_system_path(
         assert env["SHELL"] in ("/usr/bin/bash", "/bin/bash", "/bin/sh")
     finally:
         claude_code.release_state(state)
+
+
+# --------------------------------------------------------------------------- review fixes: G
+
+
+needs_permissions = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores directory permissions"
+)
+
+
+def _sessions_closed(state, mode):
+    """A script step: change the state directory's ``sessions`` mode, then send ``message``."""
+
+    def change(message):
+        def step(client):
+            (state / "sessions").chmod(mode)
+            return message(client)
+
+        return step
+
+    return change
+
+
+@needs_permissions
+def test_review_g_no_resume_token_without_its_session_record(workspace, fake_cli, tmp_path):
+    state = tmp_path / "state"
+    unwritable = _sessions_closed(state, 0o500)
+    script = [unwritable(lambda c: init_message(workspace)), result_message]
+    harness = Harness(fake_cli, script, state_dir=state)
+    try:
+        outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    finally:
+        (state / "sessions").chmod(0o700)
+    result = outcome.result
+    assert result.status == COMPLETED and result.session == "sess-1"
+    assert result.resume_token is None
+    assert result.resume_unavailable == (
+        "its record could not be written to the state directory (PermissionError)"
+    )
+    assert str(state) not in json.dumps(result.to_dict())  # never the path
+    notes = [event.text for event in events_of(outcome, ProgressEvent)]
+    assert f"this session cannot be resumed: {result.resume_unavailable}" in notes
+    assert list((state / "sessions").iterdir()) == []
+
+
+@needs_permissions
+def test_review_g_a_record_written_by_the_end_still_gives_the_token(workspace, fake_cli, tmp_path):
+    state = tmp_path / "state"
+    script = [
+        _sessions_closed(state, 0o500)(lambda c: init_message(workspace)),
+        _sessions_closed(state, 0o700)(result_message),  # writable again before the session ends
+    ]
+    harness = Harness(fake_cli, script, state_dir=state)
+    result = run_delegation(harness.agent, request_for(workspace), make_mandate()).result
+    assert result.resume_token is not None and result.resume_token.startswith("sess-1:")
+    assert result.resume_unavailable == ""
+    (record,) = (state / "sessions").iterdir()
+    assert json.loads(record.read_text())["nonce"] == result.resume_token.rpartition(":")[2]
+
+
+@needs_permissions
+def test_review_g_a_resumed_session_keeps_its_earlier_record_and_token(
+    workspace, fake_cli, tmp_path
+):
+    state = tmp_path / "state"
+    first = Harness(fake_cli, [lambda c: init_message(workspace), result_message], state_dir=state)
+    token = run_delegation(first.agent, request_for(workspace), make_mandate()).result.resume_token
+    assert token is not None
+    script = [_sessions_closed(state, 0o500)(lambda c: init_message(workspace)), result_message]
+    again = Harness(fake_cli, script, state_dir=state)
+    try:
+        resumed = run_delegation(
+            again.agent, request_for(workspace, resume=token), make_mandate()
+        ).result
+    finally:
+        (state / "sessions").chmod(0o700)
+    assert resumed.status == COMPLETED
+    assert resumed.resume_token == token and resumed.resume_unavailable == ""
+
+
+def test_review_g_an_executed_call_that_was_not_reported_lowers_observation(
+    workspace, fake_cli, monkeypatch
+):
+    def broken(*args, **kwargs):
+        raise RuntimeError("cannot read the exit code")
+
+    monkeypatch.setattr(claude_code, "_exit_code", broken)
+    script = [
+        lambda client: init_message(workspace),
+        Tool("Read", {"file_path": os.path.join(workspace, "src", "app.py")}, "r1"),
+        lambda client: result_message(client),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    assert events_of(outcome, ActionEvent) == []  # the call ran but was not reported
+    assert outcome.result.status == COMPLETED
+    assert outcome.result.control == CONTROL_PER_ACTION  # it was still decided
+    assert outcome.result.observation == OBSERVATION_FINAL_ONLY
+
+
+def test_review_g_a_reaper_that_fails_is_reported(workspace, fake_cli, monkeypatch):
+    def broken(marker, launcher, **kwargs):
+        raise RuntimeError("no /proc here")
+
+    monkeypatch.setattr(claude_code, "reap_session_processes", broken)
+    harness = Harness(fake_cli, [lambda c: init_message(workspace), result_message])
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    notes = [event.text for event in events_of(outcome, ProgressEvent)]
+    assert "what the session left running could not be ended (RuntimeError)" in notes
+    assert outcome.result.status == COMPLETED

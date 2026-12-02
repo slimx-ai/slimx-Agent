@@ -117,7 +117,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
@@ -1373,6 +1373,8 @@ class ClaudeCodeSession:
         self._nonce = new_nonce() if parsed is None else parsed[1]
         self._launcher: int | None = None  # the CLI's process id, as the launcher recorded it
         self._recorded: set[str] = set()
+        self._record_error = ""  # why the session record could not be written (no path)
+        self._observation_lost = False  # an executed call's report failed (PostToolUse)
         self._model = ""
         self._assistant_error: str | None = None
         self._refusal: str | None = None  # set when the session must end at once (old CLI)
@@ -1571,8 +1573,9 @@ class ClaudeCodeSession:
             self._emit(
                 ActionEvent(action.kind, name, action.describe(), outcome, code, ident, decided)
             )
-        except Exception:  # noqa: BLE001, S110 - observation never blocks the harness
-            pass
+        except Exception:  # noqa: BLE001 - observation never blocks the harness
+            # The call ran but was not reported, so the session no longer observes every action.
+            self._observation_lost = True
         return {}
 
     # -- host controls ----------------------------------------------------------------------
@@ -1617,10 +1620,19 @@ class ClaudeCodeSession:
             launcher = self._launcher
             if launcher is None:
                 launcher = read_launcher_pid(self._state.pidfile)
-            with suppress(Exception):
+            try:
                 reap_session_processes(self._marker, launcher)
+            except Exception as exc:  # noqa: BLE001 - reported; the result still comes
+                text = f"what the session left running could not be ended ({type(exc).__name__})"
+                self._emit(ProgressEvent(text))
             self._record()
             release_state(self._state)
+        # The resume token is decided here, after the last attempt to record the session: a
+        # token is handed out only for a session whose record exists.
+        unavailable = self._resume_unavailable()
+        result = replace(result, resume_token=self._resume_token(), resume_unavailable=unavailable)
+        if unavailable:
+            self._emit(ProgressEvent(f"this session cannot be resumed: {unavailable}"))
         with self._lock:
             self._accepting = False
             untaken = [
@@ -1639,26 +1651,53 @@ class ClaudeCodeSession:
 
     def _record(self) -> None:
         """Record the session (with a kept state directory) for a later resume to be checked
-        against: its nonce, workspace and mandate. A record that cannot be written only means no
-        resume."""
+        against: its nonce, workspace and mandate. A record that cannot be written means no
+        resume token; why is kept for the result (the error's kind, never the path). A resumed
+        session whose earlier record still matches keeps that record and its token."""
         session = self._session_id
         if self._state.temporary or not session or session in self._recorded:
             return
-        with suppress(OSError):
+        try:
             record_session(self._state, session, self._nonce, self.request)
-            self._recorded.add(session)
+        except OSError as exc:
+            if self._record_still_holds(session):
+                self._recorded.add(session)
+                return
+            self._record_error = (
+                f"its record could not be written to the state directory ({type(exc).__name__})"
+            )
+            return
+        self._recorded.add(session)
+
+    def _record_still_holds(self, session: str) -> bool:
+        """Whether a record already in the state directory would accept this session's token for
+        this request (a resumed session's earlier record). Anything unreadable: no."""
+        try:
+            token = f"{session}:{self._nonce}"
+            return resume_problem(self._state, replace(self.request, resume=token)) is None
+        except Exception:  # noqa: BLE001 - a record that cannot be checked does not hold
+            return False
 
     def _resume_token(self) -> str | None:
-        """What a later request passes as ``resume``: ``<session>:<nonce>``, when the state
-        directory is kept and the session is known."""
-        if self._state.temporary or not self._session_id:
+        """What a later request passes as ``resume``: ``<session>:<nonce>``, only for a session
+        whose record exists in the kept state directory (a token without one would be refused)."""
+        session = self._session_id
+        if self._state.temporary or not session or session not in self._recorded:
             return None
-        return f"{self._session_id}:{self._nonce}"
+        return f"{session}:{self._nonce}"
+
+    def _resume_unavailable(self) -> str:
+        """Why this session gets no resume token although its state directory is kept, or ``""``
+        (a token, no state directory, or no session to resume)."""
+        if self._state.temporary or not self._session_id or self._session_id in self._recorded:
+            return ""
+        return self._record_error or "its record was not written to the state directory"
 
     def _labels(self) -> tuple[str, str]:
-        if self._connected:
-            return CONTROL_PER_ACTION, OBSERVATION_PER_ACTION
-        return CONTROL_ENVIRONMENT_ONLY, OBSERVATION_FINAL_ONLY
+        if not self._connected:
+            return CONTROL_ENVIRONMENT_ONLY, OBSERVATION_FINAL_ONLY
+        lost = self._observation_lost
+        return CONTROL_PER_ACTION, OBSERVATION_FINAL_ONLY if lost else OBSERVATION_PER_ACTION
 
     def _failure(self, code: str, message: str) -> DelegationResult:
         tail = " | ".join(self.stderr)
@@ -1675,7 +1714,6 @@ class ClaudeCodeSession:
             error=error,
             agent=AGENT_NAME,
             model=self._model,
-            resume_token=self._resume_token(),
         )
 
     async def _main(self) -> DelegationResult:
@@ -1777,7 +1815,6 @@ class ClaudeCodeSession:
             observation=observation,
             agent=AGENT_NAME,
             model=self._model,
-            resume_token=self._resume_token(),
         )
 
     def _partial_usage(self) -> DelegateUsage:
@@ -1882,7 +1919,6 @@ class ClaudeCodeSession:
             "observation": observation,
             "agent": AGENT_NAME,
             "model": self._model,
-            "resume_token": self._resume_token(),
         }
         if interrupted:
             self._emit(InterruptedEvent("interrupted by the host"))

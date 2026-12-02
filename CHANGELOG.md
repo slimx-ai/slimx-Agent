@@ -671,6 +671,18 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     Claude Code now); points 5 and 9 rest on a positive control, one turn with project settings
     loaded, `@path` expansion on and no tool, whose transcript must show its own `CLAUDE.md` and
     `@path` file. So the probe runs up to five sessions.
+  - Review of the pull request's first head. A session that ends between two of the runner's
+    checks can no longer slip past a limit: when its result arrives, or the runner gives up on
+    it (a session that raised, or did not stop), every limit already passed (the wall clock
+    beyond `max_wall_seconds`, or a token, cost or action count reported beyond its maximum) is
+    recorded as a `budget_exhausted` event and named in `over_budget`, which now also names
+    `wall_seconds` and `actions`; a session that otherwise completed is `failed`
+    (`over_budget`). Limits are inclusive, and the workspace is still inspected and its delta
+    judged. Claude Code: a `resume_token` is handed out only once the session's record exists
+    in the state directory; otherwise the new `DelegationResult.resume_unavailable` (and a
+    `progress` event) says why, never with the path. An executed call the adapter could not
+    report lowers `observation` to `final_only`, and a reaper that fails is reported as a
+    `progress` event.
 
 ### Changed
 
