@@ -213,9 +213,9 @@ def test_the_evidence_states_a_passed_check_on_the_current_content(ws):
         check=CHECK,
     )
     after_write, after_check, after_second_write = seen
-    assert "Files this run changed (newest first): a.py (#1)" in after_write
+    assert 'Files this run changed (newest first): "a.py" (#1)' in after_write
     assert "on the current content (current)" in after_check
-    assert "finish check (`python -m unittest -q`) passed on the current content" in after_check
+    assert 'finish check ("python -m unittest -q") passed on the current content' in after_check
     assert "before a later change" in after_second_write and "passed" not in after_second_write
 
 
@@ -263,10 +263,11 @@ def test_a_stall_gets_one_reflection_turn_and_its_text_says_what_to_do(ws):
 
 
 def test_the_reflection_is_bounded_across_resumes(ws, tmp_path):
-    # A drive is a new epoch (the file may have changed between drives), so the first read of
-    # a resumed drive is new information; the repeats after it are a new stall, with its own
-    # one reflection. Each drive ends by the stall rule within three model calls, never by a
-    # budget, and never with more than one reflection.
+    # A drive is a new epoch for reads (the file may have changed between drives), so the
+    # first read of a resumed drive is new information; the repeats after it are a new stall,
+    # with its own one reflection. Each drive ends by the stall rule within four model calls
+    # (two reads run, one repeat skipped, the reflection), never by a budget, and never with
+    # more than one reflection; nothing proposed is left to run on the next resume.
     state = tmp_path / "state"
     model = ScriptedModel([say("actions", ("read_file", {"path": "a.py"}))] * 30, CAPS)
     run_objective(OBJECTIVE, workspace=ws, model=model, state_dir=state)
@@ -275,8 +276,9 @@ def test_the_reflection_is_bounded_across_resumes(ws, tmp_path):
         outcome = run_objective(OBJECTIVE, workspace=ws, model=model, state_dir=state, resume=True)
         assert outcome.reason_code in ("repeated_action", "no_progress")
         later = model.requests[used:]
-        assert len(later) <= 3
+        assert len(later) <= 4
         assert sum("Reflect before you act" in _user(r) for r in later) <= 1
+        assert "pending" not in [step.status for step in _steps(state)]
 
 
 # --------------------------------------------------------------------------- fewer model turns
@@ -554,25 +556,26 @@ def test_the_evidence_and_the_command_records_stay_bounded():
             "status": "completed",
             "exit": n,
             "content": 0,
-            "tail": "x" * 50,
         }
     state.commands["c9"] = {"n": 9, "line": "t", "status": "failed", "content": 0}
     state.commands["c8"] = {"n": 8, "line": "u", "status": "completed", "timed_out": True}
     state.commands["c7"] = {"n": 7, "line": "v", "status": "completed", "exit": None}
     full = "\n".join(native._evidence_parts(state, 10_000))
-    assert "`t`: failed to run" in full and "`u`: timed out" in full and "`v`: stopped" in full
+    assert '"t": failed to run' in full and '"u": timed out' in full and '"v": stopped' in full
     # Too little room: the oldest command results go first, then their heading; the files
-    # line is cut and keeps its newest files.
+    # line keeps its newest files, whole, and says how many more there are.
     small = native._evidence_parts(state, 400)
     assert native._size(small) <= 400 and small[1].startswith("Files this run changed")
-    assert "f54.py (#54)" in small[1] and "f5.py (#5)" not in small[1]
+    assert '"f54.py" (#54)' in small[1] and '"f5.py" (#5)' not in small[1]
+    assert small[1].endswith("more)")
     assert "Last result of each command:" not in small
-    # A passed check on the current content has room first.
+    # A passed check on the current content has room first; it needs the host's check line.
     state.commands["check"] = {"n": 60, "line": "make check", "status": "completed", "exit": 0}
     state.commands["check"]["content"] = state.content
-    tight = native._evidence_parts(state, 400)
+    assert "passed" not in "\n".join(native._evidence_parts(state, 10_000))
+    tight = native._evidence_parts(state, 400, ["make", "check"])
     assert native._size(tight) <= 400 and "passed on the current content" in tight[-1]
-    assert native._evidence_parts(state, 10) == []
+    assert native._evidence_parts(state, 10, ["make", "check"]) == []
     only_files = native._State(mode="actions", changed={"a.py": 1})
     assert native._evidence_parts(only_files, 70) == []
 

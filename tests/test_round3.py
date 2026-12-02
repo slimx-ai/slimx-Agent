@@ -29,7 +29,7 @@ from slimx_agent.model import ModelRefused, ModelReply, ModelUsage
 from slimx_agent.native import MemoryObservations
 from slimx_agent.objective import ACT, FINISH, Decision, FinishVerdict
 from slimx_agent.reference import JsonlRunStore, cli, member, reference_mandate, run_objective
-from slimx_agent.reference.host import workspace_digest
+from slimx_agent.reference.host import workspace_digest, workspace_view
 
 BAD = os.fsdecode(b"\xff.txt")  # a file name that is not valid UTF-8
 
@@ -71,8 +71,12 @@ def test_the_workspace_digest_handles_undecodable_names_and_keeps_valid_digests(
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "a.txt").write_text("one")
-    expected = hashlib.sha256(b"a.txt\x00" + hashlib.sha256(b"one").digest() + b"\x00")
-    assert workspace_digest(Workspace(plain)) == "sha256:" + expected.hexdigest()
+    first = workspace_digest(Workspace(plain))
+    assert workspace_digest(Workspace(plain)) == first  # stable
+    (plain / "a.txt").write_text("two")
+    assert workspace_digest(Workspace(plain)) != first
+    view = workspace_view(Workspace(plain))
+    assert view.files == {"a.txt": "sha256:" + hashlib.sha256(b"two").hexdigest()}
 
 
 def test_a_finish_check_works_beside_an_undecodable_name(ws, tmp_path):

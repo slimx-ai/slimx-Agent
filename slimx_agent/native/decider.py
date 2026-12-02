@@ -126,7 +126,6 @@ _CHECK_KEY: Final = "check"
 _EVIDENCE_HEADING: Final = "## Where the work stands (from the run's own records)"
 _MAX_COMMANDS: Final = 20
 _MAX_CHANGED: Final = 50
-_MIN_EVIDENCE_LINE: Final = 20
 _FILES_HEADING: Final = (
     "## Files you have read (their latest content; a file the run changes leaves this list "
     "until you read it again)"
@@ -152,6 +151,19 @@ _SEPARATOR: Final = "\n\n"
 
 def _paths(value: object) -> list[str]:
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _counts_agree(refs: Mapping[str, Any]) -> bool:
+    """Whether a listed report's counts agree with its lists (a host that emits its own refs
+    may not): the kept changes (all listed ones unless ``applied`` is false) and, when given,
+    the changes made directly. Counts that disagree make the report incomplete."""
+    kept = refs.get("applied") is not False
+    changed, deleted, direct = (_paths(refs.get(key)) for key in ("changed", "deleted", "direct"))
+    return (
+        refs.get("changed_count") == (len(changed) if kept else 0)
+        and refs.get("deleted_count") == (len(deleted) if kept else 0)
+        and refs.get("direct_count", len(direct)) == len(direct)
+    )
 
 
 # What read_observation accepts as a reference (anything else is never echoed back).
@@ -303,10 +315,11 @@ class NativeDecider[RunT, StepT]:
     proposals as steps. ``checkpoints``: keeps the strategy's state. ``observations``: optional
     reader for more of an observation than its bounded text. ``check``: the host's finish check
     (its argv), when it has one: its last result on the current content is stated as such.
-    ``workspace``: an optional probe of the workspace as it is now (:class:`WorkspaceView`):
-    with it, the files read in an earlier drive (or before a command whose report of its changes
-    was not complete) stay in the working set when their content is unchanged; without it they
-    are dropped."""
+    ``workspace``: an optional probe of the workspace as it is now (:class:`WorkspaceView`),
+    taken once per decision: with it, the files read in an earlier drive (or before a change
+    the run cannot list) stay in the working set when their content is unchanged, and a
+    fingerprint that moved with no change the run knows of makes no command result current;
+    without it, those files are dropped."""
 
     def __init__(
         self,
@@ -332,9 +345,10 @@ class NativeDecider[RunT, StepT]:
         self._settings = settings or StrategySettings()
         self._check = list(check) if check else None
         self._probe = workspace
-        # The probe's answer for the current decision (taken at most once per decision, and
-        # only when needed: a drive began, or a command's report of its changes was incomplete).
+        # The probe's answer for the current decision (taken at most once per decision, at every
+        # decision when the host gives a probe).
         self._view: WorkspaceView | None = None
+        self._view_taken = False
         # The reads asked for beside the last decision's actions, answered in this one.
         self._pending: list[dict[str, Any]] = []
         self._fence = secrets.token_hex(6)
@@ -350,22 +364,27 @@ class NativeDecider[RunT, StepT]:
         # was written before the tag existed, so it cannot close its own fence.
         self._fence = secrets.token_hex(6)
         state = _State.restore(self._checkpoints.load(key), self._strongest_mode())
-        self._view = None
+        self._view, self._view_taken = None, False
         if context.first_of_drive:
             # Files may have changed between drives (edits outside the run): nothing read in an
             # earlier drive is shown as the latest content unless the host's view of the
             # workspace shows it unchanged.
             self._recheck_files(state)
         new = self._ingest(state, context.observations)
+        # The host's view now, whenever it has one: a fingerprint that moved since the last one
+        # with no change the run knows of means something changed the workspace (a person, an
+        # unreported change): no command result is current then.
+        view = self._current_view()
+        fingerprint = view.fingerprint if view is not None else None
         if context.first_of_drive:
-            # No command result counts as current unless the workspace is as the host's last
+            # A new drive: nothing is current unless the workspace is exactly as the host's last
             # fingerprint saw it, with no change the run knows of since.
-            view = self._current_view()
-            fingerprint = view.fingerprint if view is not None else None
             if not (fingerprint and state.fingerprint == [fingerprint, state.content]):
                 state.content += 1
             if fingerprint:
                 state.fingerprint = [fingerprint, state.content]
+        elif fingerprint:
+            self._fingerprint_seen(state, fingerprint, before=state.content)
         for item in context.guidance:
             state.guidance.append(clip(item.text, 2_000))
         offered = [
@@ -747,24 +766,39 @@ class NativeDecider[RunT, StepT]:
         its content is shown instead of in the observation block ("" when the block shows it).
 
         The working set follows facts, never what a runner attests: a write or an edit drops its
-        file; a command whose report of its changes is complete (``workspace_changed: listed``)
-        drops exactly the files it names (its changes when they were kept, and the changes made
+        file; a command whose report of its changes is complete (``workspace_changed: listed``,
+        with counts that agree with its lists) drops exactly the files it names (its changes
+        when they were kept, or when it does not say they were not, and the changes made
         directly), and keeps everything else, so a command that ran on a copy and kept nothing
-        changes nothing here; a report that is not complete (or a command that failed) drops
-        the files whose content the host's workspace view no longer shows, or every file when
-        there is no such view."""
+        changes nothing here; a report that is not complete (or a command that failed), and any
+        other action that may change the world (anything settled that is not fixed at L0),
+        drop the files whose content the host's workspace view no longer shows, or every file
+        when there is no such view. Each of those makes no earlier command result current."""
         path = call.get("path")
-        name, completed = entry["name"], entry["status"] == "completed"
-        if name in _CHANGES_PATH and isinstance(path, str):
-            state.files.pop(path, None)  # the run changed it: its old content is stale
-            if completed:
-                state.content += 1
-                _changed(state, [path], int(entry["n"]))
+        name, status = entry["name"], entry["status"]
+        completed = status == "completed"
+        settled = status in ("completed", "failed")
         command = name in _COMMANDS or refs.get("applied") is True or WORKSPACE_CHANGED in refs
-        if command and entry["status"] in ("completed", "failed"):
+        if command and settled:
             shown = self._track_command(state, call, entry, refs, text)
             if shown:
                 return shown
+        elif settled and self._may_change(name):
+            if isinstance(path, str):
+                state.files.pop(path, None)  # the run changed it: its old content is stale
+            if name in _CHANGES_PATH:
+                # The workspace pack's write and edit change exactly their file, and a failed
+                # one changed nothing (the file is replaced whole, or not at all).
+                if completed and isinstance(path, str):
+                    state.content += 1
+                    _changed(state, [path], int(entry["n"]))
+            else:
+                # What else it changed is not known: nothing is current, and only the files the
+                # host's view shows unchanged stay.
+                state.content += 1
+                if completed and isinstance(path, str):
+                    _changed(state, [path], int(entry["n"]))
+                self._recheck_files(state)
         if name != _READ_FILE or not completed or not isinstance(path, str) or not text:
             return ""
         digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
@@ -797,8 +831,15 @@ class NativeDecider[RunT, StepT]:
         before = state.content
         after_print = refs.get(WORKSPACE_REF)
         after_print = after_print if isinstance(after_print, str) else None
-        if entry["status"] == "completed" and refs.get(WORKSPACE_CHANGED) == "listed":
-            kept = refs.get("applied") is True
+        listed = (
+            entry["status"] == "completed"
+            and refs.get(WORKSPACE_CHANGED) == "listed"
+            and _counts_agree(refs)
+        )
+        if listed:
+            # A change listed without saying it was not kept (no ``applied: false``) is taken
+            # as kept: the conservative reading of a host that does not say.
+            kept = refs.get("applied") is not False
             touched = [
                 *(_paths(refs.get("changed")) if kept else []),
                 *(_paths(refs.get("deleted")) if kept else []),
@@ -809,32 +850,43 @@ class NativeDecider[RunT, StepT]:
             if touched:
                 state.content += 1
                 _changed(state, touched, number)
-        elif not (
-            # An incomplete report, but the host's fingerprint shows the workspace exactly as
-            # the last one did, with no change the run knows of in between: nothing changed.
-            entry["status"] == "completed"
-            and after_print is not None
-            and state.fingerprint == [after_print, state.content]
-        ):
-            state.content += 1
-            self._recheck_files(state)
-        if after_print is not None:
-            state.fingerprint = [after_print, state.content]
+            if after_print is not None:
+                # The report is the first authority, the host's fingerprint the second: a
+                # fingerprint that moved beyond what the report names is an unknown change.
+                self._fingerprint_seen(state, after_print, before=before)
+        else:
+            if not (
+                # An incomplete report, but the host's fingerprint shows the workspace exactly
+                # as the last one did, with no change the run knows of in between.
+                entry["status"] == "completed"
+                and after_print is not None
+                and state.fingerprint == [after_print, state.content]
+            ):
+                state.content += 1
+                self._recheck_files(state)
+            if after_print is not None:
+                state.fingerprint = [after_print, state.content]
         line = str(call.get("command") or "")
-        key = _CHECK_KEY if call.get("check") or entry["name"] == "finish_check" else line
-        if entry["name"] == "finish_check" and self._check is not None:
+        # The host's own check (its ``finish_check``, or the agent running exactly the host's
+        # check line, as the strategy itself matched it) is recorded under one key, by the
+        # host's line: nothing a command reports can make a record the check.
+        check = entry["name"] == "finish_check" or call.get("check") is True
+        key = _CHECK_KEY if check and self._check is not None else line
+        if key == _CHECK_KEY and self._check is not None:
             line = shlex.join(self._check)
         if not key or not line:
             return ""
         exit_code = refs.get("exit_code")
+        exit_code = (
+            exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+        )
         state.commands[key] = {
             "n": number,
             "line": clip(line, 200),
             "status": entry["status"],
-            "exit": exit_code if isinstance(exit_code, int) else None,
+            "exit": exit_code,
             "timed_out": refs.get("timed_out") is True,
             "content": before,
-            "tail": _output_tail(text),
         }
         if len(state.commands) > _MAX_COMMANDS:
             oldest = min(state.commands, key=lambda k: int(state.commands[k].get("n", 0)))
@@ -847,13 +899,37 @@ class NativeDecider[RunT, StepT]:
             )
         return ""
 
+    def _fingerprint_seen(self, state: _State, fingerprint: str, *, before: int) -> None:
+        """A fingerprint of the workspace the host took now. When it moved since the last one,
+        the files the host's view no longer shows unchanged leave the working set, and when the
+        run knows of no change since that last one (``before``: the change count at the start
+        of what is being tracked), something it does not know of changed the workspace: no
+        earlier command result is current."""
+        known = state.fingerprint
+        if known and known[0] != fingerprint:
+            if known[1] == before and state.content == before:
+                state.content += 1
+            self._recheck_files(state)
+        state.fingerprint = [fingerprint, state.content]
+
+    def _may_change(self, name: str) -> bool:
+        """Whether a settled action may have changed the world: anything not fixed at L0 (an
+        action the catalog does not hold included), as the engine judges it."""
+        descriptor = self._catalog.get(name)
+        if descriptor is None:
+            return True
+        return not (descriptor.level == EffectLevel.L0 and descriptor.derive is None)
+
     def _current_view(self) -> WorkspaceView | None:
-        """The host's view of the workspace now (taken once per decision), or ``None``."""
-        if self._view is None and self._probe is not None:
+        """The host's view of the workspace now (taken at most once per decision), or ``None``
+        (no probe, or the probe failed: a workspace past its bound, say; the strategy then goes
+        on without a view for the rest of this decider's life, as if it had none)."""
+        if not self._view_taken and self._probe is not None:
+            self._view_taken = True
             try:
                 self._view = self._probe()
             except Exception:  # noqa: BLE001 - a probe that fails means the view is unknown
-                self._view = None
+                self._view, self._probe = None, None
         return self._view
 
     def _recheck_files(self, state: _State) -> None:
@@ -1136,7 +1212,7 @@ class NativeDecider[RunT, StepT]:
             remaining,
         )
         remaining -= _size(guidance)
-        evidence = _evidence_parts(state, room(budget // 8))
+        evidence = _evidence_parts(state, room(budget // 8), self._check)
         remaining -= _size(evidence)
         observations = self._observation_parts(new, room(budget * 3 // 10))
         remaining -= _size(observations)
@@ -1345,11 +1421,10 @@ def _number_of(state: _State, step_id: object) -> int | None:
     return None
 
 
-def _output_tail(text: str) -> str:
-    """The last lines of a command's output, as its observation shows them (bounded)."""
-    output = text.rsplit("--- output", 1)[-1].split("---\n", 1)[-1] if "--- output" in text else ""
-    lines = [line.strip() for line in output.splitlines() if line.strip() and set(line) != {"-"}]
-    return _neutral(clip(" | ".join(lines[-3:]), 240))
+def _quoted(text: str, limit: int) -> str:
+    """``text`` (clipped to ``limit``) as a JSON string: a name or a command line in the standing
+    evidence is always data, never a sentence of the host's own."""
+    return json.dumps(clip(text, limit))
 
 
 def _result_text(record: Mapping[str, Any]) -> str:
@@ -1361,66 +1436,76 @@ def _result_text(record: Mapping[str, Any]) -> str:
     return f"exit {exit_code}" if exit_code is not None else "stopped"
 
 
-def _evidence_parts(state: _State, budget: int) -> list[str]:
+_RESULTS_HEADING: Final = "Last result of each command:"
+
+
+def _evidence_parts(state: _State, budget: int, check: Sequence[str] | None = None) -> list[str]:
     """Where the work stands, from the run's own records, within ``budget`` characters: the
     files the run changed, the last result of each distinct command (and whether it is on the
-    current content), and, when the host's finish check passed on the current content, that it
-    did. Older command results go first when it does not all fit."""
-    lines: list[str] = []
-    if state.changed:
-        changed = sorted(state.changed.items(), key=lambda pair: -pair[1])
-        lines.append(
-            "Files this run changed (newest first): "
-            + ", ".join(f"{path} (#{n})" for path, n in changed)
-        )
-    records = sorted(state.commands.values(), key=lambda record: int(record.get("n", 0)))
-    results = []
-    for record in records:
-        current = record.get("content") == state.content
-        where = "on the current content (current)" if current else "before a later change"
-        line = f"- `{record.get('line')}`: {_result_text(record)} at #{record.get('n')}, {where}"
-        if current and record.get("tail"):
-            line += f"; output ends: {record['tail']}"
-        results.append(line)
-    if results:
-        lines.append("Last result of each command:")
-        lines.extend(results)
-    check = state.commands.get(_CHECK_KEY)
-    passed = ""
+    current content), and, when the host's finish check (``check``) passed on the current
+    content, that it did.
+
+    Only facts the host computed appear here: step numbers, exit codes and whether a result is
+    current, with every file name and command line as a JSON string (data, never a sentence of
+    the host's), and no command output at all (that is in the fenced observations). The
+    sentence that the check passed is the host's own, built from its check line and its check
+    record only. The check sentence has room first; then the oldest command results go; the
+    files line keeps its newest files; nothing is cut inside a name or a line."""
+    room = budget - _size([_EVIDENCE_HEADING])
+    record = state.commands.get(_CHECK_KEY)
+    last: list[str] = []
     if (
-        check is not None
-        and check.get("content") == state.content
-        and check.get("status") == "completed"
-        and check.get("exit") == 0
+        check
+        and record is not None
+        and record.get("content") == state.content
+        and record.get("status") == "completed"
+        and record.get("exit") == 0
+        and not record.get("timed_out")
     ):
         passed = (
-            f"The host's finish check (`{check.get('line')}`) passed on the current content "
-            f"(#{check.get('n')}): finish now if nothing else in the objective or the member's "
-            "guidance is left to do. Running it again would show the same."
+            f"The host's finish check ({_quoted(shlex.join(check), 160)}) passed on the current "
+            f"content (#{record.get('n')}): finish now if nothing else in the objective or the "
+            "member's guidance is left to do. Running it again would show the same."
         )
-    # The check line has room first; then the oldest command results go, and what is left is
-    # cut to fit (the files line keeps its newest files).
-    room = budget - _size([_EVIDENCE_HEADING])
-    last: list[str] = []
-    if passed and len(part := clip(passed, room - len(_SEPARATOR))) >= _MIN_EVIDENCE_LINE:
-        last = [part]
-        room -= _size(last)
-    while _size(lines) > room:
-        index = next((i for i, line in enumerate(lines) if line.startswith("- `")), None)
-        if index is None:
-            break
-        lines.pop(index)
-        if not any(line.startswith("- `") for line in lines):
-            lines = [line for line in lines if line != "Last result of each command:"]
-    kept: list[str] = []
-    for line in lines:
-        part = clip(line, room - len(_SEPARATOR))
-        if len(part) < _MIN_EVIDENCE_LINE:
-            break
-        kept.append(part)
-        room -= len(part) + len(_SEPARATOR)
-    shown = [*kept, *last]
-    return [_EVIDENCE_HEADING, *shown] if shown else []
+        if _size([passed]) <= room:
+            last = [passed]
+            room -= _size(last)
+    results = []
+    for each in sorted(state.commands.values(), key=lambda item: int(item.get("n", 0))):
+        current = each.get("content") == state.content
+        where = "on the current content (current)" if current else "before a later change"
+        line = _quoted(str(each.get("line", "")), 200)
+        results.append(f"- {line}: {_result_text(each)} at #{each.get('n')}, {where}")
+    changed = sorted(state.changed.items(), key=lambda pair: -pair[1])
+    files = [f"{_quoted(path, 160)} (#{n})" for path, n in changed]
+    files_line = "Files this run changed (newest first): " + ", ".join(files) if files else ""
+
+    def total() -> int:
+        listed = [_RESULTS_HEADING, *results] if results else []
+        return _size([files_line] if files_line else []) + _size(listed)
+
+    while results and total() > room:
+        results.pop(0)
+    if files_line and total() > room:
+        # The newest files that fit, whole, and how many more there are.
+        kept: list[str] = []
+        left = room - _size([_RESULTS_HEADING, *results] if results else []) - len(_SEPARATOR)
+        prefix = "Files this run changed (newest first): "
+        for item in files:
+            candidate = prefix + ", ".join([*kept, item]) + f" (and {len(files)} more)"
+            if len(candidate) > left:
+                break
+            kept.append(item)
+        more = len(files) - len(kept)
+        tail = f" (and {more} more)" if more else ""
+        files_line = prefix + ", ".join(kept) + tail if kept else ""
+    shown = [*([files_line] if files_line else [])]
+    if results:
+        shown += [_RESULTS_HEADING, *results]
+    shown += last
+    if not shown or _size([_EVIDENCE_HEADING, *shown]) > budget:
+        return []
+    return [_EVIDENCE_HEADING, *shown]
 
 
 def _unavailable_parts(context: DecisionContext, budget: int) -> list[str]:

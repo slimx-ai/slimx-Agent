@@ -508,13 +508,15 @@ def _run(
         """What is left of this execution's wall budget (None: no limit)."""
         return None if wall is None else wall - (time.monotonic() - started)
 
-    packs: list[Pack] = [
-        workspace_pack.pack(root, state.observations),
-        notes_pack.pack(state.notebook),
-    ]
-    # Commands that left the workspace as they found it, by the host's own fingerprint of the
-    # workspace: the same command on the same workspace is answered from its earlier result.
+    # Commands that changed nothing, by the host's own bounded fingerprint of the workspace: the
+    # same command on the same workspace under the same mandate is answered from its earlier
+    # result. Any action that may change the workspace (a write, an edit, a command that
+    # reports a change) drops the whole memory first.
     memory = command_pack.CommandMemory(lambda: workspace_fingerprint(root))
+    packs: list[Pack] = [
+        memory.guard(workspace_pack.pack(root, state.observations)),
+        memory.guard(notes_pack.pack(state.notebook)),
+    ]
     if runner is not None:
         packs.append(
             command_pack.pack(
@@ -530,6 +532,7 @@ def _run(
                     state.observations,
                     remaining=remaining,
                     memory=memory,
+                    mandate_for=mandate_for,
                 )
             )
     registry: ToolRegistry[Any, RunRecord, Any, Any] = ToolRegistry()

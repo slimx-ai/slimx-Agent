@@ -698,8 +698,8 @@ def test_a_minimal_host_runs_with_defaults_and_a_derived_progress_signature():
     # is not run and the decider gets one reflection turn; repeating again pauses.
     assert _paused_on(store)["reason_code"] == "repeated_action"
     assert reflections == ["", "", "", "repeated_action"]
-    # The last repeat stays as proposed (the pause leaves it to a member), never run.
-    assert [step.status for step in store.steps] == ["completed", "completed", "skipped", "pending"]
+    # The last repeat is closed too (skipped, never run): a resume does not run it.
+    assert [step.status for step in store.steps] == ["completed", "completed", "skipped", "skipped"]
     host = MinimalHost([])
     assert host.pending_guidance(store.run) == () and host.usage(store.run) is None
     assert (

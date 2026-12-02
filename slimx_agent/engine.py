@@ -182,6 +182,12 @@ def _fixed_l0(descriptor: ActionDescriptor) -> bool:
     return descriptor.level == EffectLevel.L0 and descriptor.derive is None
 
 
+def _answered_from(step: Any) -> bool:
+    """Whether a host answered this action from an identical earlier one (``same_as``)."""
+    refs = getattr(step, "output_refs", None)
+    return isinstance(refs, dict) and isinstance(refs.get(SAME_AS_REF), str)
+
+
 # Statuses of an action that has not started: guidance supersedes every one of them.
 _NOT_STARTED: Final = ("pending", "awaiting_approval", "approved")
 # ``reason_code`` of the skip that closes an action guidance superseded.
@@ -813,15 +819,21 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                         self.ran_digests.add(digest)
         unchanged = payload.get("unchanged")
         self.unchanged = unchanged if isinstance(unchanged, int) else 0
-        # A reflection given (or owed after repeated actions the engine did not run) holds until
-        # the run makes progress again.
-        if payload.get("reflection") or payload.get("repeated") is True:
+        # The reflection state as the drive had it: progress or guidance clears it, a reflection
+        # turn sets it, and repeated actions the engine did not run owe the next decision a
+        # reflection unless the stall already had one (then the drive paused). A reflection
+        # owed and not yet given when the drive stopped is given on resume.
+        guided = payload.get("guidance_applied") is True
+        if guided or (self.unchanged == 0 and not payload.get("reflection")):
+            self.reflected = False
+        if payload.get("reflection"):
             self.reflected = True
-        elif self.unchanged == 0:
-            self.reflected = False
-        if payload.get("guidance_applied") is True:
+        repeated = payload.get("repeated") is True
+        self.reflect_next = PAUSE_REPEATED_ACTION if repeated and not self.reflected else ""
+        if repeated:
+            self.reflected = True
+        if guided:
             self.ran = set()
-            self.reflected = False
         if payload.get("kind") == FINISH and payload.get("deferred") is True:
             self.deferred_finishes += 1
         elif payload.get("kind") == FINISH and payload.get("accepted") is False:
@@ -900,10 +912,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         repeating it with the same outcome is no progress, whatever happened in between."""
         self._advance_epochs(run, steps)
         seen: set[str] = set()
+        # An action the engine did not run, or one a host answered from an identical earlier
+        # action on an unchanged world (``same_as``), adds no outcome of its own.
         settled = (
             each
             for each in steps
-            if each.status in _SETTLED_OBJECTIVE and str(each.id) not in self.unrun
+            if each.status in _SETTLED_OBJECTIVE
+            and str(each.id) not in self.unrun
+            and not _answered_from(each)
         )
         for step in settled:
             entry = self._entry(run, step)
@@ -1340,11 +1356,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     run, PAUSE_NO_ACTION, "The decider proposed no action and did not finish."
                 )
             if repeated:
+                # Actions that already ran with nothing changed since are never run again: they
+                # are closed (skipped) whether the run pauses now or reflects first.
+                self._not_run(run, decision.actions)
                 if self.reflected:
                     return self._no_progress_pause(run, PAUSE_REPEATED_ACTION, unchanged)
-                # The stall's one reflection: these actions are not run (they would change
-                # nothing), and the next decision is asked to reflect instead.
-                self._not_run(run, decision.actions)
+                # The stall's one reflection: the next decision is asked to reflect instead.
                 self.reflected = True
                 self.reflect_next = PAUSE_REPEATED_ACTION
             return _Control.CONTINUE

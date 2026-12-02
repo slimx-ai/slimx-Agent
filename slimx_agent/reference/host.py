@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shlex
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -57,49 +58,76 @@ COMMAND_GRANT: Final = "code_write"
 _SETTLED: Final = frozenset({"completed", "failed", "skipped"})
 
 
-def workspace_digest(workspace: Workspace) -> str:
-    """A digest of every file's path and content (metadata directories excluded), so the host can
-    tell whether a check ran on the workspace as it is now."""
+# The most a bounded fingerprint covers (the command memory's and the strategy's view): entries
+# walked (files, directories and links, metadata directories included) and file content read.
+# Past either, no bounded fingerprint is taken (:class:`WorkspaceTooLarge`).
+FINGERPRINT_MAX_ENTRIES: Final = 20_000
+FINGERPRINT_MAX_BYTES: Final = 128 * 1024 * 1024
+
+
+class WorkspaceTooLarge(RuntimeError):
+    """The workspace holds more than a bounded fingerprint covers."""
+
+
+def workspace_view(
+    workspace: Workspace,
+    *,
+    max_entries: int | None = FINGERPRINT_MAX_ENTRIES,
+    max_bytes: int | None = FINGERPRINT_MAX_BYTES,
+) -> WorkspaceView:
+    """The workspace as it is now: ``files``, the content digest of every regular file outside
+    the metadata directories (``sha256:<hex>``, as ``read_file`` reports it), and
+    ``fingerprint``, a digest of what can change a command's result inside the workspace.
+
+    The fingerprint covers every entry's path and type (directories, empty ones included,
+    regular files, links and anything else), every entry's permission bits (``mode & 0o7777``),
+    each regular file's content, and each link's target, read and never followed (a link to a
+    directory is a link, never walked). Inside the metadata directories (``.git``,
+    ``node_modules`` and the like) each entry's size and modification time stand for its
+    content. An entry that cannot be read counts as unreadable. Past ``max_entries`` entries or
+    ``max_bytes`` bytes of content it raises :class:`WorkspaceTooLarge` instead of answering for
+    part of the workspace (``None``: no bound)."""
+    files: dict[str, str] = {}
     digest = hashlib.sha256()
-    for current, directories, names in os.walk(workspace.root, followlinks=False):
-        directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
-        for name in sorted(names):
-            path = Path(current) / name
-            relative = path.relative_to(workspace.root).as_posix()
+    root = workspace.root
+    entries = hashed = 0
+
+    def unreadable(error: OSError) -> None:
+        digest.update(b"unreadable-directory:" + os.fsencode(error.filename or "") + b"\x00")
+
+    def mode(found: os.stat_result) -> bytes:
+        return f"{stat.S_IFMT(found.st_mode):o}:{stat.S_IMODE(found.st_mode):o}:".encode()
+
+    try:
+        digest.update(b"root:" + mode(os.lstat(root)) + b"\x00")
+    except OSError:
+        digest.update(b"root:unreadable\x00")
+    for current, directories, names in os.walk(root, onerror=unreadable, followlinks=False):
+        here = Path(current)
+        skipped = any(part in SKIPPED_DIRECTORIES for part in here.relative_to(root).parts)
+        # A link to a directory is an entry of its own (its target), never walked into.
+        links = {name for name in directories if (here / name).is_symlink()}
+        directories[:] = sorted(name for name in directories if name not in links)
+        for name in sorted([*names, *links, *directories]):
+            entries += 1
+            if max_entries is not None and entries > max_entries:
+                raise WorkspaceTooLarge(f"more than {max_entries} entries")
+            path = here / name
+            relative = path.relative_to(root).as_posix()
             # The name's bytes: the same as UTF-8 for every valid name, and defined for one
             # that is not (an undecodable name never makes the digest raise).
             digest.update(os.fsencode(relative) + b"\x00")
-            if path.is_symlink():
-                digest.update(b"link:" + os.fsencode(os.readlink(path)))
-            elif path.is_file():
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
-            digest.update(b"\x00")
-    return "sha256:" + digest.hexdigest()
-
-
-def workspace_view(workspace: Workspace) -> WorkspaceView:
-    """The workspace as it is now, for the strategy and the command memory: the content digest
-    of every file outside the metadata directories (``sha256:<hex>``, as ``read_file`` reports
-    it), and a fingerprint of the whole: those digests, plus each file's size and modification
-    time inside the metadata directories (``.git`` and the like, too large to hash every time),
-    so a command whose result depends on them is not answered from memory after they change."""
-    files: dict[str, str] = {}
-    digest = hashlib.sha256()
-    for current, directories, names in os.walk(workspace.root, followlinks=False):
-        directories.sort()
-        inner = Path(current).relative_to(workspace.root).parts
-        skipped = any(part in SKIPPED_DIRECTORIES for part in inner)
-        for name in sorted(names):
-            path = Path(current) / name
-            relative = path.relative_to(workspace.root).as_posix()
-            digest.update(os.fsencode(relative) + b"\x00")
             try:
-                if path.is_symlink():
+                found = path.lstat()
+                digest.update(mode(found))
+                if stat.S_ISLNK(found.st_mode):
                     digest.update(b"link:" + os.fsencode(os.readlink(path)))
-                elif skipped:
-                    found = path.lstat()
+                elif stat.S_ISREG(found.st_mode) and skipped:
                     digest.update(f"stat:{found.st_size}:{found.st_mtime_ns}".encode())
-                elif path.is_file():
+                elif stat.S_ISREG(found.st_mode):
+                    hashed += found.st_size
+                    if max_bytes is not None and hashed > max_bytes:
+                        raise WorkspaceTooLarge(f"more than {max_bytes} bytes of content")
                     content = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
                     files[relative] = content
                     digest.update(content.encode())
@@ -110,8 +138,15 @@ def workspace_view(workspace: Workspace) -> WorkspaceView:
 
 
 def workspace_fingerprint(workspace: Workspace) -> str:
-    """The fingerprint of :func:`workspace_view`."""
+    """The bounded fingerprint of :func:`workspace_view` (it raises
+    :class:`WorkspaceTooLarge` past the bound)."""
     return workspace_view(workspace).fingerprint
+
+
+def workspace_digest(workspace: Workspace) -> str:
+    """The same fingerprint without a bound, for the finish check: the host can tell whether a
+    check ran on the workspace as it is now (content, modes, links and directories alike)."""
+    return workspace_view(workspace, max_entries=None, max_bytes=None).fingerprint
 
 
 def check_line(check: Sequence[str]) -> str:
@@ -128,13 +163,15 @@ def finish_check_pack(
     wall_seconds: int = DEFAULT_WALL_SECONDS,
     remaining: Callable[[], float | None] = lambda: None,
     memory: CommandMemory | None = None,
+    mandate_for: Callable[[Any], Mandate] | None = None,
 ) -> Pack:
     """The host's own ``finish_check`` action: the runner runs exactly the configured command
     (no arguments, so nothing can be appended to it) and keeps no file change. Only the host
     proposes it; the decider is told it is not available. The wait for the runner is bounded
     and its report checked as for ``run_command``. The check always runs; with ``memory`` its
-    result is remembered, so the agent running the same command line on the same workspace is
-    answered from it (:class:`~slimx_agent.capabilities.command.CommandMemory`)."""
+    result is remembered under the run's mandate (``mandate_for``), so the agent running the
+    same command line on the same workspace under the same mandate is answered from it
+    (:class:`~slimx_agent.capabilities.command.CommandMemory`)."""
     argv = tuple(check)
     descriptor = ActionDescriptor(
         name=FINISH_CHECK,
@@ -167,6 +204,7 @@ def finish_check_pack(
             remaining=remaining,
             memory=memory,
             reuse=False,
+            scope=mandate_for(run).digest() if mandate_for is not None else "",
         )
 
     return Pack((descriptor,), {FINISH_CHECK: handle})

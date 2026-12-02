@@ -880,10 +880,11 @@ def test_the_workspace_digest_follows_content_and_links(greet):
     linked = workspace_digest(root)
     assert linked != before
     (greet / ".git").mkdir()
-    (greet / ".git" / "x").write_text("ignored")
-    assert workspace_digest(root) == linked
+    (greet / ".git" / "x").write_text("by its size and time")
+    with_git = workspace_digest(root)
+    assert with_git != linked  # metadata directories count, by size and modification time
     os.mkfifo(greet / "pipe")  # named, never read
-    assert workspace_digest(root) != linked
+    assert workspace_digest(root) != with_git
 
 
 # --------------------------------------------------------------------------- the command line

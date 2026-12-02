@@ -53,6 +53,7 @@ from typing import Any, Final, Protocol
 from slimx_agent.actions import (
     ActionDescriptor,
     ActionProfile,
+    EffectLevel,
     Idempotency,
     run_command_profile,
 )
@@ -475,32 +476,75 @@ class _Remembered:
     refs: Mapping[str, Any]
 
 
-class CommandMemory:
-    """What commands that left the workspace as they found it reported, by exact request, with
-    the workspace's fingerprint: ``fingerprint()`` is a digest of the whole workspace the host
-    computes itself (the reference host's workspace digest), never the runner's word.
+def _reports_change(result: CommandResult) -> bool:
+    """Whether a command's report says it changed the workspace, or cannot say it did not: a
+    change kept, a change made directly, or a report that is not complete."""
+    kept = result.applied and bool(result.changed or result.deleted)
+    return kept or bool(result.direct_changes) or not result.changes_listed
 
-    A request identical to one remembered, made while the workspace has that same fingerprint,
-    is answered from memory: the command is not run again, and the observation is the earlier
-    one, marked :data:`SAME_AS_REF` with the earlier step (the engine leaves that reference out
-    of an outcome, so the answer counts as no progress, like an unchanged read). Only a command
-    that ran to its end (not timed out, not stopped at its output cap) on a workspace it left
-    unchanged is remembered; a command with egress (``network`` other than ``none``) never is,
-    since its result depends on the outside."""
+
+class CommandMemory:
+    """What commands that changed nothing reported, by exact request and mandate, with the
+    workspace's fingerprint: ``fingerprint()`` is a digest the host computes itself (the
+    reference host's bounded workspace fingerprint), never the runner's word.
+
+    A request identical to one remembered (the same argv, working directory, environment,
+    ``apply`` and wall limit, under the same mandate), made while the workspace has that same
+    fingerprint, is answered from memory: the command is not run again, and the observation is
+    the earlier one, saying so in its own text and marked :data:`SAME_AS_REF` with the earlier
+    step (the engine leaves such an answer out of the progress signature, so it counts as no
+    progress, like an unchanged read).
+
+    The report is the first authority, the fingerprint the second: only a command whose report
+    is complete and names no change, that ran to its end (not timed out, not stopped at its
+    output cap), on a workspace whose fingerprint it left as it was, is remembered, and the
+    whole memory is dropped whenever an action reports or may make a change (a command that
+    reports one or fails, a write or an edit: :meth:`guard`). A command with egress
+    (``network`` other than ``none``) is never remembered; the memory trusts that declaration.
+    When the fingerprint cannot be taken (the workspace is larger than its bound, or it fails),
+    the memory is off for the rest of the run and every command runs."""
 
     def __init__(self, fingerprint: Callable[[], str]) -> None:
         self._fingerprint = fingerprint
         self._results: dict[str, _Remembered] = {}
+        self.off = False
 
     def fingerprint(self) -> str | None:
-        """The workspace's fingerprint now (``None`` when it cannot be computed)."""
+        """The workspace's fingerprint now (``None`` when the memory is off)."""
+        if self.off:
+            return None
         try:
             return self._fingerprint()
-        except Exception:  # noqa: BLE001 - a fingerprint that fails means nothing is reused
+        except Exception:  # noqa: BLE001 - no fingerprint: nothing is remembered from now on
+            self.off = True
+            self._results.clear()
             return None
 
+    def forget(self) -> None:
+        """Drop everything remembered (an action reported or may have made a change)."""
+        self._results.clear()
+
+    def guard(self, pack: Pack) -> Pack:
+        """``pack`` with every handler that may change the world (any action not fixed at L0)
+        dropping the memory once it has run, whatever its outcome."""
+        handlers = dict(pack.handlers)
+        for descriptor in pack.descriptors:
+            fixed_read = descriptor.level == EffectLevel.L0 and descriptor.derive is None
+            if descriptor.name in handlers and not fixed_read:
+                handlers[descriptor.name] = self._forgetting(handlers[descriptor.name])
+        return Pack(pack.descriptors, handlers)
+
+    def _forgetting(self, handler: Handler) -> Handler:
+        def handle(context: Any, run: Any, step: Any, profile: Any, /) -> dict[str, Any] | None:
+            try:
+                return handler(context, run, step, profile)
+            finally:
+                self.forget()
+
+        return handle
+
     @staticmethod
-    def _key(request: CommandRequest) -> str | None:
+    def _key(request: CommandRequest, scope: str) -> str | None:
         if request.network != "none":
             return None
         return json.dumps(
@@ -510,12 +554,16 @@ class CommandMemory:
                 sorted((request.env or {}).items()),
                 request.apply,
                 request.wall_seconds,
+                scope,
             ]
         )
 
-    def recall(self, request: CommandRequest, fingerprint: str | None) -> _Remembered | None:
-        """The remembered answer to ``request`` on a workspace with ``fingerprint``, if any."""
-        key = self._key(request)
+    def recall(
+        self, request: CommandRequest, fingerprint: str | None, scope: str = ""
+    ) -> _Remembered | None:
+        """The remembered answer to ``request`` under ``scope`` (the mandate's digest) on a
+        workspace with ``fingerprint``, if any."""
+        key = self._key(request, scope)
         earlier = self._results.get(key) if key is not None and fingerprint else None
         return earlier if earlier is not None and earlier.fingerprint == fingerprint else None
 
@@ -528,9 +576,14 @@ class CommandMemory:
         step_id: str,
         text: str,
         refs: Mapping[str, Any],
+        scope: str = "",
     ) -> None:
-        """Keep ``result`` when the command left the workspace as it found it."""
-        key = self._key(request)
+        """Keep ``result`` when its report names no change and the fingerprint did not move;
+        drop the whole memory when the report names one."""
+        if _reports_change(result):
+            self.forget()
+            return
+        key = self._key(request, scope)
         if key is None or not before or before != after:
             self._results.pop(key or "", None)
             return
@@ -570,21 +623,36 @@ def run_observed(
     memory: CommandMemory | None,
     reuse: bool,
     bounded: bool = True,
+    scope: str = "",
 ) -> dict[str, Any]:
     """Run ``request`` through ``runner`` (bounded, or inline when not ``bounded``: see
     :func:`run_inline`; checked either way) and record what it observed; with ``memory``,
     record the workspace's fingerprint after it, and (when ``reuse``) answer an identical
-    request on an unchanged workspace from memory instead of running it."""
+    request under the same ``scope`` (the mandate's digest) on an unchanged workspace from
+    memory instead of running it. A command that fails to give a checked result drops the
+    memory, as does one whose report names a change."""
     before = memory.fingerprint() if memory is not None else None
     if memory is not None and reuse:
-        earlier = memory.recall(request, before)
+        earlier = memory.recall(request, before, scope)
         if earlier is not None:
-            return observe(sink, earlier.text, **earlier.refs, **{SAME_AS_REF: earlier.step_id})
-    if bounded:
-        result = run_bounded(runner, workspace, request, writes_allowed, remaining=remaining)
-    else:
-        result = run_inline(runner, workspace, request, writes_allowed)
-    result = checked_result(request, result, writes_allowed)
+            note = (
+                f"(not run again: this exact command already ran as step {earlier.step_id}, "
+                "and the host's fingerprint shows the workspace unchanged since; that step's "
+                "result follows)\n"
+            )
+            return observe(
+                sink, note + earlier.text, **earlier.refs, **{SAME_AS_REF: earlier.step_id}
+            )
+    try:
+        if bounded:
+            result = run_bounded(runner, workspace, request, writes_allowed, remaining=remaining)
+        else:
+            result = run_inline(runner, workspace, request, writes_allowed)
+        result = checked_result(request, result, writes_allowed)
+    except BaseException:
+        if memory is not None:
+            memory.forget()  # what the command did is not known
+        raise
     refs = command_refs(result)
     after = memory.fingerprint() if memory is not None else None
     if after:
@@ -592,7 +660,8 @@ def run_observed(
     text = describe(request, result)
     observed = observe(sink, text, **refs)
     if memory is not None:
-        memory.remember(request, result, before, after, str(getattr(step, "id", "")), text, refs)
+        step_id = str(getattr(step, "id", ""))
+        memory.remember(request, result, before, after, step_id, text, refs, scope)
     return observed
 
 
@@ -610,18 +679,19 @@ def _handler(
         if not isinstance(arguments, Mapping):
             raise CommandRefused("the action carries no arguments")
         request = command_request(arguments)
-        verdict = mandate_for(run).write_verdict
+        mandate = mandate_for(run)
         return run_observed(
             runner,
             workspace,
             request,
-            verdict,
+            mandate.write_verdict,
             sink,
             step,
             remaining=remaining,
             memory=memory,
             reuse=True,
             bounded=bounded,
+            scope=mandate.digest() if memory is not None else "",
         )
 
     return handle
