@@ -746,7 +746,6 @@ class CodexSession:
                 try:
                     result = self._drive(self._client)
                 finally:
-                    self._ready.set()
                     self._close_sdk()
         except Exception as exc:  # noqa: BLE001 - SDK failure becomes bounded evidence
             self._finish_guidance()
@@ -791,7 +790,6 @@ class CodexSession:
             self._lease = None
         self._result = result
         self._done.set()
-        self._ready.set()
 
     def _drive(self, client: SdkClient) -> d.DelegationResult:
         if self._closing.is_set():

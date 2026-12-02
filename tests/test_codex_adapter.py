@@ -1406,3 +1406,72 @@ def test_result_waits_for_recording_gap_but_records_guidance_only_once(setup):
     finally:
         release_recording.set()
         waiter.join(2)
+
+
+def test_failed_initialization_never_marks_guidance_ready_during_cleanup(setup, monkeypatch):
+    entered, fail_init = threading.Event(), threading.Event()
+    cleanup_entered, release_cleanup = threading.Event(), threading.Event()
+    guidance_processed = threading.Event()
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name != "slimx-codex-control":
+            real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    agent = setup[-1]()
+    factory = agent._factory
+
+    def client_factory(config, handler):
+        client = factory(config, handler)
+        close = client.close
+
+        def initialize():
+            entered.set()
+            assert fail_init.wait(2)
+            raise RuntimeError("initialization failed before any turn")
+
+        def held_close():
+            cleanup_entered.set()
+            assert release_cleanup.wait(2)
+            close()
+
+        client.initialize, client.close = initialize, held_close
+        return client
+
+    agent._factory = client_factory
+    events = []
+
+    def emit(event):
+        events.append(event)
+        if isinstance(event, d.GuidanceEvent):
+            guidance_processed.set()
+
+    session = agent.start(
+        d.DelegationRequest("Do", str(setup[0])),
+        lambda _: d.ActionDecision.allow(),
+        emit,
+        environment={},
+        invoke=lambda *_: d.CapabilityResult(""),
+    )
+    try:
+        assert entered.wait(1)
+        session.send_guidance("queued before failed initialization")
+        fail_init.set()
+        assert cleanup_entered.wait(1)
+        assert not session._finishing
+        # Run the controller specifically between failed initialization and terminal
+        # cleanup. No active turn exists, so it must refuse without invoking turn/steer.
+        real_start(session._controller)
+        assert guidance_processed.wait(1)
+    finally:
+        fail_init.set()
+        release_cleanup.set()
+        result = session.wait(2)
+        if session._controller.ident is not None:
+            session._controller.join(1)
+    assert result is not None and result.status == d.FAILED
+    assert not session._ready.is_set()
+    assert setup[3][0].requests == []
+    assert setup[3][0].actions == []
+    assert [event.delivered for event in events if isinstance(event, d.GuidanceEvent)] == [False]
