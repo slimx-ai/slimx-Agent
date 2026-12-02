@@ -2,7 +2,15 @@
 
 `slimx_agent.delegation` is the provider-independent contract between a SlimX host and an
 external agent harness (Claude Code, Codex, ...), and the runner that enforces it. It is a core
-module: standard library and this package only. Provider code lives in optional adapters.
+module: standard library and this package only, and it starts nothing. Provider code lives in
+optional adapters.
+
+**Run a delegate only in an environment you are willing to give that agent.** The runner and the
+adapter decide what they can (each tool call where the harness asks, the workspace delta, the
+budgets) and say what they could not (`control`, `observation`, `unenforced_budgets`). Everything
+else the harness does is bounded only by its environment: the files, network, credentials and
+processes its user can reach. `examples/delegate_claude_code.py` and its live probe are meant for
+a disposable container.
 
 ## Model integration is not agent integration
 
@@ -24,6 +32,15 @@ Usage is `tokens` and `cost`, each marked `reported`, `estimated`, `lower_bound`
 unknown figure is `None` and stays `None`: the runner never invents one. A `lower_bound` is what
 was counted before a session ended without a final figure (closed mid-turn, or given up as
 `did_not_stop`): the cut-off turn's usage is missing, so the real figure is at least this.
+
+These are the delegation's own types, beside the engine's. `DelegateUsage` is neither
+`model.ModelUsage` (one model call's tokens and cost) nor `objective.Usage` (the run's cumulative
+usage the host measured): it is one session's total with a basis per figure, which neither can
+express; it is validated by the same `objective.usage_problem`. `RemainingBudget` and
+`Consumption` have no engine counterpart; a host that runs a delegation inside an objective run
+converts at that seam. The delegation's events (`budget_exhausted` among them) are the runner's
+log of one session, not run-journal events: a host that journals a delegation maps them, and a
+member's change to the run's budgets stays the engine's `agent.budget.revised`.
 
 ## The adapter seam
 
@@ -73,7 +90,9 @@ path or port is not judged by the host.
 A command the scope allows is not thereby safe: an allowed prefix such as `pytest` runs code from
 the workspace, and an allowed `git` can write outside it (`git diff --output=/elsewhere`). The
 allowed-command list says which programs may start, not what they do; the delta check and the
-environment bound the rest.
+environment bound the rest. An exact entry (`=pytest -q`, `actions.exact_command`) admits exactly
+that command line: a delegate's command sets no environment or working directory of its own (the
+settings an exact entry refuses), so the line itself is what is compared.
 
 ## The runner
 
@@ -236,6 +255,26 @@ close before it produced a successful result). A managed policy file on the mach
 applies. The labels are `per_action` / `per_action` only for a session that connected with the
 hooks registered; otherwise `environment_only` / `final_only`.
 
+**What the adapter starts, and what it signals.** This package executes no command
+(`AGENTS.md`), and the adapter runs no command line itself; it is not a runner. Its whole process
+surface:
+
+- the harness is started by the Claude Agent SDK (`ClaudeSDKClient.connect()` spawns the
+  `cli_path` it was given) and ended through it (`disconnect()`), never by this package;
+- `cli_path` is a launcher the adapter writes (`write_launcher`): a POSIX shell script, mode
+  0700, created with `O_EXCL | O_NOFOLLOW` under a random name in the session's own directory,
+  that records its process id and `exec`s `setsid` (when present) and `/usr/bin/env -i` with
+  named variables into the Claude Code CLI;
+- `shutil.which` looks up `env`, `setsid`, `bash` (for `SHELL`) and `bwrap` (the scrub's check),
+  and runs none of them;
+- the reaper (`reap_session_processes`) sends `SIGKILL` only to processes that carry the
+  session's marker and descend from the launcher it started: through `signal.pidfd_send_signal`
+  on an `os.pidfd_open` handle where Python has them, otherwise `os.kill`; when the host is PID 1
+  it reaps them with `os.waitpid(pid, os.WNOHANG)`.
+
+The package's scan (`tests/test_package.py`) passes on the adapter as it stands, without an
+exemption.
+
 **Environment.** The SDK merges `options.env` over the whole parent environment
 (`SubprocessCLITransport.connect`: `{**os.environ, ..., **options.env}`), so `env` alone cannot
 keep the parent's variables from the harness. The adapter therefore points `cli_path` at a private
@@ -299,17 +338,17 @@ runner's final inspection, it kills each process of this user that carries the m
 session the launcher leads, as an orphan of an exited shell is), checking each one again just
 before the signal; where Python has pidfds (`os.pidfd_open` and `signal.pidfd_send_signal`) the
 process is pinned first, so a reused pid is never signalled. Where it has not, the reaper checks
-and then kills by pid, and a reuse between that check and the signal remains possible: the
-uv-built Python 3.12.12 this was developed and gated with has neither function, so there the
-check-then-kill path is the one that runs. When the host process is PID 1 (a container's init)
-it also reaps the processes it killed and adopted. With the same uid a delegate can copy the
-marker into an unrelated process, which is why descent is required too; and it can clear the
-marker or leave the launcher's session after its parents exit, which escapes the reaping, as
-does a process of another user or anything on a system without `/proc`. In particular, with
-the bubblewrap scrub off, a `setsid nohup cmd &` now survives the session with its marker (it
-leaves the launcher's session and is orphaned, so it no longer descends from the launcher); the
-rule of 66e163b, which killed every marked process, would have killed it, at the price of also
-killing unrelated processes a delegate had marked. Commands the scrub's bubblewrap starts are in
+and then kills by pid, and a reuse between that check and the signal remains possible. Some
+Python builds have neither function (the uv-distributed CPython 3.12.12 builds, for example);
+there the check-then-kill path is the one that runs. When the host process is PID 1 (a
+container's init) it also reaps the processes it killed and adopted. With the same uid a
+delegate can copy the marker into an unrelated process, which is why descent is required too;
+and it can clear the marker or leave the launcher's session after its parents exit, which
+escapes the reaping, as does a process of another user or anything on a system without
+`/proc`. In particular, with the bubblewrap scrub off, a `setsid nohup cmd &` survives the
+session with its marker (it leaves the launcher's session and is orphaned, so it no longer
+descends from the launcher); an earlier rule, which killed every marked process, killed it, at
+the price of also killing unrelated processes a delegate had marked. Commands the scrub's bubblewrap starts are in
 a session of their own but still descend from the CLI while it runs, and `--die-with-parent`
 ends them with the CLI (a live run shows which applies; the example's `--probe` reports it).
 The reaping runs at the end of the adapter's session thread: when the runner gives a session up

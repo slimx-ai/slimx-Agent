@@ -423,10 +423,11 @@ would not have allowed — for example a file a shell command wrote — is a vio
 `failed` and the delta is kept for inspection. Only an explicit allowlist of the parent
 environment reaches the adapter; the adapter owns its provider's credentials.
 
-**The enforceable boundary is the environment.** Run the delegate in an isolated container with an
-exact copy of the authorized source, no credentials but its own, network limited to its model
-endpoint, and resource and time limits. Per-action governance is added where a harness offers
-it, and the result says which level applied. What a host can claim depends on the adapter:
+**The enforceable boundary is the environment.** Run a delegate only in an environment you are
+willing to give that agent: an isolated container with an exact copy of the authorized source, no
+credentials but its own, network limited to its model endpoint, and resource and time limits.
+Per-action governance is added where a harness offers it, and the result says which level
+applied. What a host can claim depends on the adapter:
 
 | Adapter | `control` at best | `observation` at best | What it cannot see or stop |
 | --- | --- | --- | --- |
@@ -442,8 +443,11 @@ adapter refuses to start without `bwrap` unless the scrub is turned off). It rea
 itself. `env -i` does not keep secrets from commands: a process of the same user can read
 `/proc/<pid>/environ` of the host process that called `run_delegation`, so that process must
 hold no secret beyond the harness credential (or the CLI must run as another user or in its own
-PID namespace). See [`examples/delegate_claude_code.py`](examples/delegate_claude_code.py) and
-[`docs/delegation.md`](docs/delegation.md).
+PID namespace). The package still executes no command: the SDK starts the harness, and the
+adapter only writes its launcher and signals processes of the harness it started (the whole
+surface is listed in [`docs/delegation.md`](docs/delegation.md)). The example and its live probe
+([`examples/delegate_claude_code.py`](examples/delegate_claude_code.py)) are for a disposable
+container.
 
 ## Static contracts
 

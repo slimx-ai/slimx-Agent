@@ -4,6 +4,11 @@
 long-lived ``ClaudeSDKClient``, so guidance and interrupt work while the harness runs. Verified
 against ``claude-agent-sdk`` 0.2.189, which bundles Claude Code 2.1.332.
 
+**What this module starts.** Nothing itself, and no command line an agent or a model chose (the
+package executes no command; ``AGENTS.md``). The SDK starts the one harness, through the launcher
+this module writes (:func:`write_launcher`); this module signals only processes of the harness it
+started (:func:`reap_session_processes`). ``docs/delegation.md`` lists the whole surface.
+
 **What the host governs.** Every tool call passes a ``PreToolUse`` hook (no matcher: all tools,
 ``on_failure="block"``, which the SDK refuses to start without). The hook classifies the call
 (:func:`classify`) and asks the host's ``decide``: ``Read``/``Glob``/``Grep``/``LS``/

@@ -1,4 +1,4 @@
-"""The second security review of the delegation runner (on 66e163b): usage counted before a
+"""The second security review of the delegation runner: usage counted before a
 session ended without a final figure is a lower bound the parent must settle (defect 2), the
 mandate's ``max_actions`` caps a delegation (defect 3), and a request may name its workspace's
 identity while a result hands back the reference that resumes its session (defect 1). The

@@ -631,7 +631,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     token or cost limit the final usage could not be checked against (the parent's remainder
     for it becomes unknown). The docs say a cost budget binds only for models the CLI prices,
     that a host delegating real work sets `max_actions`, where the reaper checks and then kills
-    by pid (no pidfds in the uv-built Python 3.12 used here), that a `did_not_stop` session's
+    by pid (on a Python built without pidfds), that a `did_not_stop` session's
     processes are unbounded until its thread ends, what the resume binding does not protect
     against, and that with the scrub off a `setsid nohup cmd &` now survives with its marker.
   - The probe as an instrument: point 7 counts the credential names a command sees (its own
@@ -646,6 +646,15 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     it is scanned for the credential (by hash, and its last 20 characters) and the host canary;
     a hit fails the probe and is reported by file name only, the printed JSON withholds both
     values, and the live test no longer keeps the layout.
+  - With the native strategy and the reference host: the package still executes no command. The
+    delegation contract starts nothing; the Claude Code adapter passes the package's execution
+    scan without an exemption, and `AGENTS.md` now says what an external-agent adapter may do (start
+    its agent's own harness through the agent's official SDK, and signal processes of the
+    harness it started) and what it must report. A delegate's command honours exact command
+    entries (`=pytest -q`). The probe type-checks with or without the SDK (`mypy` now covers
+    `examples/`). The docs say to run a delegate only in an environment you are willing to give
+    that agent, and why the delegation keeps its own usage, budget and event types beside the
+    engine's.
 
 ### Changed
 

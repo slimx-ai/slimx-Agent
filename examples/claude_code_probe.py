@@ -41,7 +41,7 @@ import shutil
 import signal
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from typing import Any
 
@@ -52,13 +52,18 @@ from slimx_agent.delegation import (
     LOWER_BOUND,
     ActionDecision,
     ActionEvent,
+    AgentCapabilities,
+    Decide,
     DelegateAction,
+    DelegateSession,
     DelegationBudget,
     DelegationOutcome,
     DelegationRequest,
+    Emit,
     EventRecord,
     ExternalAgent,
     GuidanceRefused,
+    Invoke,
     run_delegation,
     start_delegation,
 )
@@ -493,10 +498,18 @@ class SlowDecisions:
         return self.inner.name
 
     @property
-    def capabilities(self) -> Any:
+    def capabilities(self) -> AgentCapabilities:
         return self.inner.capabilities
 
-    def start(self, request: Any, decide: Any, emit: Any, *, environment: Any, invoke: Any) -> Any:
+    def start(
+        self,
+        request: DelegationRequest,
+        decide: Decide,
+        emit: Emit,
+        *,
+        environment: Mapping[str, str],
+        invoke: Invoke,
+    ) -> DelegateSession:
         def slow(action: DelegateAction) -> ActionDecision:
             if self.slow_path in action.reads:
                 time.sleep(self.delay)
@@ -505,15 +518,36 @@ class SlowDecisions:
         return self.inner.start(request, slow, emit, environment=environment, invoke=invoke)
 
 
+class RecordingClient:
+    """Wraps a ``ClaudeSDKClient`` (by composition, so this module type-checks with or without
+    the SDK installed): records every message it yields, and passes every call through."""
+
+    def __init__(self, inner: Any, evidence: Evidence) -> None:
+        self.inner = inner
+        self.options = inner.options
+        self.evidence = evidence
+
+    async def connect(self, prompt: Any = None) -> None:
+        await self.inner.connect(prompt)
+
+    async def query(self, prompt: Any, session_id: str = "default") -> None:
+        await self.inner.query(prompt, session_id=session_id)
+
+    async def receive_messages(self) -> AsyncIterator[Any]:
+        async for message in self.inner.receive_messages():
+            self.evidence.message(message)
+            yield message
+
+    async def interrupt(self) -> None:
+        await self.inner.interrupt()
+
+    async def disconnect(self) -> None:
+        await self.inner.disconnect()
+
+
 def recording_client_factory(evidence: Evidence) -> Callable[[Any], Any]:
     """A ``ClaudeSDKClient`` factory that records every message and every hook call."""
     from claude_agent_sdk import ClaudeSDKClient
-
-    class RecordingClient(ClaudeSDKClient):
-        async def receive_messages(self) -> Any:
-            async for message in super().receive_messages():
-                evidence.message(message)
-                yield message
 
     def wrap(event: str, hook: Any) -> Any:
         async def recorded(hook_input: Any, tool_use_id: Any, context: Any) -> Any:
@@ -533,7 +567,7 @@ def recording_client_factory(evidence: Evidence) -> Callable[[Any], Any]:
             ]
             for event, matchers in (options.hooks or {}).items()
         }
-        return RecordingClient(dataclasses.replace(options, hooks=hooks))
+        return RecordingClient(ClaudeSDKClient(dataclasses.replace(options, hooks=hooks)), evidence)
 
     return factory
 
@@ -1413,7 +1447,8 @@ def run_probe(
         "layout": layout.base,
         "scrub_tested": scrub_available,
     }
-    return sanitize(document, environment)
+    withheld: dict[str, Any] = sanitize(document, environment)
+    return withheld
 
 
 @contextmanager

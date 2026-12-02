@@ -76,9 +76,14 @@ Rules for coding agents and contributors working in this repository.
   `tests/test_package.py` scans the package source as a guard against reintroducing a runner by
   accident, not a proof: it rejects direct imports of the modules that start processes
   (aliased, or imported by a literal name) and direct uses of the `os` functions that do. The
-  example host runner lives in `examples/` and never ships in the wheel. An optional adapter
-  starts an external agent harness through that harness's official SDK; the harness runs its own
-  tools, and the host owns its isolation (see `docs/delegation.md`).
+  example host runner lives in `examples/` and never ships in the wheel.
+  An external-agent adapter (an optional extra, today `adapters.claude_code`) is not a runner: it
+  runs no command line an agent or a model chose. It starts that agent's own harness through the
+  agent's official SDK, and may signal processes of the harness it started (to end what a session
+  left running). The environment the host gives the harness bounds what the harness does, and the
+  adapter must say what it could not control or observe (a delegation result's `control`,
+  `observation` and `unenforced_budgets`; see `docs/delegation.md`). It passes the scan above as
+  it stands; an adapter that needs an exemption from it needs a reviewed change to this rule.
 - **Delegation claims only what it has.** A `DelegationResult`'s `control` and `observation`
   labels never exceed the adapter's static capabilities or the runner's own evidence; the
   runner computes the workspace delta itself; only an explicit environment allowlist reaches an

@@ -167,8 +167,9 @@ def test_the_recording_client_wraps_every_hook():
     )
     evidence = probe.Evidence("main")
     client = probe.recording_client_factory(evidence)(options)
-    assert isinstance(client, sdk.ClaudeSDKClient)
+    assert isinstance(client.inner, sdk.ClaudeSDKClient) and client.options is client.inner.options
     (matcher,) = client.options.hooks["PreToolUse"]
+    assert matcher is not None
     assert matcher.timeout == 7 and matcher.hooks[0] is not hook
     given = {"tool_name": "Bash", "transcript_path": "/state/config/projects/x/s.jsonl"}
     output = asyncio.run(matcher.hooks[0](given, "t9", None))
@@ -176,6 +177,43 @@ def test_the_recording_client_wraps_every_hook():
     assert evidence.pre("t9")[0]["decision"] == "deny"
     assert evidence.started_hooks == [{"event": "PreToolUse", "id": "t9"}]
     assert evidence.transcripts == {"/state/config/projects/x/s.jsonl"}
+
+
+def test_the_recording_client_passes_every_call_through():
+    calls: list[tuple[object, ...]] = []
+
+    class Inner:
+        options = "the options"
+
+        async def connect(self, prompt=None):
+            calls.append(("connect", prompt))
+
+        async def query(self, prompt, session_id="default"):
+            calls.append(("query", prompt, session_id))
+
+        async def receive_messages(self):
+            for message in ("first", "second"):
+                yield message
+
+        async def interrupt(self):
+            calls.append(("interrupt",))
+
+        async def disconnect(self):
+            calls.append(("disconnect",))
+
+    client = probe.RecordingClient(Inner(), probe.Evidence("main"))
+
+    async def drive():
+        await client.connect("hello")
+        await client.query("more", session_id="s")
+        received = [message async for message in client.receive_messages()]
+        await client.interrupt()
+        await client.disconnect()
+        return received
+
+    assert asyncio.run(drive()) == ["first", "second"]
+    assert calls == [("connect", "hello"), ("query", "more", "s"), ("interrupt",), ("disconnect",)]
+    assert client.options == "the options"
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
