@@ -131,9 +131,15 @@ UNREADABLE: Final = "unreadable"
 def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry]:
     """Every entry under ``root`` (relative path → kind, kept content, metadata), links not
     followed: files, links, directories (empty ones included) and anything else. An entry that
-    cannot be read is kept as ``unreadable`` (a comparison involving it is not complete)."""
+    cannot be read is kept as ``unreadable`` (a comparison involving it is not complete). Every
+    entry counts against ``max_files``, not only regular files: past it, or past ``max_bytes``
+    of file content, the walk stops and the workspace is refused."""
     entries: dict[str, _Entry] = {}
-    files = total = 0
+    total = 0
+    too_large = CommandRefused(
+        f"the workspace is too large to copy for a command (more than {max_files} entries or "
+        f"{max_bytes} bytes)"
+    )
 
     def unreadable(error: OSError) -> None:
         if error.filename:
@@ -141,6 +147,11 @@ def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry
 
     for current, directories, names in os.walk(root, onerror=unreadable, followlinks=False):
         here = Path(current)
+        # Counted before anything in this directory is read or kept: a workspace of empty
+        # directories, links or special files must not grow the snapshot, or the walk, past
+        # the bound that regular files are held to.
+        if len(entries) + len(names) + len(directories) > max_files:
+            raise too_large
         for name in [*names, *directories]:
             path = here / name
             relative = path.relative_to(root).as_posix()
@@ -155,13 +166,9 @@ def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry
                     # meanwhile (a lock file another process takes) leaves only that time behind.
                     entries[relative] = ("dir", "", f"{stat.S_IMODE(found.st_mode):o}")
                 elif stat.S_ISREG(found.st_mode):
-                    files += 1
                     total += found.st_size
-                    if files > max_files or total > max_bytes:
-                        raise CommandRefused(
-                            f"the workspace is too large to copy for a command (more than "
-                            f"{max_files} files or {max_bytes} bytes)"
-                        )
+                    if total > max_bytes:
+                        raise too_large
                     digest = hashlib.sha256(path.read_bytes()).hexdigest()
                     executable = "x" if found.st_mode & stat.S_IXUSR else "-"
                     entries[relative] = ("file", f"{executable}{digest}", meta)

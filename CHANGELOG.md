@@ -413,7 +413,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   permission bits only, so a metadata-only change of a file is reported and checked against the
   mandate, while a lock file another process creates and removes meanwhile is not) and reports
   `changes_listed=False` when its bounded snapshot cannot cover the workspace, cannot read an
-  entry, or a change could not be kept. A strategy given a workspace probe (`NativeDecider(workspace=...)`,
+  entry, or a change could not be kept. Every entry counts against that snapshot's bound
+  (directories, links and special files as well as regular files), and the walk stops there.
+  A strategy given a workspace probe (`NativeDecider(workspace=...)`,
   returning a `WorkspaceView`: the host's fingerprint and a digest per file; the reference host
   gives one) takes it once per decision: at the start of a drive, and whenever the fingerprint
   moved with no change the run knows of (a person's edit), it keeps only the files whose

@@ -295,6 +295,34 @@ def test_changes_its_bounded_snapshot_cannot_cover_are_reported_as_not_listed(ws
     assert not (ws / "f0.txt").exists()  # nothing was kept
 
 
+def test_every_entry_counts_against_the_snapshot_bound_not_only_regular_files(ws):
+    # The fixture holds three files and two directories. Twelve empty directories more take a
+    # bound of ten entries past its limit although the regular files alone would fit.
+    for n in range(12):
+        (ws / f"empty{n}").mkdir()
+    with pytest.raises(CommandRefused, match="too large"):
+        runner(max_files=10).run(Workspace(ws), _python("1"), writes_allowed=_allow_all)
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        "import os\nfor n in range(40):\n    os.symlink('README.md', f'link{n}')\n",
+        "import os\nfor n in range(40):\n    os.mkdir(f'dir{n}')\n",
+    ],
+    ids=["links", "directories"],
+)
+def test_entries_that_are_not_files_past_the_bound_leave_the_report_incomplete(ws, made):
+    # Forty links or forty empty directories made in the copy: more entries than the snapshot
+    # after the command may hold (twice the bound), so nothing is listed and nothing is kept.
+    result = runner(max_files=10).run(
+        Workspace(ws), _python(made, apply=True), writes_allowed=_allow_all
+    )
+    assert not result.changes_listed and not result.applied
+    assert (result.changed, result.deleted) == ((), ())
+    assert not (ws / "link0").exists() and not (ws / "dir0").exists()
+
+
 def test_special_files_are_never_copied_or_kept(ws):
     made = runner().run(
         Workspace(ws),
