@@ -641,6 +641,303 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   quoted inside prose is not a call). The exact-name rule refuses a spelling only when the
   filesystem resolves it to another existing entry. `run_objective(announce=)` gives the
   mandate summary the decider gets, one line per action, and the CLI prints it.
+- **Delegation to external agent harnesses** (`slimx_agent.delegation`, core, standard library
+  only; [`docs/delegation.md`](docs/delegation.md)). A provider-independent contract for
+  delegating work to a harness that keeps its own loop and tools: `DelegationRequest`
+  (objective, deliverables, workspace, context references, offered `HostCapability`s, the
+  authority rendered from the mandate and its digest, `DelegationBudget`, an optional session to
+  resume, an optional variant and output schema), events (started, progress, action, approval
+  requested, usage, finished, failed, interrupted, and the runner's decision, guidance and budget
+  records), and a `DelegationResult` whose `control` (`per_action` | `escalations_only` |
+  `environment_only`) and `observation` (`per_action` | `final_only`) labels are truthful for
+  the session that ran: never above the agent's static `AgentCapabilities`, and `per_action`
+  control only when every observed action matches one of the runner's own decisions. Usage is
+  marked `reported`, `estimated` or `unknown`, and unknown stays `None`. `ExternalAgent` /
+  `DelegateSession` are the adapter seam (start with `decide`, `emit`, an explicit environment
+  and capability `invoke`; guidance, interrupt, wait, close). `DelegatePolicy` decides each
+  action with the engine's rules (`Mandate.write_verdict`, `command_allowed`, scope
+  destinations, `level_gate`), confines reads to the workspace whatever the write scope, refuses
+  non-canonical paths, paths through a symbolic link and anything unclassifiable, and turns an
+  ask into a refusal the delegate can read unless the host supplies an asker.
+  `run_delegation` / `start_delegation` snapshot the workspace, run the session, enforce the
+  wall-clock budget (and reported token and cost budgets) by interrupting, compute the delta
+  from the directory themselves and check it again: a change the policy would not have allowed
+  fails the delegation (`policy_violation`) with the delta kept. Only an explicit environment
+  allowlist reaches an adapter, and a credential-like name is refused in it; guidance an agent
+  cannot take is recorded and refused, never dropped. The budget seam with a parent run:
+  `effective_budget(budget, mandate, remaining=None)` caps the delegation's wall time, tokens,
+  cost and actions (`DelegationBudget.max_actions`) by the mandate and by the parent's
+  `RemainingBudget`, and refuses a remainder that is unknown or used up; the result's
+  `consumed` (`Consumption`: usage with its basis, wall seconds measured by the runner, observed
+  actions or `None`) is what the parent subtracts with `remaining_after`, where an unknown
+  consumption makes the parent's remainder unknown rather than untouched. An action budget is
+  enforced by refusing further actions where the agent asks first, otherwise by interrupting.
+  No kernel behaviour changes.
+- **Claude Code adapter** (`slimx_agent.adapters.claude_code`, new optional extra `claude`:
+  `claude-agent-sdk>=0.2.189,<0.3`; never imported by the core). `ClaudeCodeAgent` drives the
+  SDK's long-lived client (guidance, interrupt, resume with a `state_dir`). Every tool call
+  passes a `PreToolUse` hook (all tools, `on_failure="block"`) that classifies it onto the
+  contract and asks the host, failing closed; changed input runs only after a second, unchanged
+  allow; `can_use_tool` is the second line; `PostToolUse`/`PostToolUseFailure` report actions.
+  Host capabilities are offered through an in-process MCP server. SDK messages map onto events
+  (init → started, text → progress, result → usage from `model_usage` with cost marked
+  estimated, finished / typed failure / interrupted). Server-side tool calls and calls that never
+  reached a hook are reported as undecided, which withdraws `per_action`. The CLI runs through a
+  private `env -i` launcher with named variables only (the SDK merges `env` over the whole parent
+  environment), `setting_sources=[]`, a private `HOME`/`TMPDIR`/`CLAUDE_CONFIG_DIR` outside the
+  workspace, auto memory off, non-essential traffic off and the CLI's credential scrub for its
+  tools on; the adapter reads no credential. Tests use a scripted double built from the SDK's own
+  types; an opt-in live test (`SLIMX_LIVE_CLAUDE=1`) and `examples/delegate_claude_code.py` are
+  the only places the CLI starts. The default development install does not download the SDK
+  (its wheel bundles the CLI, about 170 MB): there the adapter's tests skip and
+  `scripts/check_coverage.py` leaves the adapter out of the total. A new extra `claude-test`
+  pins `claude-agent-sdk==0.2.189`, and a third CI job (Python 3.12) installs
+  `.[dev,service,claude-test]`, runs mypy against the SDK's real types and the adapter's tests,
+  and enforces the adapter's floor (`check_coverage.py --extra claude`) and the `[claude]`
+  install (`verify_distribution.py --extra claude`). The main jobs' distribution check still
+  proves that a core-only install refuses the adapter by naming the extra, and that the SDK stays
+  behind the `claude` extra. The import-tier guard reads module sources without importing them,
+  so it checks the adapter everywhere.
+- **Delegation hardening after an independent security review.**
+  - The policy refuses a relative path (`relative_path`): the harness resolves it against a
+    current directory that moves. `Glob`/`Grep` without a `path` are asked about, and run, pinned
+    to the workspace through changed input; a glob that can climb (`..`, also inside braces) is
+    refused.
+  - `url_destination` names a URL's destination only when every parser reads it the same way;
+    `WebFetch` uses it (`https://evil.example\@docs.python.org/` no longer passes as
+    `docs.python.org`, nor numeric IPv4 forms, userinfo, percent-encoding, punycode, a trailing
+    dot or a non-lower-case scheme).
+  - Every tool the Claude Code classifier maps accepts only its known arguments
+    (`KNOWN_ARGUMENTS`, read from the bundled CLI's schemas where possible); Agent's `isolation`
+    and `cwd`, Bash's `dangerouslyDisableSandbox: true` and any unknown argument are refused;
+    `Monitor` and `PowerShell` are no longer mapped; `StructuredOutput` must fit the requested
+    output schema.
+  - `ActionDecision` is strictly typed (`allowed` must be a real boolean), and the policy and the
+    adapter re-check it.
+  - The adapter requires Claude Code 2.1.248 or later (verbatim prompts): the bundled CLI's
+    recorded version before start, the reported version when the session starts.
+  - The workspace inspection is iterative and capped (`SnapshotLimits`: depth, entries, bytes)
+    and never raises: an entry it cannot inspect is an `error` state the delta check flags
+    (`uninspectable`); past a cap the result is `failed` (`inspection_incomplete`) with what was
+    inspected kept, and a pre-run inspection that cannot see everything refuses to start
+    (`snapshot_limits=` on `start_delegation` / `run_delegation`; `inspect_workspace`).
+  - A final token or cost figure over its limit is recorded (`DelegationResult.over_budget`, a
+    budget event naming its basis) and fails a session that otherwise completed
+    (`over_budget`): cost reported only at the end is checked after the fact.
+  - The Claude Code session reports guidance it never confirmed taking in as undelivered (a
+    result that names no message proves nothing), and before its result kills what it left
+    running (the CLI runs in its own session with a per-session marker;
+    `reap_session_processes`).
+  - The tools' environment takes exact names only; a variable that changes how programs load or
+    start, where traffic goes, which certificates are trusted or how a harness behaves is
+    refused unless the host also names it in `unsafe_env` (`unsafe_variable`); a proxy or
+    base-URL variable, and each of an agent's new `AgentCapabilities.model_endpoints`, must
+    point at a destination the mandate authorizes.
+  - Claude Code: `credential_variables` may name only `ANTHROPIC_API_KEY`,
+    `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_AUTH_TOKEN`; host variables named `ANTHROPIC_*` or
+    `CLAUDE*` are refused; a gateway is the new `base_url=` (a model endpoint the mandate must
+    authorize). With the credential scrub on (the default), the adapter refuses to start on
+    Linux without `bwrap`, which Claude Code needs for it.
+  - Claude Code state: one session at a time per state directory (a lock); a fresh `home` and
+    `tmp` per session; the launcher created exclusively (`O_EXCL | O_NOFOLLOW`) under a random
+    name; a symbolic-link or another user's state path refused; `resume` continues only a session
+    recorded in that state directory for the same workspace and mandate (see the second round
+    below for what identifies the workspace).
+  - Documentation corrected: `env -i` does not keep secrets from commands (a same-user process
+    reads `/proc/<pid>/environ` of the calling host process), with the deployment rule that
+    follows; what the credential scrub really does (bubblewrap) and what only a live run shows;
+    and the limits that remain recorded in `docs/delegation.md`.
+  - Second review round. Resume is bound to a nonce minted at a session's first start (kept in
+    the state directory's record) and to the request's new `workspace_identity`: a result
+    carries `resume_token` (`<session>:<nonce>`) and `resume=` takes only that token, since a
+    directory recreated at the same path can have the same device and inode (now only a sanity
+    check). Usage counted before a session ended without a final figure has the new
+    `lower_bound` basis, which `remaining_after` treats as unknown. The mandate's `max_actions`
+    caps `DelegationBudget.max_actions` (each tool call is one action).
+  - Claude Code: removing a session's directory never follows a link swapped in on the way
+    (descriptor-relative removal); the reaper kills only processes that carry the marker and
+    descend from the launcher (whose process id the launcher records), checks each again before
+    the signal (through a pidfd where Python has one) and reaps what it killed when the host is
+    PID 1; a glob brace alternative that is absolute or starts with `~` is refused; boolean
+    arguments must be real booleans (`dangerouslyDisableSandbox: 0` is refused). The docs say
+    that the WebFetch rule judges only the URL a call names (same-host redirects are the
+    harness's), how an older custom CLI can still expand an `@path` in the first prompt, and
+    that a changed meaning of an existing argument cannot be detected.
+  - A live probe: `examples/delegate_claude_code.py ROOT --probe` (`examples/claude_code_probe.py`,
+    also run by the opt-in live test) answers with evidence the fourteen points only a live run
+    can establish (hooks before every call, changed input, decision timeouts, unknown
+    arguments, verbatim prompts, guidance, the scrub's sandbox and the `/proc` rule, the marker
+    and the reaper, setting sources, server tools and per-model usage, the harness's budget
+    stop, resume, WebFetch, Glob and Grep through a link), each `observed`, `not_observed` or
+    `could_not_test`, about 20 to 30 model turns under a planned cost ceiling (below). Its
+    verdicts are tested on synthetic evidence and its run against the scripted fake agent.
+  - Third review round. Claude Code cost is the larger of the per-model `costUSD` sum and
+    `total_cost_usd`; a model without a `costUSD` (one the CLI does not price) makes it a
+    `lower_bound`, or unknown, never a zero, and tokens summed from the stream (no
+    `model_usage`) are a `lower_bound`. A new `DelegationResult.unenforced_budgets` names a
+    token or cost limit the final usage could not be checked against (the parent's remainder
+    for it becomes unknown). The docs say a cost budget binds only for models the CLI prices,
+    that a host delegating real work sets `max_actions`, where the reaper checks and then kills
+    by pid (on a Python built without pidfds), that a `did_not_stop` session's
+    processes are unbounded until its thread ends, what the resume binding does not protect
+    against, and that with the scrub off a `setsid nohup cmd &` now survives with its marker.
+  - The probe as an instrument: point 7 counts the credential names a command sees (its own
+    environment and every process's through `/proc`, names and counts only) with the scrub on
+    and off; points 5 and 9 rest on the kept transcript and Claude Code config and on the hook
+    inputs, not on the model repeating text; point 1's "a denied call did not run" rests on the
+    denied write's file not existing; point 4 cannot judge a call that reached no hook. The cost
+    is a planned ceiling (`--max-cost`, now default 1.50; `--turn-cost` reserves one turn per
+    session, default 0.10): a session starts only when it fits, an unknown or lower-bound cost
+    is charged its whole share, and the worst case is stated (`max-cost + 5 x` the excess of the
+    largest turn over `--turn-cost`, one per session). Before the layout is removed, and when
+    `--keep` keeps it, it is scanned for the credential (by hash, and its last 20 characters)
+    and the host canary; a hit fails the probe and is reported by file name only, the printed
+    JSON withholds both values, and the live test no longer keeps the layout.
+  - With the native strategy and the reference host: the package still executes no command. The
+    delegation contract starts nothing; the Claude Code adapter passes the package's execution
+    scan without an exemption, and `AGENTS.md` now says what an external-agent adapter may do (start
+    its agent's own harness through the agent's official SDK, and signal processes of the
+    harness it started) and what it must report. A delegate's command honours exact command
+    entries (`=pytest -q`). The probe type-checks with or without the SDK (`mypy` now covers
+    `examples/`). The docs say to run a delegate only in an environment you are willing to give
+    that agent, and why the delegation keeps its own usage, budget and event types beside the
+    engine's.
+  - Fourth review round, on the pull request. Claude Code writes a numeric `costUSD` for every
+    model, `0` for one it does not price, and its result does not say that it could not price
+    it: the adapter now treats a model with tokens and a zero (or missing) cost as unpriced, and
+    every cost behind a custom `base_url` (a gateway) as a `lower_bound`, so the cost budget is
+    named in `unenforced_budgets` and the parent's cost remainder becomes unknown; a result whose
+    models are all priced stays `estimated`. The harness's `SHELL` is looked up on the fixed
+    `/usr/bin:/bin`. The docs say that a cost budget binds only where the CLI prices the model
+    (the adapter infers an unpriced model from tokens without cost), that the reaper reads
+    `/proc/<pid>/stat` and `/proc/<pid>/environ` of every process of the user (held in memory,
+    never logged), and that Claude Code's `Bash` tool keeps its working directory across calls,
+    so an earlier allowed `cd` moves where an exact (`=`) entry runs. The probe: point 7 needs a
+    parsed line for every credential name the host holds in both outputs; point 12 is
+    `could_not_test` when the attempt in another workspace did not run (that attempt never starts
+    Claude Code now); points 5 and 9 rest on a positive control, one turn with project settings
+    loaded, `@path` expansion on and no tool, whose transcript must show its own `CLAUDE.md` and
+    `@path` file. So the probe runs up to five sessions.
+  - Review of the pull request's first head. A session that ends between two of the runner's
+    checks can no longer slip past a limit: when its work ended (below), or the runner gave up
+    on it (a session that raised, or did not stop), every limit already passed (the wall clock
+    beyond `max_wall_seconds`, or a token, cost or action count reported beyond its maximum) is
+    recorded as a `budget_exhausted` event and named in `over_budget`, which now also names
+    `wall_seconds` and `actions`; a session that otherwise completed is `failed`
+    (`over_budget`). Limits are inclusive, and the workspace is still inspected and its delta
+    judged. Claude Code: a `resume_token` is handed out only once the session's record exists
+    in the state directory; otherwise the new `DelegationResult.resume_unavailable` (and a
+    `progress` event) says why, never with the path. An executed call the adapter could not
+    report lowers `observation` to `final_only`, and a reaper that fails is reported as a
+    `progress` event.
+  - Security review of the pull request. The limits are judged at the end of the session's
+    work, its latest terminal event (`finished`, `failed`, `interrupted`) as the runner
+    timestamped it (without one, when its result arrived or the runner gave up), not after the
+    adapter's clean-up, and `consumed.wall_seconds` is that same span: a session whose harness
+    finished inside its wall limit is no longer failed because disconnecting and ending its
+    leftover processes took longer. A wall-clock stop after the work ended is no budget stop (a
+    session that never hands back its result is still given up as `did_not_stop`). A session
+    stopped at a limit names it in `over_budget` too. Claude Code: the resume token is handed
+    out only if the session's record, read back when the session ends, still holds; a record
+    removed or changed during the session means no token and says so. The probe: the
+    control's `CLAUDE.md` is inert, only transcript entries the model did not write count, and
+    a ROOT with project instructions in it or above it is refused. The docs say that any
+    `base_url`, even the default endpoint's, leaves a cost budget unenforced.
+  - The runner no longer trusts an adapter to order its calls (review of the pull request's
+    third head). `invoke` runs a host capability only for a call the runner itself approved,
+    with the same arguments, once, and not after a budget stop or the session's end; a call
+    without an approval is refused and recorded with the new reason code `adapter_contract`
+    (one after a stop as `delegation_stopped`), and the result then claims no `per_action`
+    control. An action id names what was approved under it: the same action asked about again
+    before it ran, or the confirmation of a changed input, is one action; anything else under
+    that id, or the same action after it ran, is a new action, judged and counted. An `action`
+    event is decided only if it matches an approval under its id (kind and tool, one event per
+    approval). `decision` and `budget_exhausted` records from the adapter are dropped and
+    recorded as `adapter_contract`. A post-run inspection that meets an entry it cannot inspect
+    is incomplete (`inspection_incomplete`), and deletions under that entry are not reported.
+    `consumed.wall_seconds` is never clamped: a negative span can only come from a broken
+    runner, and `Consumption` refuses it.
+  - Security review of the pull request's fifth head. Once the session is stopped (the runner's
+    budget stop, a token, cost or action count past its limit, the wall clock past its limit,
+    or the session's own terminal event), every further decision is refused as
+    `delegation_stopped`, as host capability calls already were. The end of the session's work
+    is the later of its terminal event and its last decision, approval request, action or usage
+    event, so work an adapter reports after saying it finished is on the clock (the adapter's
+    own clean-up still is not). Arguments are compared in a canonical form that equates only
+    what a JSON round trip may change (an integral float and its integer, `1.0` and `1`), not
+    `true` and `1` or a string and a number; a value that is not plain JSON matches nothing
+    (an action claiming one is refused as `invalid_arguments`). The probe also refuses a ROOT
+    with a `.claude/rules` directory in it or above it. The docs list more of what the runner
+    takes on the adapter's word (that the harness obeys a refusal, gets only the allowlisted
+    environment and stops when asked; the result's status, summary and structured output) and
+    two things only a live run shows (whether the CLI sends a host capability exactly the
+    allowed input; whether it reports a hook-denied call as a failure).
+  - Asks at the same time, and unreadable files (review of the pull request's fifth head). Each
+    decision is committed under one lock with everything it depends on, checked again there:
+    the stop, the action budget, the approvals by id and the host capability approvals. Two
+    asks at once can no longer both take the last action, nor one action asked twice at once
+    count twice, and a person's approval of a file is recorded for the delta check only when
+    its decision is committed as allowed (`DelegatePolicy.judge` decides without recording;
+    `record_approval` records; `decide` still does both). `DelegationRun.wait` may be called
+    from several threads, and from the host's `on_event`: events reach `on_event` once, in the
+    log's order, outside every lock of the run, those recorded while the outcome settles after
+    settlement. A file the inspection cannot read is now an inspection error (state `error`,
+    `unreadable:<error>`), not a file state: in the baseline the delegation refuses to start,
+    and after the run the inspection is incomplete and the file an `uninspectable` violation.
+    Both messages name the entries (workspace-relative, each as a JSON string, the first five
+    and then how many more).
+  - The workspace root and the usage (review of the pull request's sixth head). The workspace's
+    identity (the directory itself, by device and inode) is pinned before the run and must
+    hold before the post-run walk, as the directory it lists, and after it: a root renamed away
+    and recreated, or swapped for a link, is a violation of its own (`workspace_replaced`), the
+    result is `failed`, and no delta is computed from the other tree. Every walk opens each
+    directory without following a link and checks it is the one listed, and reads files and
+    links through their directory's descriptor, so an entry swapped during the walk is an
+    error, never followed. The settled usage is never below the greatest cumulative figure the
+    agent reported: a lower final figure is replaced by it as a `lower_bound` and recorded as
+    `adapter_contract`, as is a cumulative counter that goes down; budgets and `consumed` use
+    the settled figures. `WorkspaceSnapshot` gains `root`, and `directory_identity` is new.
+  - Security review of the pull request's seventh head. The walk is now relative to
+    descriptors all the way down: the workspace is opened once and every other directory is
+    reached from it one component at a time, each opened relative to its parent's descriptor
+    without following a link and checked to be the one listed, so a directory on the way to
+    another swapped for a link while the walk runs is an error at that directory, never
+    followed (subdirectories were opened by full path, which no-follow guarded only at the last
+    component). The later held-ancestor walk below supersedes its descriptor bound. A
+    result that carries no usage settles the figures reported during the run as lower bounds,
+    whatever their own basis (no breach). The docs record that `on_event` may get the last
+    settlement events after `wait()` returns (the outcome's own log is complete), and the
+    walk's limits: mounts inside the workspace are crossed, renaming the workspace's parent
+    reads as `workspace_replaced`, and so would a file system whose directory inode numbers
+    change; a harness whose cumulative counter resets loses `per_action` control.
+  - What crosses into the runner is copied once, where it crosses (review of the pull request's
+    seventh head). A host capability's arguments are copied as plain JSON before anything is
+    checked, and the schema check, the approval's digest and the handler all get that copy, so
+    an adapter changing the mapping it passed (from another thread) can no longer make an
+    approved call run with other, or schema-invalid, arguments. An ask is copied before it is
+    judged: what is judged, digested, counted and recorded is the copy, and the policy and the
+    host's asker get one of their own. A changed input is copied once and handed on as decided;
+    the asker's decision is made again from one read of each field. Events are recorded as new
+    events of their exact class (text and numbers as built-in types, invalid text as a marker,
+    a usage made again, a structured output copied), and so are the result's usage,
+    error and structured output: a structured output that is not plain JSON is dropped and
+    recorded as `adapter_contract`. The adapter is handed copies of the host capabilities'
+    schemas and of `output_schema`, which must be plain JSON. Arguments, paths or destinations
+    that are not plain JSON (or not a mapping, or not a list) are refused instead of raising.
+  - Copies count every visit to shared nested values within one million parts, 100 levels and
+    4096 bits per integer. Text and exception logging never formats arbitrary adapter values;
+    invalid text is `[not text]` and a contract breach. The workspace walk holds ancestors open,
+    opens each directory once and rejects a replaced parent on exit, discarding its subtree;
+    its descriptor bound is now `max_depth + 2`, with no claim to an atomic snapshot.
+  - An adapter's early result cannot settle an admitted host handler. Admission closes before
+    draining handlers; final inspection and wall-time accounting include their completion.
+    Handler callbacks are delivered after they return. Direct handler self-wait and synchronous
+    event-callback waits before settlement are refused; settled-outcome reentry remains valid.
+    The host owns callback cancellation/deadlines; the runner cannot terminate a stuck callback.
+  - Final inspection checks the opened root identity before reading descendants, opens raw
+    path components without following links, bounds directory enumeration before sorting and
+    counts actual file bytes rather than a stale listed size. Overflow reads at most one extra
+    entry or byte and makes the inspection incomplete.
 
 ### Changed
 

@@ -6,10 +6,14 @@ Rules for coding agents and contributors working in this repository.
 
 - This is a public, MIT-licensed, dependency-light package, and each tier has an allowlist:
   - The **core** modules are `actions`, `contracts`, `tools`, `runtime`, `store`, `mandate`,
-    `objective`, `policies`, `engine`, `host_client`, `http_store`, `http_tools`, and
-    `http_objective`. They import only the standard library and this package at module level.
+    `objective`, `policies`, `engine`, `host_client`, `http_store`, `http_tools`,
+    `http_objective`, and `delegation`. They import only the standard library and this package
+    at module level.
   - `planning` may add `pydantic`.
   - `service` may add the `service` extra.
+  - `adapters.claude_code` may add the `claude` extra (`claude-agent-sdk`). An adapter keeps
+    its provider's authentication and session state to itself, and no core module imports
+    `slimx_agent.adapters`.
 
   A guard test enforces these allowlists exactly.
 - Host integration is owned by the consuming host, not here. For SlimX-AI ControlRoom, these
@@ -73,6 +77,20 @@ Rules for coding agents and contributors working in this repository.
   accident, not a proof: it rejects direct imports of the modules that start processes
   (aliased, or imported by a literal name) and direct uses of the `os` functions that do. The
   example host runner lives in `examples/` and never ships in the wheel.
+  An external-agent adapter (an optional extra, today `adapters.claude_code`) is not a runner: it
+  runs no command line an agent or a model chose. It starts that agent's own harness through the
+  agent's official SDK, and may signal processes of the harness it started (to end what a session
+  left running; finding them may read `/proc` for every process of the user, which it keeps in
+  memory and never logs). The environment the host gives the harness bounds what the harness
+  does, and the adapter must say what it could not control or observe (a delegation result's
+  `control`, `observation` and `unenforced_budgets`; see `docs/delegation.md`). It passes the
+  scan above as it stands; an adapter that needs an exemption from it needs a reviewed change to
+  this rule.
+- **Delegation claims only what it has.** A `DelegationResult`'s `control` and `observation`
+  labels never exceed the adapter's static capabilities or the runner's own evidence; the
+  runner computes the workspace delta itself; only an explicit environment allowlist reaches an
+  adapter. Adapter tests run against scripted doubles built from the SDK's own types; a live run
+  is opt-in and never part of the gate.
 
 ## Workflow
 
@@ -88,6 +106,18 @@ Rules for coding agents and contributors working in this repository.
   mypy
   pytest --cov --cov-report=json:coverage.json && python scripts/check_coverage.py coverage.json
   python scripts/verify_distribution.py
+  ```
+
+  The default install does not download the Claude Agent SDK: the adapter's tests skip, and the
+  coverage gate leaves the adapter out of the total. When you change the adapter, also run its
+  own gate (the `claude-adapter` CI job, one Python version):
+
+  ```bash
+  pip install -e '.[dev,service,claude-test]'
+  mypy
+  pytest tests/test_claude_code_adapter.py --cov --cov-report=json:coverage.json
+  python scripts/check_coverage.py coverage.json --extra claude
+  python scripts/verify_distribution.py --extra claude
   ```
 
 - Tests stay offline and deterministic: no provider, database, host service, credentials, or

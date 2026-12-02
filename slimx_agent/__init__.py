@@ -13,6 +13,9 @@ This package owns:
   ``Decider`` and ``ObjectiveHost`` seams (``objective``) — and the **execution engine** itself
   (``engine``): one drive loop for plan runs and objective runs;
 - the host-facing ``AgentRuntime`` protocol and ``RunProfile`` (``runtime``);
+- the provider-independent **delegation** contract for external agent harnesses and its runner
+  (``delegation``): a request, events, a result with truthful control and observation labels, a
+  per-action policy derived from the mandate, and a workspace delta the host computes itself;
 - portable **planning** schemas, repair, and validation (``planning``; needs pydantic);
 - the optional **standalone service** (``service``): the engine loop in its own container,
   driving a host's callback API (install the ``service`` extra).

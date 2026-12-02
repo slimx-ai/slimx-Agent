@@ -37,7 +37,34 @@ jobs:
         run: mypy
       - name: Tests with branch coverage (includes static-conformance fixtures)
         run: python -m pytest -q --cov --cov-report=term-missing --cov-report=json:coverage.json
-      - name: Coverage floors
+      - name: Coverage floors (modules that need an optional extra are left out of the total)
         run: python scripts/check_coverage.py coverage.json
       - name: Build and verify the distribution outside the source tree
         run: python scripts/verify_distribution.py
+
+  claude-adapter:
+    # The Claude Agent SDK wheel bundles the Claude Code CLI (about 170 MB), so only this job
+    # installs it. It never starts Claude Code and holds no credential: the adapter's tests run
+    # against a scripted double built from the SDK's own types.
+    name: Claude Code adapter (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Test the exact PR head, not GitHub's synthetic merge commit.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (editable, development and service extras, the pinned Claude Agent SDK)
+        run: python -m pip install -e '.[dev,service,claude-test]'
+      - name: Static typing against the real SDK types (strict)
+        run: mypy
+      - name: Adapter tests with branch coverage
+        run: >-
+          python -m pytest -q tests/test_claude_code_adapter.py
+          --cov --cov-report=term-missing --cov-report=json:coverage.json
+      - name: Adapter coverage floor
+        run: python scripts/check_coverage.py coverage.json --extra claude
+      - name: Build the distribution and verify the claude extra installs the adapter
+        run: python scripts/verify_distribution.py --extra claude

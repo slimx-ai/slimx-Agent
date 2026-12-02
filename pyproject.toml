@@ -33,6 +33,11 @@ service = [
 slimx = [
     "slimx>=1.7.2",
 ]
+# The Claude Code adapter (slimx_agent.adapters.claude_code). The SDK wheel bundles the Claude
+# Code CLI it drives (about 170 MB); the adapter was verified against 0.2.189.
+claude = [
+    "claude-agent-sdk>=0.2.189,<0.3",
+]
 # The lint and type checkers are pinned exactly so the CI gate is deterministic: their default
 # rule sets and inference change between releases. Bump them deliberately, in their own change.
 dev = [
@@ -43,6 +48,13 @@ dev = [
     "build>=1.2",
     "httpx>=0.27",
     "fastapi>=0.111",
+]
+# Only for testing the Claude Code adapter (its own CI job installs dev, service and this). The
+# SDK is pinned exactly for the reason the checkers are: the adapter's tests build the SDK's own
+# message and hook types, so a renamed field fails that job rather than a live run. The default
+# development install never downloads it.
+claude-test = [
+    "claude-agent-sdk==0.2.189",
 ]
 
 [project.urls]
@@ -72,6 +84,12 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 files = ["slimx_agent", "scripts", "examples"]
+
+# The Claude Agent SDK is installed only in the adapter's CI job (extra claude-test), where mypy
+# checks the adapter against the SDK's real types. Elsewhere its names are unknown, not errors.
+[[tool.mypy.overrides]]
+module = ["claude_agent_sdk", "claude_agent_sdk.*"]
+ignore_missing_imports = true
 
 [tool.coverage.run]
 branch = true

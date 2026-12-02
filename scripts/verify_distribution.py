@@ -2,21 +2,27 @@
 
 1. Build both distributions with ``python -m build`` into a temporary directory.
 2. Inspect them: metadata version equals the source ``__version__``; ``py.typed``, the license
-   file, and every package module ship; nothing from ``tests/``, ``scripts/`` or ``examples/``
-   does (the example host runner, which runs processes, is never in the wheel); the core
-   dependency is unconditional, the service dependencies sit behind the ``service`` extra and the
-   model library behind the ``slimx`` extra; the ``slimx-agent`` console script is declared.
+   file, and every package module ship (subpackages included); nothing from ``tests/``,
+   ``scripts/`` or ``examples/`` does (the example host runner, which runs processes, is never in
+   the wheel); the core dependency is unconditional, the service dependencies sit behind the
+   ``service`` extra, the model library behind the ``slimx`` extra and the Claude Agent SDK
+   behind the ``claude`` extra; the ``slimx-agent`` console script is declared.
 3. Core-only install: a fresh virtual environment with the wheel and no extras. From a temporary
    working directory and in isolated mode (``python -I``: no current directory on ``sys.path``,
    no ``PYTHONPATH``, no user site), import every core module, confirm each resolves inside that
-   environment, confirm the extras are genuinely absent and the console script is installed,
-   drive one in-memory plan run, and run one standalone objective with a scripted model.
+   environment, confirm the extras are genuinely absent (the Claude Code adapter refuses to
+   import, naming its extra) and the console script is installed, drive one in-memory plan run,
+   and run one standalone objective with a scripted model.
 4. Service install: another fresh environment with ``wheel[service]``; ``GET /health`` must
    report the installed metadata version.
+5. Claude install, only with ``--extra claude`` (the Claude Code adapter's own CI job, instead of
+   steps 3 and 4): a fresh environment with ``wheel[claude]``; the adapter imports and reports
+   its capabilities. Claude Code itself is never started.
 
 Network access is used only to install dependencies from the package index; no provider,
 database, or host service is contacted. ``uv`` is used when available, else ``venv`` + ``pip``.
-Usage: ``python scripts/verify_distribution.py [--keep]``. Prints a JSON evidence summary.
+Usage: ``python scripts/verify_distribution.py [--extra claude] [--keep]``. Prints a JSON
+evidence summary.
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ CORE_MODULES = (
     "capabilities.notes",
     "capabilities.workspace",
     "contracts",
+    "delegation",
     "engine",
     "host_client",
     "http_store",
@@ -72,7 +79,7 @@ assert importlib.metadata.version("slimx-agent") == slimx_agent.__version__
 assert (package / "py.typed").is_file()
 for name in slimx_agent.__all__:
     getattr(slimx_agent, name)
-for extra in ("fastapi", "httpx", "uvicorn", "slimx"):
+for extra in ("fastapi", "httpx", "uvicorn", "slimx", "claude_agent_sdk"):
     assert importlib.util.find_spec(extra) is None, f"{extra} is installed without the extra"
 script = pathlib.Path(sys.prefix) / "bin" / "slimx-agent"
 assert script.is_file(), "the slimx-agent console script is not installed"
@@ -82,6 +89,12 @@ except ImportError:
     pass
 else:
     raise AssertionError("slimx_agent.service imported without the service extra")
+try:
+    import slimx_agent.adapters.claude_code
+except ImportError as error:
+    assert "slimx-agent[claude]" in str(error), str(error)
+else:
+    raise AssertionError("the Claude Code adapter imported without the claude extra")
 
 from slimx_agent import engine
 from slimx_agent.runtime import RunProfile
@@ -163,6 +176,16 @@ assert (body["service"], body["mode"]) == ("slimx-agent", "standalone"), body
 print(json.dumps(body))
 """
 
+CLAUDE_SMOKE = r"""
+import importlib.metadata, json, pathlib, sys
+import slimx_agent
+from slimx_agent.adapters.claude_code import ClaudeCodeAgent, SDK_VERSION, bundled_cli
+assert pathlib.Path(sys.prefix).resolve() in pathlib.Path(slimx_agent.__file__).resolve().parents
+capabilities = ClaudeCodeAgent().capabilities
+assert capabilities.approvals == "per_action" and capabilities.action_events, capabilities
+print(json.dumps({"claude_agent_sdk": SDK_VERSION, "bundled_cli": bundled_cli() is not None}))
+"""
+
 
 def source_modules(root: Path = ROOT) -> set[str]:
     """Every module of the package, subpackages included, relative to ``slimx_agent/``."""
@@ -216,6 +239,11 @@ def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
         found.append("slimx is not declared by, and confined to, the slimx extra")
     if "slimx_agent.reference.cli:main" not in (entry_points or ""):
         found.append("the wheel does not declare the slimx-agent console script")
+    claude = [req for req in requirements if req.startswith("claude-agent-sdk")]
+    if not any('extra == "claude"' in req for req in claude):
+        found.append("claude-agent-sdk is not declared by the claude extra")
+    if any("extra ==" not in req for req in claude):
+        found.append("claude-agent-sdk is not confined to an extra (core would need it)")
     return found
 
 
@@ -263,6 +291,11 @@ def _smoke(python: Path, code: str, cwd: Path) -> str:
 
 def main(argv: list[str]) -> int:
     keep = "--keep" in argv
+    rest = [argument for argument in argv if argument != "--keep"]
+    if rest not in ([], ["--extra", "claude"]):
+        print("usage: verify_distribution.py [--extra claude] [--keep]", file=sys.stderr)
+        return 2
+    claude_only = bool(rest)
     work = Path(tempfile.mkdtemp(prefix="slimx-agent-dist-"))
     try:
         version = source_version()
@@ -281,22 +314,22 @@ def main(argv: list[str]) -> int:
             return 1
         outside = work / "outside-the-source-tree"
         outside.mkdir()
-        core_python = _environment(work / "core-env", str(wheel))
-        core = _smoke(core_python, f"MODULES = {CORE_MODULES!r}\n{CORE_SMOKE}", outside)
-        service_python = _environment(work / "service-env", f"{wheel}[service]")
-        service = _smoke(service_python, SERVICE_SMOKE, outside)
-        print(
-            json.dumps(
-                {
-                    "version": version,
-                    "wheel": {"file": wheel.name, "sha256": _sha256(wheel)},
-                    "sdist": {"file": sdist.name, "sha256": _sha256(sdist)},
-                    "core_only_install": json.loads(core),
-                    "service_install_health": json.loads(service),
-                },
-                indent=2,
-            )
-        )
+        evidence: dict[str, object] = {
+            "version": version,
+            "wheel": {"file": wheel.name, "sha256": _sha256(wheel)},
+            "sdist": {"file": sdist.name, "sha256": _sha256(sdist)},
+        }
+        if claude_only:
+            claude_python = _environment(work / "claude-env", f"{wheel}[claude]")
+            evidence["claude_install"] = json.loads(_smoke(claude_python, CLAUDE_SMOKE, outside))
+        else:
+            core_python = _environment(work / "core-env", str(wheel))
+            core = _smoke(core_python, f"MODULES = {CORE_MODULES!r}\n{CORE_SMOKE}", outside)
+            service_python = _environment(work / "service-env", f"{wheel}[service]")
+            service = _smoke(service_python, SERVICE_SMOKE, outside)
+            evidence["core_only_install"] = json.loads(core)
+            evidence["service_install_health"] = json.loads(service)
+        print(json.dumps(evidence, indent=2))
         return 0
     finally:
         if keep:

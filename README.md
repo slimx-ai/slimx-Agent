@@ -12,6 +12,8 @@ The portable agent core of the SlimX platform:
 - a **reference host** and the `slimx-agent` command line, to run an objective on a directory
   without a host application;
 - portable **planning** primitives;
+- a provider-independent **delegation** contract for external agent harnesses, with truthful
+  control and observation labels;
 - an optional **standalone service** that runs the same engine in its own container.
 
 | Layer | Repository | Job |
@@ -544,6 +546,62 @@ same with any `ModelPort`, and returns a `RunOutcome`.
   endpoint, which ran commands in a mutable shared workspace, was retired in 0.22.0; the service
   refuses to start while `SLIMX_AGENT_ENABLE_RUN_CHECK` is set to any value.
 
+## Delegating to an external agent
+
+Model integration and agent integration are different things. An external agent harness (Claude
+Code, Codex) brings its own loop, tools and context; SlimX-Agent does not pretend it is a chat
+model and does not translate its internal actions into steps. `slimx_agent.delegation` (core,
+standard library only) fixes what crosses the boundary: a `DelegationRequest` (objective,
+deliverables, workspace, context references, offered host capabilities, the authority rendered
+from the mandate, budgets, an optional session to resume), a stream of events, and a
+`DelegationResult` with two labels that are truthful for the session that actually ran:
+
+- `control`: `per_action` (the host decided every action before it ran), `escalations_only` (only
+  what the harness escalates), or `environment_only` (nothing beyond the environment the host
+  prepared);
+- `observation`: `per_action` (each action seen as it happened) or `final_only`.
+
+`run_delegation(agent, request, mandate)` snapshots the workspace, runs the session under a
+`DelegatePolicy` derived from the mandate (writes by `Mandate.write_verdict`, commands by
+`command_allowed`, destinations by the scope; reads confined to the workspace; non-canonical,
+symbolic-link and unclassifiable paths and actions refused; an ask becomes a refusal the delegate
+can read unless the host gives an asker), enforces the wall-clock budget by interrupting, waits
+for admitted host handlers to return (the host owns their deadlines), then
+computes the source delta **itself** from the directory and checks it again. A change the policy
+would not have allowed — for example a file a shell command wrote — is a violation: the result is
+`failed` and the delta is kept for inspection. Only an explicit allowlist of the parent
+environment reaches the adapter; the adapter owns its provider's credentials.
+
+**The enforceable boundary is the environment.** Run a delegate only in an environment you are
+willing to give that agent: an isolated container with an exact copy of the authorized source, no
+credentials but its own, network limited to its model endpoint, and resource and time limits.
+Per-action governance is added where a harness offers it, and the result says which level
+applied. What a host can claim depends on the adapter:
+
+| Adapter | `control` at best | `observation` at best | What it cannot see or stop |
+| --- | --- | --- | --- |
+| `adapters.claude_code` (extra `claude`, Claude Agent SDK) | `per_action`: every tool call passes a `PreToolUse` hook that asks the host (fails closed) | `per_action` (`PostToolUse` / `PostToolUseFailure`) | what a `Bash` command does beyond its command line (its file writes are judged by the delta afterwards); server-side tools the API runs for the model (reported, and they withdraw `per_action`); the adapter confines no command itself: the CLI's own bubblewrap sandbox (with the credential scrub) does what it does, and built-in file tools run in the CLI process outside it |
+| Codex (not built yet; app-server) | `escalations_only`: only what its sandbox escalates can be answered | `per_action` (command and file-change items) | everything its sandbox allows without asking |
+| Any adapter without approvals | `environment_only` | as its events allow | everything inside the session; only the delta and the environment bound it |
+
+The Claude Code adapter starts the CLI bundled in the SDK wheel through a private launcher that
+clears the environment (`env -i`) except for named variables, with `setting_sources=[]`, a fresh
+private `HOME` and `TMPDIR` per session and a `CLAUDE_CONFIG_DIR` outside the workspace, and asks
+for the CLI's credential scrub, which on Linux runs the commands it spawns under bubblewrap (the
+adapter refuses to start without `bwrap` unless the scrub is turned off). It reads no credential
+itself. `env -i` does not keep secrets from commands: a process of the same user can read
+`/proc/<pid>/environ` of the host process that called `run_delegation`, so that process must
+hold no secret beyond the harness credential (or the CLI must run as another user or in its own
+PID namespace). The package still executes no command: the SDK starts the harness, and the
+adapter only writes its launcher, reads `/proc` (the status and environment of every process of
+the user, held in memory and never logged) to find what a session left running, and signals
+those processes of the harness it started (the whole surface is listed in
+[`docs/delegation.md`](docs/delegation.md)). A cost budget binds only where Claude Code prices
+the model: an unpriced model or any `base_url` (a gateway, even one set to the default
+endpoint) leaves it in `unenforced_budgets`. The example and its live probe
+([`examples/delegate_claude_code.py`](examples/delegate_claude_code.py)) are for a disposable
+container, and the probe runs only under a directory outside any project tree.
+
 ## Static contracts
 
 The engine boundary is typed and checked with `mypy --strict`, and the package ships `py.typed`:
@@ -578,7 +636,10 @@ pip install "slimx-agent[service] @ https://github.com/slimx-ai/SlimX-Agent/arch
 ```
 
 The core install needs only pydantic. The `service` extra adds FastAPI, uvicorn, and httpx; the
-`slimx` extra adds the `slimx` model library that `slimx-agent run` uses.
+`slimx` extra adds the `slimx` model library that `slimx-agent run` uses. The `claude` extra adds
+the Claude Agent SDK for `slimx_agent.adapters.claude_code`; its platform wheel bundles the
+Claude Code CLI (about 170 MB). The development install does not download it; the `claude-test`
+extra pins it exactly for the adapter's own tests.
 Release identity and the gated release procedure are in [`docs/release.md`](docs/release.md);
 changes are in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -596,10 +657,21 @@ python scripts/check_coverage.py coverage.json
 python scripts/verify_distribution.py  # build sdist+wheel; install and import outside the tree
 ```
 
+Without the Claude Agent SDK the Claude Code adapter's tests skip and the coverage gate leaves the
+adapter out of the total. A separate CI job (Python 3.12) installs it and checks the adapter:
+
+```bash
+pip install -e '.[dev,service,claude-test]'  # the pinned SDK (about 170 MB)
+mypy                                           # the adapter against the SDK's real types
+pytest tests/test_claude_code_adapter.py --cov --cov-report=json:coverage.json
+python scripts/check_coverage.py coverage.json --extra claude
+python scripts/verify_distribution.py --extra claude
+```
+
 Tests are offline: no provider, database, or host service; models are scripted. The one live
 test (`tests/test_live_slimx.py`) is skipped unless `SLIMX_AGENT_LIVE=1` is set where model
-credentials are authorized. Contributor rules for this repository are in
-[`AGENTS.md`](AGENTS.md).
+credentials are authorized, and the Claude Code live tests unless `SLIMX_LIVE_CLAUDE=1` is.
+Contributor rules for this repository are in [`AGENTS.md`](AGENTS.md).
 
 ## License
 
