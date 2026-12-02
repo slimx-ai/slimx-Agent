@@ -269,19 +269,27 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   up to eight reads beside its four other actions, and reads asked beside other actions are
   answered in the next request that has room, with only delivered or explicitly released entries
   cleared.
-- **Requests that fit the model.** Every request the native strategy sends is assembled
-  against one budget (the model's context less its output reserve), counting its system and
-  user text and, with native action calls, its tool schemas, at three characters per token
-  with every character outside ASCII counted as a whole token. The rules, the reply format, the
-  objective and mandate summary down to fixed floors, the notes and one action are mandatory;
-  when they alone do not fit, no request is made and the run pauses (`budget_exhausted`,
-  `context`). The rest is granted in priority order (guidance, where the work stands, new
-  observations, reads asked beside the last actions, the working set, more actions, the index
-  of the others, notes, the log, then the rest of the objective and summary). An action the
-  model describes, or names in a call it gets wrong, is declared as a tool on the following
-  requests, so a provider that accepts only declared tools can call it.
-  A later turn of a decision that must be cut to fit keeps an observation it cuts fenced: the
-  block's closing line follows the cut.
+- **Requests that fit the model.** The strategy tries complete retained source and observations
+  against one input/output budget. The full objective, mandate and accepted member guidance are
+  mandatory; guidance is checkpointed by ID so an interrupted acknowledgement does not duplicate
+  it. If required input cannot fit even after reducing an adaptive reply reservation, the run
+  pauses with `budget_exhausted/context` rather than silently dropping requirements.
+  Hosts may pass `NativeDecider(request_fits=...)` to use their actual serialized schema, roles,
+  tokenizer and output budget. Without it, the portable estimate remains three characters per
+  token with non-ASCII characters counted as whole tokens. `ModelCapabilities.context_tokens=None`
+  requires an explicit `input_budget_tokens` administrator bound and makes no capacity claim.
+  Output is proportionate to the objective and, when effectful actions are offered, retained
+  source including JSON escaping and multibyte text. It respects the binding's reply ceiling;
+  unknown output capacity keeps the provider default. A collection too large to rewrite whole
+  shares the window between input and output. Tool I/O bounds, notes/log bounds, governance and
+  run budgets remain independent.
+  Optional evidence, observations, pending reads and files compete for remaining space. Omitted
+  source stays reference-readable; stale source is still invalidated by workspace checks.
+  Later reads/repairs reclaim optional initial context instead of reserving unused space in every
+  first request. They preserve required system instructions and host finish feedback, disclose cuts,
+  and close observation fences. Final host send admission remains authoritative.
+  Older checkpoints remain readable, but guidance already clipped or removed by an older version
+  cannot be reconstructed from them. Finish summaries retain their existing bounded delivery path.
 - **Stall detection.** A read repeated after something really changed counts as progress; an
   action repeated with the same outcome never does. Only a write, an edit or a command with an
   outcome the run has not seen before (or a pause, an ask, a new drive) opens a new "epoch" in

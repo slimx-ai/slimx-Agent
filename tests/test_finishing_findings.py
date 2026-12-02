@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import example_runner
@@ -56,7 +55,7 @@ def test_omitted_content_stays_owed_until_a_request_carries_it(kind, monkeypatch
     context = _context([])
     core = decider._assemble(context, state, [], [], 10_000).core
     # Enough for all mandatory material, but less than one observation/read header beyond it.
-    monkeypatch.setattr(decider, "_budget", lambda: math.ceil(core * 8 / 7) + 10)
+    monkeypatch.setattr(decider, "_budget", lambda: core + 10)
     decider.decide("r", context)
     field = "unshown" if kind == "observation" else "reads"
     assert checkpoints.load("r")[field]
@@ -81,7 +80,7 @@ def test_omitted_observation_without_a_store_reference_survives(monkeypatch):
     state = native._State(mode="actions")
     checkpoints.save("r", state.dump())
     core = decider._assemble(_context([]), state, [], [], 10_000).core
-    monkeypatch.setattr(decider, "_budget", lambda: math.ceil(core * 8 / 7) + 10)
+    monkeypatch.setattr(decider, "_budget", lambda: core + 10)
     observation = Observation("a1", "probe", "completed", text=UntrustedText("unreferenced marker"))
     decider.decide("r", _context([], observations=(observation,)))
     monkeypatch.setattr(decider, "_budget", lambda: 48_000)

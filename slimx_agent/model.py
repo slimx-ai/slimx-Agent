@@ -61,18 +61,29 @@ class ModelRefused(Exception):
 class ModelCapabilities:
     """What the bound model supports. ``native_actions``: it takes action schemas as tools and
     answers with structured action calls. ``json_mode``: it can be held to a JSON reply.
-    ``context_tokens``: the context window the strategy budgets against;
-    ``max_output_tokens``: the most it may write in one reply (``None``: the binding's default)."""
+    ``context_tokens``: a known window, or None for provider-managed capacity.
+    ``max_output_tokens``: a reply ceiling (None: the binding's provider default).
+    ``input_budget_tokens``: an administrative input bound, not a model capacity claim.
+    A host can supply exact request fitting to NativeDecider. Final send admission remains
+    the host's responsibility."""
 
     native_actions: bool = False
     json_mode: bool = False
-    context_tokens: int = 8192
+    context_tokens: int | None = 8192
     max_output_tokens: int | None = None
+    input_budget_tokens: int | None = None
 
     def __post_init__(self) -> None:
         tokens: object = self.context_tokens
-        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1024:
-            raise ValueError("context_tokens must be an integer of at least 1024")
+        if tokens is not None and (
+            isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1024
+        ):
+            raise ValueError("context_tokens must be an integer of at least 1024 or None")
+        allowance = self.input_budget_tokens
+        if allowance is not None and (type(allowance) is not int or allowance < 1):
+            raise ValueError("input_budget_tokens must be a positive integer or None")
+        if tokens is None and allowance is None:
+            raise ValueError("unknown context requires an explicit input_budget_tokens")
         limit: object = self.max_output_tokens
         if limit is not None and (
             isinstance(limit, bool) or not isinstance(limit, int) or limit < 1

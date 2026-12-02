@@ -1,0 +1,235 @@
+"""Capacity regressions: inspect complete ModelRequests without inference."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from test_native import ScriptedModel, _json
+
+from slimx_agent.actions import ActionCatalog
+from slimx_agent.capabilities.workspace import WRITE_FILE
+from slimx_agent.contracts import GRANTABLE_TOOLS
+from slimx_agent.model import ModelCapabilities, ModelRefused
+from slimx_agent.native import MemoryCheckpoints, MemoryObservations, NativeDecider
+from slimx_agent.objective import DeciderBudgetExhausted, DecisionContext, Guidance, Observation
+
+LARGE = ModelCapabilities(json_mode=True, context_tokens=131072, max_output_tokens=32768)
+
+
+def fixture(*, objective="Implement the requested change", capabilities=LARGE, replies=None, **kw):
+    model = ScriptedModel(replies or [_json(finish="done")], capabilities)
+    checkpoints, observations = MemoryCheckpoints(), MemoryObservations()
+    decider = NativeDecider(
+        objective=objective,
+        model=model,
+        catalog=ActionCatalog(GRANTABLE_TOOLS, (WRITE_FILE,)),
+        sink=None,
+        checkpoints=checkpoints,
+        observations=observations,
+        **kw,
+    )
+    return decider, model, checkpoints, observations
+
+
+def context(**kw):
+    return DecisionContext(run_id="r", iteration=1, mandate_digest="m", **kw)
+
+
+def text(request):
+    return "\n".join(message.text for message in request.messages)
+
+
+def test_complete_retained_source_when_it_fits():
+    decider, model, checkpoints, observations = fixture()
+    source = "START_SOURCE\n" + "value = 123456789\n" * 2500 + "END_SOURCE"
+    ref = observations.put(source)
+    checkpoints.save(
+        "r",
+        {
+            "version": 1,
+            "mode": "json",
+            "proposed": {"s1": {"name": "read_file", "path": "large.py"}},
+        },
+    )
+    decider.decide(
+        None,
+        context(observations=(Observation("s1", "read_file", "completed", {"observation": ref}),)),
+    )
+    prompt = text(model.requests[0])
+    assert source in prompt
+    assert prompt.count("START_SOURCE") == 1
+    assert len(model.requests) == 1
+
+
+def test_full_guidance_and_objective_survive_checkpoint_and_retry():
+    goal = "REQUIREMENT\n" * 9500 + "END_OBJECTIVE"
+    guidance = tuple(
+        Guidance(str(i), f"GUIDANCE_{i} " + "x" * 3500 + f" END_GUIDANCE_{i}") for i in range(7)
+    )
+    decider, model, checkpoints, _ = fixture(
+        objective=goal, replies=[ModelRefused("temporarily unavailable"), _json(finish="done")]
+    )
+    decider.decide(None, context(guidance=guidance))
+    decider.decide(None, context(guidance=guidance))
+    prompt = text(model.requests[-1])
+    assert goal in prompt
+    for item in guidance:
+        assert prompt.count(item.text) == 1
+    assert len(checkpoints.load("r")["guidance"]) == 7
+
+
+def test_full_recoverable_observation_when_it_fits():
+    decider, model, _, observations = fixture()
+    content = "HEAD\n" + "evidence-1234\n" * 2400 + "TAIL"
+    ref = observations.put(content)
+    decider.decide(
+        None,
+        context(
+            observations=(Observation("s1", "run_command", "completed", {"observation": ref}),)
+        ),
+    )
+    assert content in text(model.requests[0])
+
+
+def test_required_instructions_are_never_silently_truncated():
+    decider, model, _, _ = fixture(
+        objective="requirement " * 10000,
+        capabilities=replace(LARGE, context_tokens=8192, max_output_tokens=1024),
+    )
+    with pytest.raises(DeciderBudgetExhausted):
+        decider.decide(None, context())
+    assert model.requests == []
+
+
+def test_output_allocation_is_proportionate_to_task_material():
+    small, sm, _, _ = fixture()
+    small.decide(None, context())
+    big, bm, cp, obs = fixture(objective="Produce a coherent implementation")
+    ref = obs.put("source\n" * 4000)
+    cp.save(
+        "r", {"version": 1, "mode": "json", "files": {"a.py": {"n": 1, "ref": ref, "digest": "d"}}}
+    )
+    big.decide(None, context(available_actions=("write_file",)))
+    assert sm.requests[0].max_output_tokens < bm.requests[0].max_output_tokens
+    assert bm.requests[0].max_output_tokens <= LARGE.max_output_tokens
+
+
+def test_exact_host_fit_can_exceed_portable_character_estimate():
+    seen = []
+
+    def fits(request):
+        seen.append(request)
+        return True
+
+    goal = "a " * 10000
+    decider, model, _, _ = fixture(
+        objective=goal,
+        capabilities=replace(LARGE, context_tokens=4096, max_output_tokens=1024),
+        request_fits=fits,
+    )
+    decider.decide(None, context())
+    assert goal.strip() in text(model.requests[0])
+    assert seen
+
+
+def test_output_reservation_yields_to_complete_required_input():
+    def fits(request):
+        return len(text(request)) + (request.max_output_tokens or 0) + 819 <= 8192
+
+    goal = "a" * 3200
+    decider, model, _, _ = fixture(
+        objective=goal,
+        capabilities=replace(LARGE, context_tokens=8192, max_output_tokens=7000),
+        request_fits=fits,
+    )
+    decider.decide(None, context())
+    assert fits(model.requests[0])
+    assert goal.strip() in text(model.requests[0])
+    assert model.requests[0].max_output_tokens < 2090
+
+
+def test_multibyte_structured_rewrite_is_not_estimated_as_ascii():
+    decider, model, cp, obs = fixture()
+    ref = obs.put("漢字" * 4500)
+    cp.save(
+        "r", {"version": 1, "mode": "json", "files": {"a.py": {"n": 1, "ref": ref, "digest": "d"}}}
+    )
+    decider.decide(None, context(available_actions=("write_file",)))
+    assert model.requests[0].max_output_tokens >= 9000
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 1.5, "10"])
+def test_admin_input_bound_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="input_budget_tokens"):
+        ModelCapabilities(context_tokens=None, input_budget_tokens=value)
+
+
+def test_unknown_capacity_needs_an_explicit_administrator_bound():
+    with pytest.raises(ValueError, match="explicit input_budget_tokens"):
+        ModelCapabilities(context_tokens=None)
+    decider, model, _, _ = fixture(
+        capabilities=ModelCapabilities(
+            json_mode=True, context_tokens=None, input_budget_tokens=4096
+        )
+    )
+    decider.decide(None, context())
+    assert model.requests[0].max_output_tokens is None
+
+
+@pytest.mark.parametrize("limit,kind", [("", "blocked"), ("tokens", None)])
+def test_host_preparation_refusal_preserves_typed_outcome(limit, kind):
+    def refuses(request):
+        raise ModelRefused("current policy refused", limit=limit)
+
+    decider, model, _, _ = fixture(request_fits=refuses)
+    if limit:
+        with pytest.raises(DeciderBudgetExhausted) as exc:
+            decider.decide(None, context())
+        assert exc.value.limit == limit
+    else:
+        assert decider.decide(None, context()).kind == kind
+    assert model.requests == []
+
+
+def test_read_only_decision_does_not_reserve_output_for_command_log():
+    decider, model, _, obs = fixture()
+    ref = obs.put("x" * 100000)
+    decider.decide(
+        None,
+        context(observations=(Observation("s", "run_command", "completed", {"observation": ref}),)),
+    )
+    assert model.requests[0].max_output_tokens < 2048
+
+
+def test_exact_fit_preserves_full_source_beyond_portable_ratio():
+    source = "a " * 20000
+    decider, model, cp, obs = fixture(
+        capabilities=replace(LARGE, context_tokens=4096, max_output_tokens=1024),
+        request_fits=lambda request: True,
+    )
+    ref = obs.put(source)
+    cp.save(
+        "r", {"version": 1, "mode": "json", "files": {"a.py": {"n": 1, "ref": ref, "digest": "d"}}}
+    )
+    decider.decide(None, context())
+    assert source in text(model.requests[0])
+
+
+def test_large_collection_still_uses_available_optional_space():
+    def fits(request):
+        return len(text(request)) + (request.max_output_tokens or 0) + 1639 <= 16384
+
+    decider, model, cp, obs = fixture(
+        capabilities=replace(LARGE, context_tokens=16384, max_output_tokens=1024), request_fits=fits
+    )
+    files = {
+        f"file{i}.py": {"n": i, "ref": obs.put(f"SOURCE_{i} " + "x" * 100000), "digest": "d"}
+        for i in range(30)
+    }
+    cp.save("r", {"version": 1, "mode": "json", "files": files})
+    decider.decide(None, context())
+    request = model.requests[0]
+    assert fits(request)
+    assert "SOURCE_29" in text(request)
+    assert len(text(request)) > 12000
