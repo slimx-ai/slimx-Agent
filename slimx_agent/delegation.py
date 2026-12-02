@@ -856,10 +856,12 @@ class Refusal:
 
 @dataclass(frozen=True)
 class FileState:
-    """One path in a workspace snapshot. ``kind`` is ``file``, ``symlink`` or ``other`` (a FIFO,
-    a socket, a device, a directory the runner cannot list); ``digest`` is ``sha256:<hex>`` of a
-    file's content or a link's target text (``unreadable:<size>:<mtime_ns>`` for a file the runner
-    cannot read); ``target`` is a link's target."""
+    """One path in a workspace snapshot. ``kind`` is ``file``, ``symlink``, ``other`` (a FIFO, a
+    socket, a device) or ``error`` (what the runner could not inspect: a directory it cannot
+    list, a file it cannot read, an entry that vanished while it looked); ``digest`` is
+    ``sha256:<hex>`` of a file's content or a link's target text, or for an error what failed
+    (``unlistable:<error>``, ``unreadable:<error>``, ``uninspectable:<error>``); ``target`` is
+    a link's target."""
 
     kind: str
     digest: str
@@ -1275,14 +1277,33 @@ class DelegatePolicy:
         return relative, None
 
     def decide(self, action: DelegateAction) -> ActionDecision:
-        """The decision for one action (see the class docstring). Never raises: an action the
-        policy cannot evaluate is refused."""
-        try:
-            return self._decide(action)
-        except Exception:  # noqa: BLE001 - an action the policy cannot evaluate is refused
-            return _refuse(REASON_HOST_ERROR)
+        """The decision for one action (see the class docstring), with a person's approval of
+        its writes recorded at once. Never raises: an action the policy cannot evaluate is
+        refused."""
+        decision, approved = self.judge(action)
+        self.record_approval(approved)
+        return decision
 
-    def _decide(self, action: DelegateAction) -> ActionDecision:
+    def judge(self, action: DelegateAction) -> tuple[ActionDecision, tuple[str, ...]]:
+        """The decision for one action, and the workspace-relative files a person approved
+        writing with it, not yet recorded: the runner records them (:meth:`record_approval`)
+        only once it commits the decision, so an approval it then refuses (the session was
+        stopped, or the action budget taken, while the person decided) never lets those files
+        change. Never raises."""
+        approved: list[str] = []
+        try:
+            decision = self._decide(action, approved)
+        except Exception:  # noqa: BLE001 - an action the policy cannot evaluate is refused
+            return _refuse(REASON_HOST_ERROR), ()
+        return decision, tuple(approved) if decision.allowed else ()
+
+    def record_approval(self, written: Sequence[str]) -> None:
+        """Record files a person approved writing (:meth:`judge`), for the delta check."""
+        if written:
+            with self._lock:
+                self._approved_writes.update(written)
+
+    def _decide(self, action: DelegateAction, approved: list[str]) -> ActionDecision:
         kind: object = action.kind
         if not isinstance(kind, str) or kind not in ACTION_KINDS or kind == OTHER:
             return _refuse(REASON_UNCLASSIFIED)
@@ -1331,8 +1352,7 @@ class DelegatePolicy:
                 decision.reason or _reason(REASON_ASKER_DENIED), REASON_ASKER_DENIED
             )
         if decision.updated_input is None:
-            with self._lock:
-                self._approved_writes.update(written)
+            approved.extend(written)
         return decision
 
     def _ask_reason(
@@ -1463,8 +1483,11 @@ def _state(entry: os.DirEntry[str], info: os.stat_result, budget: list[int]) -> 
     budget[0] -= info.st_size
     try:
         digest = _file_digest(entry.path)
-    except OSError:
-        digest = f"unreadable:{info.st_size}:{info.st_mtime_ns}"
+    except OSError as exc:
+        # Not a state the delta can compare: a file rewritten while unreadable and given back
+        # its size, time and mode would look unchanged. An inspection error, like an
+        # unlistable directory.
+        return FileState("error", f"unreadable:{type(exc).__name__}")
     return FileState("file", digest, executable)
 
 
@@ -1771,6 +1794,7 @@ class DelegationRun:
         self._on_event = on_event
         self._grace = interrupt_grace
         self._lock = threading.Lock()
+        self._waiting = threading.Lock()  # one wait() computes the outcome; others get it
         self._events: list[EventRecord] = []
         self._refused: list[Refusal] = []
         # What the runner approved, by action id (an id reused for another action is another
@@ -1914,19 +1938,35 @@ class DelegationRun:
             spent = limit is not None and earlier is None and self._allowed >= limit
         # An action already allowed (asked again, or confirming its changed input) is not
         # counted twice; an id reused for another action counts as the new action it is. Once
-        # the session is stopped, or said it ended, nothing more is allowed.
+        # the session is stopped, or said it ended, nothing more is allowed. This first look
+        # only spares the host a question; the commit below decides.
+        approved_writes: tuple[str, ...] = ()
         if halted:
             decision = _refuse(REASON_STOPPED)
         elif spent:
             decision = _refuse(REASON_ACTION_BUDGET)
         else:
-            decision = self.policy.decide(action)
+            decision, approved_writes = self.policy.judge(action)
         summary = action.describe()
         changed = decision.updated_input
         runs = dict(changed) if changed is not None else action.arguments
         with self._lock:
-            if decision.allowed and self._halted():  # stopped while the host was deciding
+            # Checked again with the commit, under one lock: while the host decided, another ask
+            # may have taken the last action or approved this same action, and the session may
+            # have been stopped. Nothing is reserved, so nothing has to be released; a person's
+            # approval of files is recorded only for a decision committed as allowed.
+            earlier = self._earlier(action, digest)
+            if decision.allowed and self._halted():
                 decision = _refuse(REASON_STOPPED)
+            elif (
+                decision.allowed
+                and earlier is None
+                and limit is not None
+                and self._allowed >= limit
+            ):
+                decision = _refuse(REASON_ACTION_BUDGET)
+            if decision.allowed:
+                self.policy.record_approval(approved_writes)
             if not decision.allowed:
                 if earlier is not None:
                     earlier.revoked = True  # asked again and refused: nothing of it may run
@@ -2181,20 +2221,25 @@ class DelegationRun:
     def wait(self) -> DelegationOutcome:
         """Wait for the session, enforcing the wall-clock, token, cost and action budgets; then
         compute the delta from the workspace, check it against the policy, and return the
-        outcome.
+        outcome. Safe to call from several threads: one computes the outcome, the others get it.
 
-        The limits are judged when the session's work ended: its latest terminal event
-        (``finished``, ``failed``, ``interrupted``) as this runner timestamped it, or, without
-        one, when its result arrived or the runner gave up on it. An adapter's clean-up after
-        that is not counted; ``consumed.wall_seconds`` is the same span. A session that ended
-        after a limit was passed is over that limit, however fast its result then came: the
-        limit is named in ``over_budget`` and recorded as a budget event, and a ``completed``
-        result becomes ``failed`` (``over_budget``). A session that stopped when the runner
-        asked keeps ``interrupted`` (``budget_exhausted``), and names the limit in
-        ``over_budget`` too. Either way what was consumed is reported, and the workspace is
+        The limits are judged when the session's work ended (:meth:`_work_end`): the later of
+        its latest terminal event (``finished``, ``failed``, ``interrupted``) and its last
+        decision, approval request, action or usage event, as this runner timestamped them, or,
+        without a terminal event, when its result arrived or the runner gave up on it. An
+        adapter's clean-up after that is not counted; ``consumed.wall_seconds`` is the same
+        span. A session that ended after a limit was passed is over that limit, however fast its
+        result then came: the limit is named in ``over_budget`` and recorded as a budget event,
+        and a ``completed`` result becomes ``failed`` (``over_budget``). A session that stopped
+        when the runner asked keeps ``interrupted`` (``budget_exhausted``), and names the limit
+        in ``over_budget`` too. Either way what was consumed is reported, and the workspace is
         still inspected and its delta judged: the work happened."""
-        if self._outcome is not None:
+        with self._waiting:
+            if self._outcome is None:
+                self._outcome = self._settle()
             return self._outcome
+
+    def _settle(self) -> DelegationOutcome:
         raw, stop, final, end = self._await_result()
         with self._lock:
             self._finished = True
@@ -2288,8 +2333,7 @@ class DelegationRun:
             unenforced_budgets=self._unenforced(usage, over),
             resume_unavailable=redact(raw.resume_unavailable, MAX_ERROR_TEXT),
         )
-        self._outcome = DelegationOutcome(result, delta, events)
-        return self._outcome
+        return DelegationOutcome(result, delta, events)
 
     def _unenforced(self, usage: DelegateUsage, over: list[tuple[str, str]]) -> tuple[str, ...]:
         """The token or cost limits the final usage could not be checked against: the figure is

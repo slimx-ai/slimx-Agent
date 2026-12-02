@@ -82,6 +82,12 @@ adapter's:
   flag is not proof. Any other event withdraws `per_action` control.
 - `decision` and `budget_exhausted` records are the runner's own: from the adapter they are
   dropped, recorded as `adapter_contract`, and the result claims no `per_action` control.
+- Asks may come at the same time, from several threads. Each decision is committed under one
+  lock with everything it depends on, checked again there: the stop, the action budget, the
+  approvals by id and the host capability approvals (the host's own decision, which may wait on
+  a person, runs outside it). Two asks at once cannot both take the last action, one action
+  asked about twice at once counts once, and a person's approval of a file counts for the delta
+  check only when its decision is committed as allowed.
 
 What the runner still takes on the adapter's word (recorded limits):
 
@@ -168,7 +174,9 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
 3. inspects the workspace (path → content digest, executable bit, link target; `.git` included;
    nothing followed through a symbolic link), iteratively and under `SnapshotLimits` (depth,
    entries, bytes hashed); an inspection that cannot see everything, or that meets an entry it
-   cannot inspect, refuses to start;
+   cannot inspect (an unlistable directory, a file it cannot read), refuses to start: without a
+   readable baseline, a file rewritten while unreadable and given back its size, time and mode
+   would look unchanged afterwards;
 4. starts the session with the policy as `decide`, records every decision, refusal and event
    (bounded and redacted), and routes capability calls to host handlers, checking each call
    against the capability's schema again and against its own approvals (the adapter seam,
@@ -204,9 +212,10 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    file rule or the level gate would have asked about (unless a person approved that file) is a
    violation. A violation marks the result `failed` (`policy_violation`) and the delta stays in
    the workspace for inspection. The inspection never raises. It is incomplete when it stops at
-   a cap, or meets an entry it cannot inspect (an unlistable directory, an entry that vanished
-   while it looked): the result is then `failed` (`inspection_incomplete`, "the workspace could
-   not be fully inspected"), and the delta and violations cover what was inspected. A deletion
+   a cap, or meets an entry it cannot inspect (an unlistable directory, a file it cannot read,
+   an entry that vanished while it looked): the result is then `failed`
+   (`inspection_incomplete`, "the workspace could not be fully inspected"), and the delta and
+   violations cover what was inspected. A deletion
    it could not verify is not reported: after a cap none is, since a path it did not reach
    cannot be told from a deleted one, and after an entry it could not inspect, none under that
    entry (the entry itself is still a violation, `uninspectable`);

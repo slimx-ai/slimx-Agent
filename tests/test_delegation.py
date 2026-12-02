@@ -413,7 +413,7 @@ def test_an_asker_decides_asks_and_its_approvals_are_honoured_by_the_delta_check
 
 def test_a_policy_that_raises_refuses(workspace, monkeypatch):
     policy = DelegatePolicy(make_mandate(), workspace)
-    monkeypatch.setattr(policy, "_decide", lambda action: 1 / 0)
+    monkeypatch.setattr(policy, "_decide", lambda action, approved: 1 / 0)
     assert policy.decide(read("src/app.py")).reason_code == REASON_HOST_ERROR
 
 
@@ -494,6 +494,7 @@ def test_snapshots_see_modes_unreadable_files_and_unlistable_directories(workspa
     assert delta.modified == ("src/run.sh",)
     if os.geteuid() != 0:  # root reads everything
         assert after["hidden"].kind == "error"  # an unlistable directory: flagged by the check
+        assert after["src/locked.txt"].kind == "error"  # an unreadable file is no state either
         assert after["src/locked.txt"].digest.startswith("unreadable:")
     assert json.loads(json.dumps(delta.to_dict()))["changes"][0]["path"] in {"hidden", "hidden/x"}
 

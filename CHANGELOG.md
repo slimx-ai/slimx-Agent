@@ -724,6 +724,17 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     summary and structured output) and two things only a live run shows (whether the CLI sends
     a host capability exactly the allowed input; whether it reports a hook-denied call as a
     failure).
+  - Asks at the same time, and unreadable files (review of the pull request's sixth head). Each
+    decision is committed under one lock with everything it depends on, checked again there:
+    the stop, the action budget, the approvals by id and the host capability approvals. Two
+    asks at once can no longer both take the last action, nor one action asked twice at once
+    count twice, and a person's approval of a file is recorded for the delta check only when
+    its decision is committed as allowed (`DelegatePolicy.judge` decides without recording;
+    `record_approval` records; `decide` still does both). `DelegationRun.wait` may be called
+    from several threads. A file the inspection cannot read is now an inspection error (state
+    `error`, `unreadable:<error>`), not a file state: in the baseline the delegation refuses to
+    start, and after the run the inspection is incomplete and the file an `uninspectable`
+    violation.
 
 ### Changed
 

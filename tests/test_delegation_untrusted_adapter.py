@@ -35,6 +35,7 @@ from slimx_agent.delegation import (
     DelegateAction,
     DelegateUsage,
     DelegationBudget,
+    DelegationError,
     DelegationRequest,
     FinishedEvent,
     HostCapability,
@@ -410,6 +411,43 @@ def test_a_deletion_the_inspection_saw_is_still_reported(workspace):
 
     outcome, _ = run_with(workspace, [Effect(remove), Finish()])
     assert outcome.delta.deleted == ("a.txt",) and outcome.result.status == COMPLETED
+
+
+needs_permissions = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads every file"
+)
+
+
+@needs_permissions
+def test_an_unreadable_file_in_the_baseline_refuses_the_start(workspace):
+    """Without a readable baseline, a file rewritten and given back its size, time and mode
+    would look unchanged afterwards: the delegation does not start."""
+    locked = os.path.join(workspace, "a.txt")
+    os.chmod(locked, 0)
+    agent = FakeExternalAgent([Finish()])
+    try:
+        with pytest.raises(DelegationError, match="could not be fully inspected"):
+            start_delegation(agent, DelegationRequest("Do it.", workspace), make_mandate())
+    finally:
+        os.chmod(locked, 0o644)
+    assert agent.sessions == []
+
+
+@needs_permissions
+def test_a_file_left_unreadable_makes_the_inspection_incomplete(workspace):
+    def lock(root):
+        os.chmod(os.path.join(root, "a.txt"), 0)
+
+    try:
+        outcome, _ = run_with(workspace, [Effect(lock), Finish()])
+    finally:
+        os.chmod(os.path.join(workspace, "a.txt"), 0o644)
+    result = outcome.result
+    assert result.status == FAILED and result.error is not None
+    assert result.error.code == delegation.ERROR_INSPECTION
+    assert [(v.path, v.reason_code) for v in result.violations] == [
+        ("a.txt", delegation.REASON_UNINSPECTABLE)
+    ]
 
 
 # --------------------------------------------------------------------------- X4: the clock
