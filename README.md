@@ -236,9 +236,11 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   may make a change (a write, an edit, a command that reports one or fails) means no later run
   is a repeat of an earlier one. The fingerprint covers every path and its type (directories,
   empty ones included), permission bits and modification times (so a `touch` that reaches the
-  workspace and changes no byte still counts: a person's, or one by a runner that works in
-  place; the example runner's own `touch` under `apply` is not kept, and a re-run after it is a
-  repeat), file content and link targets (links to files or directories, never followed);
+  workspace and changes no byte still counts: a person's, or a command's touch through an
+  absolute path, which the example runner reports as a direct change checked against the
+  mandate; a touch inside the command's copy is not kept, even under `apply`, and a re-run
+  after it is a repeat), file content and link targets (links to files or directories, never
+  followed);
   inside `.git`, `node_modules` and the other metadata directories, size and modification time
   stand for content. The host's fingerprint is not part of an action's outcome, so a command
   that only moves a modification time on every run still stalls on its repeated outcome. It
@@ -325,7 +327,9 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   - Varying `env` or `wall_seconds` on each run escapes repeat recognition; only the run's
     budgets bound such a loop.
   - Under `apply`, the example runner keeps only changes of content and of the executable bit:
-    a command's own `touch` or other mode change in its copy is not kept.
+    a command's own `touch` or other mode change in its copy is not kept. A change a command
+    makes in the workspace itself (through an absolute path) is reported as a direct change,
+    modification times and permission bits included, and checked against the mandate.
   - `identical` and `different` speak for the output as captured; when only part of either
     output was captured (a runner's or the package's cap), the comparison says it was not
     compared in full (`unknown`).

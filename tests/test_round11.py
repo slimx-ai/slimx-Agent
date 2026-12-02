@@ -6,6 +6,7 @@ carried before a drive stopped is shown with the first request after the resume.
 
 from __future__ import annotations
 
+import os
 import shlex
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from test_round5 import _context
 from slimx_agent.actions import ActionCatalog
 from slimx_agent.capabilities import command
 from slimx_agent.capabilities.command import CommandRequest, CommandResult
+from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.contracts import GRANTABLE_TOOLS
 from slimx_agent.model import ModelRefused, ModelReply
 from slimx_agent.native import MemoryCheckpoints
@@ -126,14 +128,16 @@ def test_identical_and_different_speak_for_the_captured_output():
 
 
 def test_a_command_that_only_moves_a_modification_time_still_stalls(tmp_path):
-    # R6: the command touches a workspace file through an absolute path (outside its copy), so
-    # the fingerprint moves on every run and it is never a repeat; its outcome is the same each
-    # time, and the host's fingerprint is not part of an outcome, so the stall rule stops it.
+    # R6: the command touches a workspace file through an absolute path (outside its copy).
+    # The example runner reports that as a direct change each time, so it is never a repeat and
+    # the file leaves the working set; its outcome is the same each time, and the host's
+    # fingerprint is not part of an outcome, so the stall rule stops it.
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "a.txt").write_text("alpha\n")
+    read = say("actions", ("read_file", {"path": "a.txt"}))
     touch = say("actions", ("run_command", {"argv": ["touch", str((ws / "a.txt").resolve())]}))
-    model = ScriptedModel([touch] * 12, CAPS)
+    model = ScriptedModel([read, *[touch] * 12], CAPS)
     state = tmp_path / "state"
     outcome = run_objective(
         OBJECTIVE,
@@ -142,11 +146,68 @@ def test_a_command_that_only_moves_a_modification_time_still_stalls(tmp_path):
         mandate=_commands("touch"),
         runner=example_runner.runner(max_wall_seconds=60),
         state_dir=state,
-        max_model_calls=12,
+        max_model_calls=13,
     )
-    assert outcome.reason_code in ("repeated_action", "no_progress") and outcome.actions <= 4
-    assert [r.purpose for r in model.requests].count("reflect") == 1
-    assert all("repeat_of" not in (s.output_refs or {}) for s in _steps(state))
+    assert outcome.reason_code in ("repeated_action", "no_progress")
+    touches = [s for s in _steps(state) if s.type == "run_command" and s.status == "completed"]
+    assert len(touches) <= 4 and [r.purpose for r in model.requests].count("reflect") == 1
+    assert all(s.output_refs["direct"] == ["a.txt"] for s in touches)
+    assert all("repeat_of" not in (s.output_refs or {}) for s in touches)
+    files = "## Files you have read"
+    assert "alpha" in _user(model.requests[1]).split(files, 1)[-1]  # read: in the working set
+    assert files not in _user(model.requests[2])  # touched directly: it left the working set
+
+
+def _direct(tmp_path: Path, argv: Any) -> CommandResult:
+    """What the example runner reports for one command (``argv(workspace)``) without
+    ``apply``, on a fresh workspace holding ``a.txt``."""
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    (ws / "a.txt").write_text("alpha\n")
+    words = tuple(str(word) for word in argv(ws.resolve()))
+    request = CommandRequest(argv=words, shown=shlex.join(words))
+    runner = example_runner.runner(max_wall_seconds=60)
+    return runner.run(Workspace(ws), request, writes_allowed=lambda paths: None)
+
+
+def test_a_direct_change_of_metadata_alone_is_a_reported_direct_change(tmp_path):
+    touched = _direct(tmp_path / "touch", lambda ws: ["touch", "-d", "2001-01-01", ws / "a.txt"])
+    assert touched.direct_changes == ("a.txt",) and touched.changes_listed
+    chmodded = _direct(tmp_path / "chmod", lambda ws: ["chmod", "600", ws / "a.txt"])
+    assert chmodded.direct_changes == ("a.txt",) and chmodded.changes_listed
+    # The same inside the command's copy changes nothing in the workspace, and its copy keeps
+    # nothing of a metadata-only change.
+    in_copy = _direct(tmp_path / "copy", lambda ws: ["sh", "-c", "touch a.txt; chmod 600 a.txt"])
+    assert in_copy.direct_changes == () and in_copy.changed == () and in_copy.changes_listed
+    if os.geteuid() != 0:  # an entry the snapshot cannot read: the report is not complete
+        closed = _direct(tmp_path / "closed", lambda ws: ["chmod", "000", ws / "a.txt"])
+        try:
+            assert not closed.changes_listed and closed.direct_changes == ()
+        finally:
+            (tmp_path / "closed" / "ws" / "a.txt").chmod(0o600)
+
+
+def test_a_direct_metadata_change_of_a_protected_path_is_a_host_fault(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / ".vscode").mkdir(parents=True)
+    (ws / ".vscode" / "settings.json").write_text("{}\n")
+    target = str((ws / ".vscode" / "settings.json").resolve())
+    model = ScriptedModel(
+        [say("actions", ("run_command", {"argv": ["touch", target]})), finish("actions")], CAPS
+    )
+    state = tmp_path / "state"
+    outcome = run_objective(
+        OBJECTIVE,
+        workspace=ws,
+        model=model,
+        mandate=_commands("touch"),
+        runner=example_runner.runner(max_wall_seconds=60),
+        state_dir=state,
+    )
+    assert outcome.reason_code == "host_error"
+    (step,) = _steps(state)
+    assert step.status == "failed" and step.error.startswith(command.RUNNER_FAULT)
+    assert ".vscode/settings.json" in step.error
 
 
 def test_every_place_that_describes_finishing_says_what_the_summary_is(tmp_path):

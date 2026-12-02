@@ -408,9 +408,11 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   not fixed at L0, judged as the engine judges a world-changing action, not by a list of
   names), and keeps them all after a complete report that names no change. A listed change
   without `applied: false` counts as kept, and counts that disagree with their lists make the
-  report incomplete. The example runner reports its direct changes and reports
-  `changes_listed=False` when its bounded snapshot cannot cover the workspace (or a change
-  could not be kept). A strategy given a workspace probe (`NativeDecider(workspace=...)`,
+  report incomplete. The example runner reports its direct changes (content, type, permission
+  bits, modification times and link targets of every entry, directories included, so a
+  metadata-only change is reported and checked against the mandate) and reports
+  `changes_listed=False` when its bounded snapshot cannot cover the workspace, cannot read an
+  entry, or a change could not be kept. A strategy given a workspace probe (`NativeDecider(workspace=...)`,
   returning a `WorkspaceView`: the host's fingerprint and a digest per file; the reference host
   gives one) takes it once per decision: at the start of a drive, and whenever the fingerprint
   moved with no change the run knows of (a person's edit), it keeps only the files whose
@@ -461,7 +463,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   covers every path and its type (directories, empty ones included), permission bits and
   modification times (nanoseconds, of every file, directory and link: a `touch` that reaches
   the workspace and changes no byte moves it; the example runner keeps only content and
-  executable-bit changes under `apply`, so its own `touch` does not), file content and
+  executable-bit changes of its copy under `apply`, so a touch in the copy does not, while a
+  change a command makes in the workspace itself, metadata included, is reported as a direct
+  change and checked against the mandate), file content and
   link targets (file and directory links, never followed), with size and modification time for
   content inside the metadata directories; it is bounded at 20,000 entries and 128 MiB of content
   (`FINGERPRINT_MAX_ENTRIES`, `FINGERPRINT_MAX_BYTES`; about 0.7 s per fingerprint at the bound,

@@ -20,13 +20,15 @@ What it does, as conveniences rather than guarantees: each command runs in a tem
 the workspace, with an explicit minimal environment (never this process's; credential, loader
 and interpreter variables refused), a wall-clock limit that kills its process group, and output
 read as it streams (head and tail kept in memory, never a file) with the process group killed
-past a hard cap. Only with ``apply: true`` are the changes in the copy written back, and only
+past a hard cap. Only with ``apply: true`` are the changes in the copy written back (a file's
+content and its executable bit; a change of other metadata in the copy is not kept), and only
 the ones the mandate's file rule allows (``writes_allowed``). It reports every change it can
 see completely: the files the command changed in its copy, whether they were kept, and every
-file in the workspace that differs after the command from before it (``direct_changes``: the
-command's, or another process's); when its bounded snapshot cannot cover the copy or the
-workspace, or keeping the changes stopped part way, it says it cannot list them
-(``changes_listed=False``). Ctrl-C while a command runs makes
+entry in the workspace that differs after the command from before it in content, type,
+permission bits, modification time or link target, directories included (``direct_changes``:
+the command's, or another process's); when its bounded snapshot cannot cover the copy or the
+workspace, cannot read an entry, or keeping the changes stopped part way, it says it cannot
+list them (``changes_listed=False``). Ctrl-C while a command runs makes
 the package call ``interrupt()``, which ends the command's process group; the step settles as
 failed (``interrupted`` tells the host to stop).
 
@@ -44,6 +46,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -117,42 +120,70 @@ def forbidden_variable(name: str) -> bool:
     )
 
 
-type _Entry = tuple[str, str]
+# One entry of a snapshot: its kind, what a command's copy keeps of it under ``apply`` (a file's
+# content and executable bit, a link's target), and its metadata (permission bits and
+# modification time), which a change made directly in the workspace is judged by as well.
+type _Entry = tuple[str, str, str]
+UNREADABLE: Final = "unreadable"
 
 
 def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry]:
-    """Every file under ``root`` (relative path → kind and content digest), links not followed."""
+    """Every entry under ``root`` (relative path → kind, kept content, metadata), links not
+    followed: files, links, directories (empty ones included) and anything else. An entry that
+    cannot be read is kept as ``unreadable`` (a comparison involving it is not complete)."""
     entries: dict[str, _Entry] = {}
-    total = 0
-    for current, directories, names in os.walk(root, followlinks=False):
+    files = total = 0
+
+    def unreadable(error: OSError) -> None:
+        if error.filename:
+            entries[Path(error.filename).relative_to(root).as_posix()] = (UNREADABLE, "", "")
+
+    for current, directories, names in os.walk(root, onerror=unreadable, followlinks=False):
         here = Path(current)
-        for name in [*names, *(d for d in directories if (here / d).is_symlink())]:
+        for name in [*names, *directories]:
             path = here / name
             relative = path.relative_to(root).as_posix()
-            if path.is_symlink():
-                entries[relative] = ("link", os.readlink(path))
-            elif path.is_file():
-                size = path.stat().st_size
-                total += size
-                if len(entries) >= max_files or total > max_bytes:
-                    raise CommandRefused(
-                        f"the workspace is too large to copy for a command (more than "
-                        f"{max_files} files or {max_bytes} bytes)"
-                    )
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                executable = "x" if os.access(path, os.X_OK) else "-"
-                entries[relative] = ("file", f"{executable}{digest}")
-            else:
-                entries[relative] = ("other", "")
+            try:
+                found = path.lstat()
+                meta = f"{stat.S_IMODE(found.st_mode):o}:{found.st_mtime_ns}"
+                if stat.S_ISLNK(found.st_mode):
+                    entries[relative] = ("link", os.readlink(path), meta)
+                elif stat.S_ISDIR(found.st_mode):
+                    entries[relative] = ("dir", "", meta)
+                elif stat.S_ISREG(found.st_mode):
+                    files += 1
+                    total += found.st_size
+                    if files > max_files or total > max_bytes:
+                        raise CommandRefused(
+                            f"the workspace is too large to copy for a command (more than "
+                            f"{max_files} files or {max_bytes} bytes)"
+                        )
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    executable = "x" if found.st_mode & stat.S_IXUSR else "-"
+                    entries[relative] = ("file", f"{executable}{digest}", meta)
+                else:
+                    entries[relative] = ("other", "", meta)
+            except OSError:
+                entries[relative] = (UNREADABLE, "", "")
     return entries
 
 
+def _kept(entry: _Entry | None) -> tuple[str, str] | None:
+    """What a command's copy keeps of an entry under ``apply``: its kind and content (never a
+    directory, whose own changes are not kept)."""
+    if entry is None or entry[0] == "dir":
+        return None
+    return entry[0], entry[1]
+
+
 def _bounded_snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry] | None:
-    """:func:`_snapshot`, or ``None`` when ``root`` holds more than it can cover."""
+    """:func:`_snapshot`, or ``None`` when it cannot cover ``root``: more than it can hold, or
+    an entry it cannot read."""
     try:
-        return _snapshot(root, max_files=max_files, max_bytes=max_bytes)
+        entries = _snapshot(root, max_files=max_files, max_bytes=max_bytes)
     except CommandRefused:
         return None
+    return None if any(entry[0] == UNREADABLE for entry in entries.values()) else entries
 
 
 class _KeptOutput:
@@ -287,9 +318,12 @@ class UnisolatedLocalRunner:
             env = self.environment(request, scratch)
             exit_code, timed_out, output, size, overflow = self._execute(request, cwd, env)
             # What changed, compared with the snapshot taken before the command: in its copy
-            # (its own changes) and in the workspace itself (changes made directly). A snapshot
-            # that cannot cover the copy or the workspace within its bounds lists nothing, and
-            # the report says so (``changes_listed=False``) instead of listing part of it.
+            # (its own changes: content and the executable bit, what it can keep) and in the
+            # workspace itself (changes made directly: content, type, permission bits,
+            # modification times and link targets, directories included). A snapshot that
+            # cannot cover the copy or the workspace (past its bounds, or an entry it cannot
+            # read) lists nothing, and the report says so (``changes_listed=False``) instead of
+            # listing part of it.
             limits = {"max_files": self.max_files * 2, "max_bytes": self.max_bytes * 2}
             after = _bounded_snapshot(copy, **limits)
             now = _bounded_snapshot(workspace.root, **limits)
@@ -298,8 +332,16 @@ class UnisolatedLocalRunner:
             deleted: tuple[str, ...] = ()
             direct: tuple[str, ...] = ()
             if after is not None:
-                changed = tuple(sorted(p for p, entry in after.items() if before.get(p) != entry))
-                deleted = tuple(sorted(p for p in before if p not in after))
+                changed = tuple(
+                    sorted(
+                        p
+                        for p, entry in after.items()
+                        if _kept(entry) is not None and _kept(before.get(p)) != _kept(entry)
+                    )
+                )
+                deleted = tuple(
+                    sorted(p for p, entry in before.items() if _kept(entry) and p not in after)
+                )
             if now is not None:
                 direct = tuple(sorted(p for p in {*before, *now} if before.get(p) != now.get(p)))
             applied, why = False, ""
