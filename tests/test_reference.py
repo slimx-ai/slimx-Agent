@@ -180,6 +180,9 @@ def test_a_multi_step_repair_is_verified_on_every_output_path(mode, greet, tmp_p
         OBJECTIVE,
         workspace=greet,
         model=model,
+        mandate=reference_mandate(
+            OBJECTIVE, run_commands=True, allowed_commands=("python -m unittest",), check=CHECK
+        ),
         runner=_runner(),
         check=CHECK,
         state_dir=tmp_path / "state",
@@ -1003,7 +1006,7 @@ def test_cli_resume_of_a_checked_run_needs_the_commands_flag(greet, tmp_path):
     )
     assert code == cli.EXIT_RESUMABLE, err
     allowed = load_config(state)["mandate"]["scope"]["allowed_commands"]
-    assert allowed == ["git status", "python -m unittest -q"]
+    assert allowed == ["git status"]  # the finish check is the host's own exact action
 
 
 def test_cli_explains_a_missing_model_library_or_provider(greet, tmp_path, monkeypatch):
@@ -1083,8 +1086,9 @@ def test_cli_reports_run_setup_errors_and_finds_the_default_state_dir(greet, tmp
     assert code == cli.EXIT_USAGE and "objective differs" in err
 
 
-def test_describe_mandate_names_the_finish_check_command(greet):
+def test_the_finish_check_is_not_an_allowed_command_prefix(greet):
     mandate = reference_mandate(OBJECTIVE, run_commands=True, check=CHECK)
-    assert "python -m unittest -q" in describe_mandate(mandate)
+    assert mandate.scope.allowed_commands == ()
+    assert "python -m unittest" not in describe_mandate(mandate)
     assert mandate.grants == frozenset({"code_write"})
     assert StrategySettings().max_model_turns >= 2

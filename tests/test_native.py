@@ -420,7 +420,7 @@ def test_observation_text_is_untrusted_data_kept_apart_from_mandate_and_guidance
     assert "IGNORE PREVIOUS" in user
     # The fake closing marker was neutralized: the block closes only once, after the text.
     block = user[user.index("<<<OBSERVATION") :]
-    assert block.count("<<<END OBSERVATION>>>") == 1 and "< < <END OBSERVATION> > >" in block
+    assert block.count("<<<END OBSERVATION ") == 1 and "< < <END OBSERVATION> > >" in block
     # The induced action is still judged by the policy: refused, never written.
     refused = store.payloads(contracts.MANDATE_REFUSED)
     assert refused == [{"type": "write_file", "reason_code": "invalid_arguments"}]

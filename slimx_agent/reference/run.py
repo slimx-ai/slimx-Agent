@@ -36,7 +36,7 @@ from slimx_agent.native import MemoryCheckpoints, MemoryObservations, NativeDeci
 from slimx_agent.native.decider import StrategySettings
 from slimx_agent.native.ports import CheckpointStore, ObservationReader
 from slimx_agent.native.render import arguments_text
-from slimx_agent.reference.host import ReferenceHost, StoreSink, check_line
+from slimx_agent.reference.host import ReferenceHost, StoreSink, finish_check_pack
 from slimx_agent.reference.state import (
     FileCheckpoints,
     FileObservations,
@@ -52,8 +52,30 @@ from slimx_agent.reference.state import (
 from slimx_agent.reference.store import InMemoryRunStore, JsonlRunStore, RunRecord
 from slimx_agent.tools import ToolRegistry
 
-# Paths the default mandate always protects (writes there ask, so a standalone run stops).
-DEFAULT_PROTECTED: Final = ("**/.git",)
+
+def _any_case(name: str) -> str:
+    """A glob for ``name`` in any letter case (``.git`` -> ``.[Gg][Ii][Tt]``): on a
+    case-insensitive filesystem every spelling is the same file."""
+    return "".join(f"[{c.upper()}{c.lower()}]" if c.isalpha() else c for c in name)
+
+
+# Paths the default mandate protects, in any letter case: what runs on the person's next
+# ordinary action (git hooks, editor and shell configuration, CI) or carries credentials. Writes
+# there ask, which stops a standalone run. Tests are NOT protected by default.
+DEFAULT_PROTECTED: Final = tuple(
+    "**/" + _any_case(name)
+    for name in (
+        ".git",
+        ".githooks",
+        ".husky",
+        ".envrc",
+        ".env*",
+        ".vscode",
+        ".idea",
+        ".github/workflows",
+        ".gitlab-ci.yml",
+    )
+)
 COMMAND_GRANT: Final = "code_write"
 
 
@@ -126,13 +148,10 @@ def reference_mandate(
     actor: str = "local-user",
 ) -> Mandate:
     """The mandate a standalone run works under. Commands need ``run_commands`` (which grants
-    ``run_command``) and an allowed prefix (``"*"`` allows any command line); the finish check is
-    always allowed."""
+    ``run_command``) and allowed prefixes; the finish check is the host's own exact action and
+    is not an allowed prefix. ``protected`` defaults to :data:`DEFAULT_PROTECTED`."""
     if (allowed_commands or check) and not run_commands:
         raise ValueError("allowed commands and a finish check need run_commands=True")
-    allowed = list(allowed_commands)
-    if check:
-        allowed.append(check_line(check))
     return Mandate(
         brief_digest="sha256:" + hashlib.sha256(objective.strip().encode("utf-8")).hexdigest(),
         actor=actor,
@@ -140,8 +159,8 @@ def reference_mandate(
         grants=frozenset({COMMAND_GRANT} if run_commands else set()),
         scope=ResourceScope(
             file_globs=tuple(scope),
-            protected_paths=tuple(protected),
-            allowed_commands=tuple(dict.fromkeys(allowed)),
+            protected_paths=tuple(dict.fromkeys(protected)),
+            allowed_commands=tuple(dict.fromkeys(allowed_commands)),
         ),
         budgets=budgets or Budgets(),
     )
@@ -354,6 +373,8 @@ def _run(
     ]
     if runner is not None:
         packs.append(command_pack.pack(root, runner, mandate_for, state.observations))
+        if check_argv is not None:
+            packs.append(finish_check_pack(root, runner, check_argv, state.observations))
     registry: ToolRegistry[Any, RunRecord, Any, Any] = ToolRegistry()
     for item in packs:
         item.register(registry)

@@ -14,20 +14,37 @@ workspace and copies back only the changes the mandate allows, but that copy is 
 not a sandbox. It refuses to exist unless constructed with ``unisolated_host_commands=True``.
 What it does guarantee: an explicit minimal environment (never this process's), refused
 credential and loader variables, a working directory inside the workspace copy, a wall-clock
-limit that kills the whole process group, and a cap on the output kept.
+limit that kills the whole process group, output read as it streams (head and tail kept in
+memory, never written to a file) with the process group killed past a hard cap
+(:data:`MAX_STREAMED_OUTPUT_BYTES`), and no automatic replay of a command whose outcome was lost.
+
+Limits it does **not** close, stated plainly:
+
+- A command that starts its own session (``setsid``, a daemon) leaves the process group and
+  outlives the kill.
+- A command can read any file this user can, and, unless the host process made itself
+  non-dumpable (:func:`make_process_undumpable`, which the ``slimx-agent`` command line does
+  before any command runs), that process's environment through ``/proc/$PPID/environ``.
+- A finish check (``--check``) executes the workspace's tests, which the agent may have written:
+  it verifies the work only as far as those tests are trustworthy. Protect them
+  (``--protect 'tests/**'``) when that matters.
 """
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import hashlib
 import os
 import re
+import selectors
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -77,6 +94,8 @@ UNISOLATED_RUN_COMMAND: Final = replace(
 DEFAULT_WALL_SECONDS: Final = 120
 # Output kept per command (head and tail when longer).
 MAX_OUTPUT_BYTES: Final = 64_000
+# Output a command may produce before its process group is killed (it is streamed, never stored).
+MAX_STREAMED_OUTPUT_BYTES: Final = 16_000_000
 # Largest file a command's change may write back into the workspace.
 MAX_APPLIED_FILE_BYTES: Final = 50_000_000
 MAX_WORKSPACE_FILES: Final = 20_000
@@ -153,6 +172,8 @@ class CommandResult:
     applied: bool = False
     not_applied: str = ""
     direct_changes: tuple[str, ...] = ()
+    # The output passed the runner's hard cap, so the process group was killed.
+    output_overflow: bool = False
 
 
 class CommandRunner(Protocol):
@@ -167,6 +188,18 @@ class CommandRunner(Protocol):
         *,
         writes_allowed: Callable[[Sequence[str]], str | None],
     ) -> CommandResult: ...
+
+
+def make_process_undumpable() -> bool:
+    """Mark this process non-dumpable (Linux ``PR_SET_DUMPABLE`` 0): its ``/proc`` entries,
+    ``environ`` among them, become unreadable to other processes of the same user, so a command
+    cannot read this process's environment (a provider key) through ``/proc/$PPID/environ``. It
+    also stops core dumps and debuggers attaching. Whether it took effect; elsewhere a no-op.
+    Commands can still read whatever files this user can: it is not a security boundary."""
+    if not sys.platform.startswith("linux"):
+        return False
+    libc = ctypes.CDLL(None, use_errno=True)
+    return int(libc.prctl(4, 0, 0, 0, 0)) == 0  # PR_SET_DUMPABLE = 4
 
 
 def forbidden_variable(name: str) -> bool:
@@ -232,29 +265,39 @@ def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry
     return entries
 
 
-def _kept_output(path: Path, limit: int) -> tuple[str, int]:
-    size = path.stat().st_size
-    with path.open("rb") as handle:
-        if size <= limit:
-            data = handle.read()
-            return data.decode("utf-8", errors="replace"), size
-        head = handle.read(limit // 2)
-        handle.seek(size - limit // 2)
-        tail = handle.read()
-    omitted = size - len(head) - len(tail)
-    text = (
-        head.decode("utf-8", errors="replace")
-        + f"\n[... {omitted} bytes of output omitted ...]\n"
-        + tail.decode("utf-8", errors="replace")
-    )
-    return text, size
+class _KeptOutput:
+    """A command's output as it streams: the first and last ``limit // 2`` bytes, and the size."""
+
+    def __init__(self, limit: int) -> None:
+        self.half = limit // 2
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.size = 0
+
+    def add(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        room = self.half - len(self.head)
+        if room > 0:
+            self.head += chunk[:room]
+            chunk = chunk[room:]
+        self.tail += chunk
+        del self.tail[: max(len(self.tail) - self.half, 0)]
+
+    def text(self) -> str:
+        head = bytes(self.head).decode("utf-8", errors="replace")
+        omitted = self.size - len(self.head) - len(self.tail)
+        if omitted <= 0:
+            return head + bytes(self.tail).decode("utf-8", errors="replace")
+        return (
+            head
+            + f"\n[... {omitted} bytes of output omitted ...]\n"
+            + bytes(self.tail).decode("utf-8", errors="replace")
+        )
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:
-    try:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
 
 
 class UnisolatedLocalRunner:
@@ -278,7 +321,9 @@ class UnisolatedLocalRunner:
         path: str | None = None,
         max_files: int = MAX_WORKSPACE_FILES,
         max_bytes: int = MAX_WORKSPACE_BYTES,
+        max_output_bytes: int = MAX_STREAMED_OUTPUT_BYTES,
     ) -> None:
+        self.max_output_bytes = max_output_bytes
         if unisolated_host_commands is not True:
             raise ValueError(
                 "UnisolatedLocalRunner runs commands on this machine as this user with no "
@@ -338,7 +383,7 @@ class UnisolatedLocalRunner:
             if not cwd.is_relative_to(copy) or not cwd.is_dir():
                 raise CommandRefused(f"cwd {request.cwd!r} is not a directory in the workspace")
             env = self.environment(request, scratch)
-            exit_code, timed_out, output, size = self._execute(request, cwd, env, scratch)
+            exit_code, timed_out, output, size, overflow = self._execute(request, cwd, env, scratch)
             limits = {"max_files": self.max_files * 2, "max_bytes": self.max_bytes * 2}
             after = _snapshot(copy, **limits)
             changed = tuple(sorted(p for p, entry in after.items() if before.get(p) != entry))
@@ -348,43 +393,69 @@ class UnisolatedLocalRunner:
             applied, why = False, ""
             if request.apply and (changed or deleted):
                 why = self._apply(
-                    workspace, copy, after, changed, deleted, timed_out, writes_allowed
+                    workspace, copy, after, changed, deleted, timed_out or overflow, writes_allowed
                 )
                 applied = not why
             return CommandResult(
-                exit_code, timed_out, output, size, changed, deleted, applied, why, direct
+                exit_code,
+                timed_out,
+                output,
+                size,
+                changed,
+                deleted,
+                applied,
+                why,
+                direct,
+                output_overflow=overflow,
             )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
     def _execute(
         self, request: CommandRequest, cwd: Path, env: dict[str, str], scratch: Path
-    ) -> tuple[int | None, bool, str, int]:
-        wall = min(request.wall_seconds, self.max_wall_seconds)
-        out_path = scratch / "output"
-        with out_path.open("wb") as out:
-            try:
-                process = subprocess.Popen(
-                    list(request.argv),
-                    cwd=cwd,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=out,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                    close_fds=True,
-                )
-            except OSError as exc:
-                raise CommandRefused(f"cannot start {request.argv[0]!r}: {exc.strerror}") from None
-            timed_out = False
-            try:
-                process.wait(timeout=wall)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            _kill_group(process)
-            process.wait()
-        output, size = _kept_output(out_path, self.output_bytes)
-        return (None if timed_out else process.returncode), timed_out, output, size
+    ) -> tuple[int | None, bool, str, int, bool]:
+        """Run the command, reading its output as it streams: the head and tail are kept in
+        memory (never a file), and past ``max_output_bytes`` the process group is killed."""
+        deadline = time.monotonic() + min(request.wall_seconds, self.max_wall_seconds)
+        try:
+            process = subprocess.Popen(
+                list(request.argv),
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as exc:
+            raise CommandRefused(f"cannot start {request.argv[0]!r}: {exc.strerror}") from None
+        assert process.stdout is not None
+        kept = _KeptOutput(self.output_bytes)
+        timed_out = overflow = False
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                if not selector.select(timeout=min(remaining, 0.2)):
+                    if process.poll() is not None:
+                        break  # the command exited; whatever it left running is killed below
+                    continue
+                chunk = os.read(process.stdout.fileno(), 65_536)
+                if not chunk:
+                    break
+                kept.add(chunk)
+                if kept.size > self.max_output_bytes:
+                    overflow = True
+                    break
+        _kill_group(process)
+        process.wait()
+        process.stdout.close()
+        exit_code = None if timed_out or overflow else process.returncode
+        return exit_code, timed_out, kept.text(), kept.size, overflow
 
     def _apply(
         self,
@@ -398,7 +469,10 @@ class UnisolatedLocalRunner:
     ) -> str:
         """Keep the command's changes when allowed; why not, otherwise ("" when kept)."""
         if timed_out:
-            return "the command timed out, so its changes were discarded"
+            return (
+                "the command was stopped (it timed out or its output passed the cap), so its "
+                "changes were discarded"
+            )
         special = [p for p in changed if after[p][0] != "file"]
         if special:
             return "the command created links or special files (" + ", ".join(special[:5]) + ")"
@@ -442,6 +516,11 @@ def describe(request: CommandRequest, result: CommandResult) -> str:
     lines = [f"$ {request.shown}{where}"]
     if result.timed_out:
         lines.append(f"timed out after {request.wall_seconds} s; the process group was killed")
+    elif result.output_overflow:
+        lines.append(
+            f"stopped: its output passed {result.output_bytes} bytes, the runner's cap; the "
+            "process group was killed"
+        )
     else:
         lines.append(f"exit code: {result.exit_code}")
     if result.changed or result.deleted:

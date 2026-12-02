@@ -268,6 +268,20 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   token or cost budget is set and the model does not report that usage, the run stops as a
   budget pause instead of running unbounded. `slimx-agent run --max-tokens`. Recorded prompts
   carry a reply's usage under `usage`.
+- **Reference runner limits.** The command line makes itself non-dumpable
+  (`make_process_undumpable`, Linux `PR_SET_DUMPABLE`) before any command runs, so a command
+  cannot read its environment through `/proc/$PPID/environ`. Command output is read as it
+  streams (head and tail kept in memory, never a file) and the process group is killed past
+  `MAX_STREAMED_OUTPUT_BYTES` (`output_overflow`). The finish check is the host's own exact
+  `finish_check` action, no longer an allowed command prefix that other commands could extend;
+  `run_command` is withheld while the mandate allows no command. Documented, not closed: a
+  `setsid` child outlives the kill; a check runs tests the agent may have written.
+- **Default protections** (any letter case): `.git`, `.githooks`, `.husky`, `.envrc`, `.env*`,
+  `.vscode`, `.idea`, `.github/workflows`, `.gitlab-ci.yml`. Tests are not protected by default.
+- **Prompt fencing.** Observation blocks carry a random tag per decision on their opening and
+  closing lines, so text inside cannot close its fence; a `read_observation` reference outside
+  `[A-Za-z0-9._-]` is refused, never echoed; working notes are labelled as the model's own
+  earlier writing that may hold copied untrusted text.
 - **Commands on an unisolated runner** are described as such (`Run command (no isolation)`),
   are never replay-safe (an unknown outcome pauses, it is never retried), and a mandate's `*`
   (any command in an attested isolated runner) is refused with such a runner. The CLI strips

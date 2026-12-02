@@ -82,22 +82,32 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
 
 - **The mandate.** It prints the mandate it works under, generated from the mandate itself.
   By default every file in the workspace may change without asking (`--scope` narrows that),
-  `**/.git` and anything given with `--protect` are protected, and budgets bound the run
-  (`--max-actions`, `--max-decisions`, `--max-seconds` per execution, `--max-model-calls`). A
-  write outside the scope or to a protected path is asked of a member: the run stops
-  (`awaiting_approval`) with the action parked and nothing written.
+  and these are protected, in any letter case: `.git`, `.githooks`, `.husky`, `.envrc`,
+  `.env*`, `.vscode`, `.idea`, `.github/workflows` and `.gitlab-ci.yml` (what runs on your next
+  ordinary action, or carries credentials), plus anything given with `--protect`. **Tests are
+  not protected by default**: add `--protect 'tests/**'` when the run must not change them.
+  Budgets bound the run (`--max-actions`, `--max-decisions`, `--max-seconds` per execution,
+  `--max-model-calls`, `--max-tokens`). A write outside the scope or to a protected path is
+  asked of a member: the run stops (`awaiting_approval`) with the action parked and nothing
+  written.
 - **Commands are off by default.** `--unisolated-host-commands` turns them on, and then they run
   **on this machine, as this user, with no isolation**: a command can read, change or delete
-  anything you can and reach the network. Each command runs in a temporary copy of the
-  workspace with a minimal environment (never yours; credential and loader variables are
-  refused), a wall-clock limit that kills its process group, and capped output; only the
-  changes the mandate allows are copied back, and only with `apply: true`. That copy is a
-  convenience, not a sandbox. Commands also need `--allow-command PREFIX` (`'*'` for any) or a
-  `--check`.
-- **The finish check.** With `--check`, a finish is verified by running that one command on
-  the workspace as it is: the check runs as an ordinary action the decider sees, the first
-  finish on a new workspace state is deferred until it has run, and the run completes only when
-  it passed. Without `--check` a finish is accepted on the model's word, and the outcome says so.
+  anything you can and reach the network. **The runner is not a security boundary.** Each
+  command runs in a temporary copy of the workspace with a minimal environment (never yours;
+  credential and loader variables are refused), a wall-clock limit that kills its process
+  group, and output read as it streams (the process group is killed past a hard cap); only the
+  changes the mandate allows are copied back, and only with `apply: true`. The command line
+  makes itself non-dumpable first, so a command cannot read its environment (your provider key)
+  through `/proc`. What stays open: a command that starts its own session (`setsid`) outlives
+  the kill, and a command reads any file you can. Commands also need `--allow-command PREFIX`
+  (`'*'` is refused: it means any command in an isolated runner) or a `--check`.
+- **The finish check.** With `--check`, a finish is verified by running exactly that one
+  command on the workspace as it is: the host queues its own `finish_check` action, which the
+  decider sees but cannot propose or extend (the check is not an allowed command prefix), the
+  first finish on a new workspace state is deferred until it has run, and the run completes
+  only when it passed. The check executes the workspace's tests, which the agent may have
+  written: protect them when that matters. Without `--check` a finish is accepted on the
+  model's word, and the outcome says so.
 - **Stops are resumable.** The run is kept in a state directory (default under
   `$XDG_STATE_HOME/slimx-agent/`). It exits 0 when completed, 3 when paused or waiting for a
   member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` continues
@@ -107,8 +117,11 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
 - **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
   arguments, so a `write_file` step holds the content it writes) and the engine's events; the
   strategy's checkpoint keeps its notes and a one-line log per action; `observations/` keeps
-  the redacted, size-capped text each action observed so a resumed run can read it again. No
-  model prompt or reply is stored unless `--record-prompts` is given.
+  the redacted, size-capped text each action observed so a resumed run can read it again;
+  `usage.json` the metered model usage. No model prompt or reply is stored unless
+  `--record-prompts` is given. Because it holds what the run read and wrote, the directories it
+  creates are 0700 and its files 0600. One process at a time: a run holds the directory's lock,
+  and a second `slimx-agent run` on it is refused (`guide` may still append guidance).
 
 In Python, `slimx_agent.reference.run_objective(objective, workspace=..., model=...)` does the
 same with any `ModelPort`, and returns a `RunOutcome`.

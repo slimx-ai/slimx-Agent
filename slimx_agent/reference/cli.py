@@ -25,10 +25,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from slimx_agent.capabilities.command import UnisolatedLocalRunner
+from slimx_agent.capabilities.command import UnisolatedLocalRunner, make_process_undumpable
 from slimx_agent.mandate import Budgets, Mandate, describe_mandate
 from slimx_agent.model import ModelPort
-from slimx_agent.reference.host import check_line
 from slimx_agent.reference.run import (
     COMMAND_GRANT,
     DEFAULT_PROTECTED,
@@ -48,7 +47,8 @@ COMMANDS_HELP = (
     "let the run execute commands. They then run ON THIS MACHINE, AS THIS USER, WITH NO "
     "ISOLATION: a command can read, change or delete anything you can, and reach the network. "
     "Each command runs in a temporary copy of the workspace and only the changes the mandate "
-    "allows are copied back, but that copy is not a sandbox. Off by default."
+    "allows are copied back, but that copy is not a sandbox, and the runner is not a security "
+    "boundary (a command that starts its own session outlives the kill). Off by default."
 )
 
 type ModelFactory = Callable[[argparse.Namespace], ModelPort]
@@ -186,8 +186,6 @@ def _mandate(args: argparse.Namespace, objective: str, config: dict[str, Any] | 
     base = Mandate.from_wire(stored)
     scope = base.scope
     allowed = list(args.allow_command or scope.allowed_commands)
-    if check:
-        allowed.append(check_line(check))
     scope = dataclasses.replace(
         scope,
         file_globs=tuple(args.scope) if args.scope else scope.file_globs,
@@ -279,7 +277,12 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
     objective = _objective(args, stored)
     mandate = _mandate(args, objective, stored)
     model = model_factory(args)
-    runner = UnisolatedLocalRunner(unisolated_host_commands=True) if commands else None
+    runner = None
+    if commands:
+        # Before any command can run: a command must not read this process's environment
+        # (the provider key) through /proc/$PPID/environ.
+        make_process_undumpable()
+        runner = UnisolatedLocalRunner(unisolated_host_commands=True)
     # The reference host meters usage and stops a run whose model does not report what a usage
     # budget needs, so both usage budgets hold here.
     err.write("Mandate:\n" + describe_mandate(mandate, enforced_budgets=("tokens", "cost")) + "\n")

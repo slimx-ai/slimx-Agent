@@ -2,11 +2,12 @@
 
 :class:`ReferenceHost` supplies the mandate, guidance from a :class:`GuidanceInbox`, the
 transcript (each settled action's stored observation text) and the **finish check**. With a
-check command configured, a finish is verified by running that command on the workspace as it
-is: the host queues the check as an ordinary ``run_command`` action (so the mandate judges it and
-the decider sees its output) and defers the verdict; the next finish on an unchanged workspace
-is accepted when the check passed and rejected when it failed. Without a check, a finish is
-accepted on the decider's word, and the outcome says so.
+check command configured, a finish is verified by running exactly that command on the
+workspace as it is: the host queues its own ``finish_check`` action (so the mandate judges it and
+the decider sees its output; the check is not an allowed command prefix, so nothing can be
+appended to it) and defers the verdict; the next finish on an unchanged workspace is accepted
+when the check passed and rejected when it failed. Without a check, a finish is accepted on the
+decider's word, and the outcome says so.
 
 :class:`StoreSink` is the proposal sink: proposals become new pending steps, in order.
 """
@@ -20,7 +21,15 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from slimx_agent.capabilities.command import DEFAULT_WALL_SECONDS
+from slimx_agent.actions import WRITE, ActionDescriptor, EffectLevel, Idempotency
+from slimx_agent.capabilities.base import ObservationSink, Pack, observe
+from slimx_agent.capabilities.command import (
+    DEFAULT_WALL_SECONDS,
+    CommandRequest,
+    CommandRunner,
+    describe,
+    runs_isolated,
+)
 from slimx_agent.capabilities.workspace import SKIPPED_DIRECTORIES, Workspace
 from slimx_agent.mandate import Mandate
 from slimx_agent.native.ports import OBSERVATION_REF, ObservationReader
@@ -37,6 +46,9 @@ from slimx_agent.reference.state import GuidanceInbox, UsageMeter
 from slimx_agent.reference.store import InMemoryRunStore, RunRecord, StepRecord
 
 ORIGIN_CHECK: Final = "check"
+FINISH_CHECK: Final = "finish_check"
+# The grant every command-running action needs (the contract's run_command grant).
+COMMAND_GRANT: Final = "code_write"
 _SETTLED: Final = frozenset({"completed", "failed", "skipped"})
 
 
@@ -58,16 +70,51 @@ def workspace_digest(workspace: Workspace) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def check_arguments(
-    check: Sequence[str], wall_seconds: int = DEFAULT_WALL_SECONDS
-) -> dict[str, Any]:
-    """The ``run_command`` arguments of the finish check (it never keeps file changes)."""
-    return {"argv": list(check), "wall_seconds": wall_seconds}
-
-
 def check_line(check: Sequence[str]) -> str:
-    """The check as the mandate sees it (an allowed-command entry)."""
+    """The check as people read it."""
     return shlex.join(check)
+
+
+def finish_check_pack(
+    workspace: Workspace,
+    runner: CommandRunner,
+    check: Sequence[str],
+    observations: ObservationSink,
+    *,
+    wall_seconds: int = DEFAULT_WALL_SECONDS,
+) -> Pack:
+    """The host's own ``finish_check`` action: it runs exactly the configured command (no
+    arguments, so nothing can be appended to it) and never keeps a file change. Only the host
+    proposes it; the decider is told it is not available."""
+    argv = tuple(check)
+    descriptor = ActionDescriptor(
+        name=FINISH_CHECK,
+        label="Finish check" + ("" if runs_isolated(runner) else " (no isolation)"),
+        family="reference",
+        capability=WRITE,
+        level=EffectLevel.L1,
+        idempotency=Idempotency.MANUAL,
+        grant=COMMAND_GRANT,
+        arguments_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        description="The host's verification of a finish: it runs the configured check command "
+        "exactly, on the workspace as it is.",
+        returns="the check's exit code and output",
+        limits="proposed only by the host",
+    )
+
+    def handle(context: Any, run: Any, step: Any, profile: Any, /) -> dict[str, Any] | None:
+        request = CommandRequest(argv=argv, shown=check_line(argv), wall_seconds=wall_seconds)
+        result = runner.run(
+            workspace, request, writes_allowed=lambda paths: "the finish check keeps no change"
+        )
+        return observe(
+            observations,
+            describe(request, result),
+            exit_code=result.exit_code,
+            timed_out=result.timed_out,
+        )
+
+    return Pack((descriptor,), {FINISH_CHECK: handle})
 
 
 class StoreSink:
@@ -122,6 +169,15 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
     def mandate(self, run: RunRecord, /) -> Mandate:
         return self._mandate
 
+    def available_actions(self, run: RunRecord, /) -> Mapping[str, str | None]:
+        """The host's own finish check is never the decider's to propose, and ``run_command`` is
+        withheld while the mandate allows no command without asking (every use would stop the
+        run for a member)."""
+        withheld: dict[str, str | None] = {FINISH_CHECK: "only the host runs the finish check"}
+        if not self._mandate.scope.allowed_commands:
+            withheld["run_command"] = "no command is allowed without asking in this run"
+        return withheld
+
     def usage(self, run: RunRecord, /) -> Usage | None:
         """The run's cumulative model usage as metered (zero before the first call; unknown when
         replies did not report it)."""
@@ -172,8 +228,8 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         if last is None or last.meta.get("workspace") != digest:
             self._store.add_step(
                 run.id,
-                "run_command",
-                check_arguments(self._check, self._check_seconds),
+                FINISH_CHECK,
+                {},
                 title="Finish check",
                 origin=ORIGIN_CHECK,
                 decision_id=decision.decision_id,
