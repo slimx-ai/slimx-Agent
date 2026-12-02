@@ -6,7 +6,8 @@
    ``scripts/`` or ``examples/`` does (the example host runner, which runs processes, is never in
    the wheel); the core dependency is unconditional, the service dependencies sit behind the
    ``service`` extra, the model library behind the ``slimx`` extra and the Claude Agent SDK
-   behind the ``claude`` extra; the ``slimx-agent`` console script is declared.
+   behind the ``claude`` extra, and the official Codex SDK behind ``codex``; the ``slimx-agent``
+   console script is declared.
 3. Core-only install: a fresh virtual environment with the wheel and no extras. From a temporary
    working directory and in isolated mode (``python -I``: no current directory on ``sys.path``,
    no ``PYTHONPATH``, no user site), import every core module, confirm each resolves inside that
@@ -17,11 +18,12 @@
    report the installed metadata version.
 5. Claude install, only with ``--extra claude`` (the Claude Code adapter's own CI job, instead of
    steps 3 and 4): a fresh environment with ``wheel[claude]``; the adapter imports and reports
-   its capabilities. Claude Code itself is never started.
+   its capabilities. ``--extra codex`` does the same for the pinned official Codex SDK and
+   bundled CLI. Neither harness is started.
 
 Network access is used only to install dependencies from the package index; no provider,
 database, or host service is contacted. ``uv`` is used when available, else ``venv`` + ``pip``.
-Usage: ``python scripts/verify_distribution.py [--extra claude] [--keep]``. Prints a JSON
+Usage: ``python scripts/verify_distribution.py [--extra claude|codex] [--keep]``. Prints a JSON
 evidence summary.
 """
 
@@ -79,7 +81,7 @@ assert importlib.metadata.version("slimx-agent") == slimx_agent.__version__
 assert (package / "py.typed").is_file()
 for name in slimx_agent.__all__:
     getattr(slimx_agent, name)
-for extra in ("fastapi", "httpx", "uvicorn", "slimx", "claude_agent_sdk"):
+for extra in ("fastapi", "httpx", "uvicorn", "slimx", "claude_agent_sdk", "openai_codex", "codex_cli_bin"):
     assert importlib.util.find_spec(extra) is None, f"{extra} is installed without the extra"
 script = pathlib.Path(sys.prefix) / "bin" / "slimx-agent"
 assert script.is_file(), "the slimx-agent console script is not installed"
@@ -95,6 +97,13 @@ except ImportError as error:
     assert "slimx-agent[claude]" in str(error), str(error)
 else:
     raise AssertionError("the Claude Code adapter imported without the claude extra")
+
+try:
+    import slimx_agent.adapters.codex
+except ImportError as error:
+    assert "slimx-agent[codex]" in str(error), str(error)
+else:
+    raise AssertionError("the Codex adapter imported without the codex extra")
 
 from slimx_agent import engine
 from slimx_agent.runtime import RunProfile
@@ -187,6 +196,17 @@ print(json.dumps({"claude_agent_sdk": SDK_VERSION, "bundled_cli": bundled_cli() 
 """
 
 
+CODEX_SMOKE = r"""
+import json
+from slimx_agent.adapters.codex import CodexAgent, SDK_VERSION, SUPPORTED_VERSION
+from codex_cli_bin import bundled_codex_path
+agent = CodexAgent(codex_home="/operator/prepared/home", state_dir="/operator/private/state")
+assert agent.capabilities.approvals == "escalations_only"
+assert SDK_VERSION == SUPPORTED_VERSION and bundled_codex_path().is_file()
+print(json.dumps({"openai_codex": SDK_VERSION, "bundled_cli": True}))
+"""
+
+
 def source_modules(root: Path = ROOT) -> set[str]:
     """Every module of the package, subpackages included, relative to ``slimx_agent/``."""
     package = root / "slimx_agent"
@@ -244,6 +264,11 @@ def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
         found.append("claude-agent-sdk is not declared by the claude extra")
     if any("extra ==" not in req for req in claude):
         found.append("claude-agent-sdk is not confined to an extra (core would need it)")
+    codex = [req for req in requirements if req.startswith("openai-codex")]
+    if not any('extra == "codex"' in req for req in codex):
+        found.append("openai-codex is not declared by the codex extra")
+    if any("extra ==" not in req for req in codex):
+        found.append("openai-codex is not confined to an extra (core would need it)")
     return found
 
 
@@ -292,10 +317,10 @@ def _smoke(python: Path, code: str, cwd: Path) -> str:
 def main(argv: list[str]) -> int:
     keep = "--keep" in argv
     rest = [argument for argument in argv if argument != "--keep"]
-    if rest not in ([], ["--extra", "claude"]):
-        print("usage: verify_distribution.py [--extra claude] [--keep]", file=sys.stderr)
+    if rest not in ([], ["--extra", "claude"], ["--extra", "codex"]):
+        print("usage: verify_distribution.py [--extra claude|codex] [--keep]", file=sys.stderr)
         return 2
-    claude_only = bool(rest)
+    extra = rest[-1] if rest else None
     work = Path(tempfile.mkdtemp(prefix="slimx-agent-dist-"))
     try:
         version = source_version()
@@ -319,9 +344,10 @@ def main(argv: list[str]) -> int:
             "wheel": {"file": wheel.name, "sha256": _sha256(wheel)},
             "sdist": {"file": sdist.name, "sha256": _sha256(sdist)},
         }
-        if claude_only:
-            claude_python = _environment(work / "claude-env", f"{wheel}[claude]")
-            evidence["claude_install"] = json.loads(_smoke(claude_python, CLAUDE_SMOKE, outside))
+        if extra is not None:
+            python = _environment(work / f"{extra}-env", f"{wheel}[{extra}]")
+            smoke = CLAUDE_SMOKE if extra == "claude" else CODEX_SMOKE
+            evidence[f"{extra}_install"] = json.loads(_smoke(python, smoke, outside))
         else:
             core_python = _environment(work / "core-env", str(wheel))
             core = _smoke(core_python, f"MODULES = {CORE_MODULES!r}\n{CORE_SMOKE}", outside)

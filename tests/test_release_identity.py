@@ -151,7 +151,10 @@ def _counted(covered: int, statements: int, covered_branches: int, branches: int
 def test_an_extras_module_is_left_out_of_the_main_total_and_checked_in_its_own_job():
     """Where the SDK is not installed the adapter is measured but its tests do not run: the main
     gate subtracts it from the total, and only ``--extra claude`` checks its floor."""
-    assert check_coverage.EXTRA_FLOORS == {"claude": {ADAPTER: 96.0}}
+    assert check_coverage.EXTRA_FLOORS == {
+        "claude": {ADAPTER: 96.0},
+        "codex": {"slimx_agent/adapters/codex.py": 96.0},
+    }
     assert ADAPTER not in check_coverage.MODULE_FLOORS
     report = _report(0.0)
     report["totals"] = _counted(900, 1000, 90, 100)  # 90.00% with the adapter counted
@@ -168,8 +171,8 @@ def test_an_extras_module_is_left_out_of_the_main_total_and_checked_in_its_own_j
     assert check_coverage.failures(report, extra="claude") == [
         f"{ADAPTER} is missing from the coverage report"
     ]
-    assert check_coverage.failures(report, extra="codex") == [
-        "no coverage floors are declared for the extra 'codex'"
+    assert check_coverage.failures(report, extra="unknown") == [
+        "no coverage floors are declared for the extra 'unknown'"
     ]
     only = {"totals": _counted(5, 5, 0, 0), "files": {ADAPTER: {"summary": _counted(5, 5, 0, 0)}}}
     assert check_coverage.total_without(only, [ADAPTER]) == 100.0
@@ -191,8 +194,8 @@ def test_the_coverage_gate_command_line(tmp_path, capsys):
     assert check_coverage.main(["check_coverage.py", str(path), "--extra", "claude"]) == 1
 
 
-def test_the_distribution_check_takes_only_the_claude_extra(capsys):
-    assert verify_distribution.main(["--extra", "codex"]) == 2
+def test_the_distribution_check_refuses_unknown_extras(capsys):
+    assert verify_distribution.main(["--extra", "unknown"]) == 2
     assert verify_distribution.main(["--bogus"]) == 2
     assert "usage" in capsys.readouterr().err
 
@@ -219,6 +222,7 @@ def _wheel(
             'Requires-Dist: slimx>=1.7.2; extra == "slimx"\n'
             'Requires-Dist: claude-agent-sdk<0.3,>=0.2.189; extra == "claude"\n'
             'Requires-Dist: claude-agent-sdk==0.2.189; extra == "claude-test"\n'
+            'Requires-Dist: openai-codex==0.173.0; extra == "codex"\n'
         ),
         f"{dist_info}/entry_points.txt": (
             "[console_scripts]\nslimx-agent = slimx_agent.reference.cli:main\n"
@@ -288,6 +292,7 @@ def test_the_wheel_inspection_refuses_the_model_library_outside_its_extra(tmp_pa
         'Requires-Dist: uvicorn>=0.30; extra == "service"\n'
         'Requires-Dist: httpx>=0.27; extra == "service"\n'
         'Requires-Dist: claude-agent-sdk>=0.2.189; extra == "claude"\n'
+        'Requires-Dist: openai-codex==0.173.0; extra == "codex"\n'
         "Requires-Dist: slimx>=1.7.2\n"
     )
     wheel = _wheel(tmp_path, add={f"{dist_info}/METADATA": metadata})
@@ -308,6 +313,7 @@ def test_the_wheel_inspection_refuses_the_claude_sdk_outside_its_extra(tmp_path)
                 'Requires-Dist: httpx>=0.27; extra == "service"\n'
                 'Requires-Dist: slimx>=1.7.2; extra == "slimx"\n'
                 'Requires-Dist: claude-agent-sdk>=0.2.189; extra == "claude"\n'
+                'Requires-Dist: openai-codex==0.173.0; extra == "codex"\n'
                 "Requires-Dist: claude-agent-sdk>=0.2.189\n"
             )
         },
@@ -319,3 +325,25 @@ def test_the_wheel_inspection_refuses_the_claude_sdk_outside_its_extra(tmp_path)
 def test_source_modules_include_subpackages():
     modules = verify_distribution.source_modules()
     assert {"delegation.py", "adapters/__init__.py", "adapters/claude_code.py"} <= modules
+
+
+@pytest.mark.parametrize(
+    "replacement, message",
+    [
+        ("", "openai-codex is not declared by the codex extra"),
+        (
+            'Requires-Dist: openai-codex==0.173.0; extra == "codex"\nRequires-Dist: openai-codex==0.173.0\n',
+            "openai-codex is not confined to an extra (core would need it)",
+        ),
+    ],
+)
+def test_codex_distribution_dependency_stays_optional(tmp_path, replacement, message):
+    wheel = _wheel(tmp_path)
+    metadata_path = "slimx_agent-1.2.3.dist-info/METADATA"
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = archive.read(metadata_path).decode()
+    metadata = metadata.replace(
+        'Requires-Dist: openai-codex==0.173.0; extra == "codex"\n', replacement
+    )
+    wheel = _wheel(tmp_path, add={metadata_path: metadata})
+    assert verify_distribution.wheel_problems(wheel, "1.2.3", {"engine.py"}) == [message]

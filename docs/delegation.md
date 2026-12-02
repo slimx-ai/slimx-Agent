@@ -672,16 +672,108 @@ host canary: a hit fails the probe and is reported by file name only, and the pr
 carries either value. Its container requirements are at the top of
 `examples/delegate_claude_code.py`.
 
-## Codex (planned)
+## Codex (`slimx_agent.adapters.codex`, extra `codex`)
 
-The seam is ready for a Codex adapter over the Codex Python SDK / `codex app-server`. Its
-truthful ceiling differs: `approvals="escalations_only"` (only `commandExecution` and
-`fileChange` approval requests that the Codex sandbox escalates can be answered, and only through
-app-server), `action_events=True` (command and file-change items with exit codes and diffs), so a
-session is labelled `escalations_only` / `per_action` at best. Guidance is `turn/steer`,
-interrupt `turn/interrupt`, resume the thread id; usage is tokens only (cost `unknown`). The
-environment is confined with a dedicated `CODEX_HOME` and `shell_environment_policy` set to
-`none`.
+Implemented through the [official Python SDK](https://learn.chatgpt.com/docs/codex-sdk), pinned
+at `openai-codex==0.173.0`, including its matching bundled Codex CLI. The adapter uses the SDK's
+`CodexClient` app-server transport: `initialize`, `account_read`, `thread_start` / `thread_resume`,
+`turn_start`, `next_turn_notification`, `turn_steer`, `turn_interrupt`, and `close`.
+The [app-server protocol](https://learn.chatgpt.com/docs/app-server), the
+[0.173.0 app-server source documentation](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server/README.md),
+and that CLI's offline `app-server generate-json-schema --experimental` define the wire fields.
+Experimental dynamic host tools are passed as protocol dictionaries: their fields are not all
+exported by the SDK's generated Python parameter classes. This exact version is deliberate;
+another SDK or runtime version is refused before a turn starts. The adapter currently requires
+POSIX, like the descriptor-based workspace runner. A different Windows CLI, including an editor's
+bundled alpha, is not selected or treated as compatible.
+
+Install `slimx-agent[codex]` only where this adapter is wanted; the default install contains no
+Codex SDK or CLI. `tests/test_codex_adapter.py` uses SDK-typed scripted doubles, never a provider,
+credential or running harness. Those tests are automated evidence, **not operational verification**
+of login, model availability, subscription entitlement or the CLI's actual sandbox.
+
+```python
+from slimx_agent.adapters.codex import CodexAgent
+
+agent = CodexAgent(
+    codex_home="/operator/prepared-codex-home",
+    state_dir="/operator/private-delegation-bindings",
+)
+# Pass agent to the existing start_delegation / run_delegation entry point.
+```
+
+The operator prepares both directories, owned by the process user and mode `0700`, outside the
+workspace and without symbolic-link ancestors. `codex_home` is an explicit, same-platform,
+previously logged-in Codex home. Codex itself handles authentication; the adapter never reads,
+exports or copies `auth.json`, keyring data or tokens, and never starts login. The default
+`auth_mode="chatgpt"` requires the SDK to report a ChatGPT account; `auth_mode="apiKey"` requires
+an API-key account already configured there. An existing login can be reused only if that home
+meets this profile and the pinned CLI can use it. A Windows login is not copied into WSL, and
+availability of a ChatGPT account alone does not establish this prerequisite. The mandate must
+name `chatgpt.com` (or `api.openai.com` for API-key mode) as a destination before the SDK starts.
+Those are generation destinations, not a complete authentication-service network allowlist.
+
+A prepared home has no `AGENTS.md`, override instructions, rules, hooks, skills or plugins. Its
+bounded `config.toml` may contain only `projects`, `notice`, `tui`, `history`, `model`, and
+`model_reasoning_effort`; custom providers, MCP servers and runtime configuration are refused.
+Workspace ancestry must contain no `.codex/config.toml`. This is a declared operator prerequisite,
+not an attestation of machine-wide or managed Codex policy. The operator owns that policy and must
+keep the profile stable during a session. An advisory lock excludes simultaneous sessions from
+this adapter in the same home; it does not lock out other Codex clients.
+
+The SDK starts its own bundled CLI through a private `env -i` launcher. Only the runner's allowed
+environment and the adapter's selected `CODEX_HOME`, temporary `HOME` and `TMPDIR` reach it. No
+credential values are written into the launcher. Provider, proxy and Codex override environment
+variables are refused. Shell environment inheritance is `none`, with only the runner's allowlist
+set explicitly. Thread configuration requests `workspace-write`, no sandbox network, no extra
+writable temporary roots, `approvalPolicy="on-request"`, and `approvalsReviewer="user"`; widened
+returned settings are refused before generation. Project instructions, bundled skills, subagents,
+apps, plugins, hooks, web search, analytics and telemetry exporters are disabled. The host still
+owns filesystem/network isolation and process/resource limits. In particular, a private directory
+and scrubbed environment do **not** make the harness's credential files, parent process environment
+or other same-user files inaccessible to its commands. This adapter does not provide Claude's
+credential scrub or descendant-process reaper; SDK `close()` is not proof every descendant stopped.
+
+Capabilities and evidence:
+
+- Control is `escalations_only`, never per-action. An explicit SDK approval handler routes command
+  and file-change escalations through `decide`; the SDK's default automatic approval is never used.
+  Commands need a visible working directory. File changes need previously observed patch paths,
+  including both paths of a move; absent or raced metadata is refused. Extra permission/network
+  requests, session-wide write grants, unknown host interactions and foreign thread/turn requests
+  fail closed. Replies are single-action `accept` / `decline`, never session or rule amendments.
+  Changed-input approval is unsupported. Actions the Codex sandbox allows without asking remain
+  beyond this pre-execution policy; the runner judges their final workspace delta.
+- Offered host capabilities become experimental dynamic tools. Exact arguments pass through
+  `decide` and the runner's one-use `invoke` admission before the host handler runs. A repeated
+  call ID is refused. No MCP bridge or second provider path is introduced in the host.
+- Command, file-change and other action items produce bounded contract events, including command
+  exit codes. Unknown action items/events and broken transport downgrade observation to
+  `final_only`. Final text, structured JSON (checked against the requested schema), usage, model,
+  thread identity and runner-computed workspace delta remain inspectable through the normal
+  result and event records. At most 4,096 observed item identities and 4,096 host-call identities are tracked; oversized
+  evidence fails the session. The official SDK's raw frames and queues have their own buffering;
+  the bounded exported contract is not a process memory limit.
+- Guidance uses `turn/steer`; interruption uses `turn/interrupt`, and close uses SDK shutdown.
+  A control thread prevents a synchronous SDK approval callback from waiting for the same SDK
+  reader to answer its own RPC. Guidance accepted into that queue can later produce an explicit
+  undelivered event if the turn is not ready or the RPC fails. Cancellation before generation
+  does not start a turn. Already admitted host handlers still drain under the runner's contract.
+- Resume uses an opaque token referring to a bounded private record, not a raw thread ID. The
+  record binds the thread to the workspace path, device/inode, host workspace identity, mandate,
+  offered capability schemas/levels and selected Codex home. Changed scope refuses resume. The
+  Codex home retains the SDK's ordinary conversation history; it is sensitive operator state,
+  outside the bounded redacted result projection. The adapter's record contains no transcript
+  or credential. Do not separately modify/resume that thread through another Codex client.
+- Thread token totals are reported cumulatively by Codex. Resume subtracts the prior recorded
+  total; absent or decreasing baselines leave usage unknown. Cost is unknown. A session submits
+  one Codex turn, but that turn may contain many actions. Token/action limits can stop only after
+  observation; a cost ceiling cannot be enforced. The result names unenforced budgets.
+
+[`examples/delegate_codex.py`](../examples/delegate_codex.py) shows an explicit opt-in launch
+against an operator-prepared disposable workspace and home. It is not run by the test gate, and
+this change includes no live/provider smoke. Host adoption and its governed launch boundary remain
+owned by the consuming host.
 
 ## What the contract does not do
 

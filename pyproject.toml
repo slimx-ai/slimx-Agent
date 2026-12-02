@@ -38,6 +38,9 @@ slimx = [
 claude = [
     "claude-agent-sdk>=0.2.189,<0.3",
 ]
+# Optional official Codex SDK, including its matching app-server CLI. No core SDK import.
+codex = ["openai-codex==0.173.0"]
+
 # The lint and type checkers are pinned exactly so the CI gate is deterministic: their default
 # rule sets and inference change between releases. Bump them deliberately, in their own change.
 dev = [
@@ -85,10 +88,10 @@ strict = true
 warn_unreachable = true
 files = ["slimx_agent", "scripts", "examples"]
 
-# The Claude Agent SDK is installed only in the adapter's CI job (extra claude-test), where mypy
-# checks the adapter against the SDK's real types. Elsewhere its names are unknown, not errors.
+# Each official SDK is installed only in its adapter job, where mypy checks its real types.
+# Elsewhere optional SDK names are unknown, not errors.
 [[tool.mypy.overrides]]
-module = ["claude_agent_sdk", "claude_agent_sdk.*"]
+module = ["claude_agent_sdk", "claude_agent_sdk.*", "openai_codex", "openai_codex.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]

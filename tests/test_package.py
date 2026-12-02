@@ -293,6 +293,7 @@ CORE_MODULES = (
         ("planning", {"pydantic"}),
         ("service", {"fastapi", "pydantic"}),
         ("adapters.claude_code", {"claude_agent_sdk"}),
+        ("adapters.codex", {"openai_codex"}),
     ],
 )
 def test_module_level_imports_stay_within_their_dependency_tier(module_name, third_party):
@@ -608,3 +609,11 @@ def test_web_fetch_and_compose_report_vocabulary():
     assert "web_fetch" in policies.PREAPPROVABLE_STEP_TYPES
     assert policies.required_grant("web_fetch") == "web_search"
     assert policies.required_grant("compose_report") is None
+
+
+def test_codex_import_requires_its_optional_extra(monkeypatch):
+    monkeypatch.setitem(sys.modules, "openai_codex", None)
+    monkeypatch.delitem(sys.modules, "slimx_agent.adapters.codex", raising=False)
+    with pytest.raises(ImportError, match=r"slimx-agent\[codex\]"):
+        importlib.import_module("slimx_agent.adapters.codex")
+    importlib.import_module("slimx_agent.delegation")

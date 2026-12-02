@@ -11,7 +11,8 @@ Rules for coding agents and contributors working in this repository.
     at module level.
   - `planning` may add `pydantic`.
   - `service` may add the `service` extra.
-  - `adapters.claude_code` may add the `claude` extra (`claude-agent-sdk`). An adapter keeps
+  - `adapters.claude_code` may add the `claude` extra (`claude-agent-sdk`); `adapters.codex` may
+    add the `codex` extra (`openai-codex`, including its official bundled CLI). An adapter keeps
     its provider's authentication and session state to itself, and no core module imports
     `slimx_agent.adapters`.
 
@@ -77,8 +78,8 @@ Rules for coding agents and contributors working in this repository.
   accident, not a proof: it rejects direct imports of the modules that start processes
   (aliased, or imported by a literal name) and direct uses of the `os` functions that do. The
   example host runner lives in `examples/` and never ships in the wheel.
-  An external-agent adapter (an optional extra, today `adapters.claude_code`) is not a runner: it
-  runs no command line an agent or a model chose. It starts that agent's own harness through the
+  An external-agent adapter (an optional extra, `adapters.claude_code` or `adapters.codex`) is not
+  a runner: it runs no command line an agent or a model chose. It starts that agent's own harness through the
   agent's official SDK, and may signal processes of the harness it started (to end what a session
   left running; finding them may read `/proc` for every process of the user, which it keeps in
   memory and never logs). The environment the host gives the harness bounds what the harness
@@ -119,6 +120,13 @@ Rules for coding agents and contributors working in this repository.
   python scripts/check_coverage.py coverage.json --extra claude
   python scripts/verify_distribution.py --extra claude
   ```
+
+  The Codex adapter has the same separate gate (`codex-adapter` CI job): install
+  `.[dev,service,codex]`, run strict `mypy`, run `tests/test_codex_adapter.py` and
+  `tests/test_package.py` with coverage, then use `--extra codex` for both coverage and distribution
+  checks. The SDK and bundled runtime are pinned exactly; no credential or running harness is
+  needed. Its control ceiling is escalation-only, and a prepared Codex home is an explicit
+  operator prerequisite, not proof of runtime isolation.
 
 - Tests stay offline and deterministic: no provider, database, host service, credentials, or
   GPU.
