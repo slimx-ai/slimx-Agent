@@ -66,12 +66,16 @@ def test_the_model_call_budget_is_a_budget_pause_counted_over_the_run(ws, tmp_pa
         started_by="test resume",
     )
     assert done.status == "completed"
-    revised = _events(state, contracts.MANDATE_REVISED)
+    # Budgets are outside the mandate digest: a budget revision with its old and new values,
+    # never a mandate revision with equal digests.
+    assert _events(state, contracts.MANDATE_REVISED) == []
+    revised = _events(state, contracts.BUDGET_REVISED)
     assert revised[-1]["changes"] == ["max_model_calls 2 -> 5"]
-    assert (
-        revised[-1]["old_digest"] == revised[-1]["new_digest"]
-        and revised[-1]["by"] == "test resume"
+    assert (revised[-1]["old"], revised[-1]["new"]) == (
+        {"max_model_calls": 2},
+        {"max_model_calls": 5},
     )
+    assert revised[-1]["by"] == "test resume"
     assert [e["by"] for e in _events(state, contracts.RUN_RESUMED)] == [
         "run_objective",
         "test resume",
@@ -203,14 +207,16 @@ def test_member_commands_wait_for_no_run_and_work_from_the_cli(ws, tmp_path):
 
 
 def test_what_a_small_model_wrote_is_understood_without_loosening_the_parser():
-    # Live run 5 (a 7B model): a single action written as itself, in a fence, on the native path.
-    text = (
-        'I will read it.\n```json\n{"name": "read_file", "arguments": {"path": "README.md"}}\n```'
-    )
-    parsed = parse_reply(MODE_ACTIONS, ModelReply(text))
-    assert [(c.name, dict(c.arguments)) for c in parsed.calls] == [
-        ("read_file", {"path": "README.md"})
-    ]
+    # A small model: a single action written as itself, in a fence, on the native path.
+    text = '```json\n{"name": "read_file", "arguments": {"path": "README.md"}}\n```\n'
+    for reply in (text, text.strip().removeprefix("```json").removesuffix("```")):
+        parsed = parse_reply(MODE_ACTIONS, ModelReply(reply))
+        assert [(c.name, dict(c.arguments)) for c in parsed.calls] == [
+            ("read_file", {"path": "README.md"})
+        ]
+    # The same block inside prose may be a quotation: not a call.
+    with pytest.raises(ValueError, match="no action was called"):
+        parse_reply(MODE_ACTIONS, ModelReply("I will read it.\n" + text))
     # An empty "finish" beside actions means "not now".
     body = '{"rationale": "r", "actions": [{"name": "list_files", "arguments": {}}], "finish": ""}'
     assert [c.name for c in parse_reply(MODE_JSON, ModelReply(body)).calls] == ["list_files"]

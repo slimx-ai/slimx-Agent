@@ -58,7 +58,9 @@ def test_files_read_stay_in_context_and_an_unchanged_re_read_says_so(pkg):
     assert "ALPHA" not in working and "BETA = 2" in working
 
 
-def test_a_resumed_run_rebuilds_its_working_set_from_the_observation_store(pkg, tmp_path):
+def test_a_resumed_run_starts_with_an_empty_working_set(pkg, tmp_path):
+    # Files can change between drives (outside the run), so nothing read in an earlier drive is
+    # shown as current: the model reads again.
     from slimx_agent.model import ModelRefused
 
     state = tmp_path / "state"
@@ -66,7 +68,7 @@ def test_a_resumed_run_rebuilds_its_working_set_from_the_observation_store(pkg, 
     run_objective(OBJECTIVE, workspace=pkg, model=first, state_dir=state)
     resumed = ScriptedModel([finish("actions")], MODES["actions"])
     run_objective(OBJECTIVE, workspace=pkg, model=resumed, state_dir=state, resume=True)
-    assert "ALPHA = 1" in _user(resumed.requests[0])  # from the store, not a new read
+    assert "## Files you have read" not in _user(resumed.requests[0])
 
 
 def test_a_verified_deferred_finish_completes_without_another_model_call(pkg, tmp_path):

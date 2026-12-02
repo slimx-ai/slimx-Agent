@@ -187,10 +187,41 @@ def test_a_workspace_root_must_be_an_existing_directory(tmp_path):
         Workspace(tmp_path / "file")
 
 
+@pytest.fixture
+def case_folding(monkeypatch):
+    """Make directory lookups behave like a case-insensitive, normalizing filesystem: a name
+    resolves to the entry it folds to (what macOS and Windows volumes do)."""
+    import unicodedata
+
+    real = os.stat
+
+    def fold(name: str) -> str:
+        return unicodedata.normalize("NFC", name).casefold()
+
+    def folding_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        parent = kwargs.get("dir_fd")
+        if parent is not None and isinstance(path, str) and path not in os.listdir(parent):
+            twin = next((n for n in os.listdir(parent) if fold(n) == fold(path)), None)
+            if twin is not None:
+                return real(twin, *args, **kwargs)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", folding_stat)
+
+
+def test_names_that_differ_only_by_case_are_legitimate_where_the_filesystem_keeps_them_apart(ws):
+    (ws / "makefile").write_text("old\n")
+    pack, _ = _workspace_pack(ws)
+    assert _call(pack, "write_file", path="Makefile", content="new\n")["created"] is True
+    assert (ws / "makefile").read_text() == "old\n" and (ws / "Makefile").read_text() == "new\n"
+
+
 @pytest.mark.parametrize("path", [".GIT/hooks/pre-commit", ".Git/config", "SRC/app.py"])
-def test_a_spelling_that_differs_only_by_case_from_an_existing_entry_is_refused(ws, path):
+def test_a_spelling_that_differs_only_by_case_from_an_existing_entry_is_refused(
+    ws, path, case_folding
+):
     # On a case-insensitive filesystem ".GIT" IS ".git", so the mandate's view (which matched
-    # the spelling it was given) and the file written would differ. Refused everywhere.
+    # the spelling it was given) and the file written would differ.
     pack, _ = _workspace_pack(ws)
     with pytest.raises(WorkspaceError, match="differs only by case or Unicode normalization"):
         _call(pack, "write_file", path=path, content="evil")
@@ -199,7 +230,7 @@ def test_a_spelling_that_differs_only_by_case_from_an_existing_entry_is_refused(
     assert sorted(p.name for p in ws.iterdir()) == [".git", "README.md", "src"]
 
 
-def test_a_spelling_that_differs_only_by_unicode_normalization_is_refused(ws):
+def test_a_spelling_that_differs_only_by_unicode_normalization_is_refused(ws, case_folding):
     composed = "café.txt"
     (ws / composed).write_text("menu", encoding="utf-8")
     decomposed = "café.txt"

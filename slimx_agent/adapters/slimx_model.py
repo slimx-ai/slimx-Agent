@@ -7,9 +7,14 @@ become the port's: native action calls and JSON mode. Actions are offered as too
 library never runs (``tool_runtime="none"``): the engine alone dispatches them, under the
 mandate.
 
-Transport retries are the ``slimx`` client's own, bounded by ``retries``; the strategy adds none.
-``max_calls`` caps the calls this port makes: past it the port raises
-:class:`~slimx_agent.model.ModelRefused`, which pauses the run cleanly.
+Transport retries are off by default (``retries=0``): one call through this port is one request
+to the provider, so the run's model-call budget and its journal match the provider's log. A host
+that turns them on (``retries``) accepts that one recorded call may be several requests. The
+strategy adds none. ``timeout`` is the ``slimx`` client's own and may bound each read rather
+than the whole reply; the reference host adds a hard total deadline per call
+(:class:`~slimx_agent.reference.state.DeadlineModel`). ``max_calls`` caps the calls this port
+makes: past it the port raises :class:`~slimx_agent.model.ModelRefused`, which pauses the run
+cleanly.
 """
 
 from __future__ import annotations
@@ -101,7 +106,7 @@ class SlimxModel:
         temperature: float | None = None,
         max_calls: int | None = None,
         timeout: float = 120.0,
-        retries: int = 2,
+        retries: int = 0,
     ) -> SlimxModel:
         """A port for ``model`` at ``provider``; ``slimx`` reads the provider's credential
         variable. The provider's capabilities are read without a network call."""

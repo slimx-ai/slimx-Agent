@@ -299,14 +299,15 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   each budget has used. `slimx-agent pending | approve STEP | deny STEP --reason | revise`
   answer a parked action or change the mandate between drives, under the state lock; an
   approval is bound to the digests the action was asked under. Resumes are journaled as
-  `agent.run.resumed` (who started the drive) and every mandate or model-call-budget change as
-  `agent.mandate.revised` (old and new digests, what changed, by whom).
+  `agent.run.resumed` (who started the drive) and every mandate change as
+  `agent.mandate.revised` (old and new digests, what changed, by whom); budget changes as
+  `agent.budget.revised` (below).
 - **`command_allowed`** matches a line that is exactly the shell-quoted form of an argv
   (`shlex.join`, every special character inside single quotes) by its tokens, so an allowed
   prefix covers `python -m inventory.report --currency 'kr '`; any other line with shell syntax
   still needs `*`.
 - **Small local models.** A reply that writes one action as `{"name": ..., "arguments": ...}`
-  (on the native path in text, or in the JSON or fenced format) is understood, an empty
+  (on the native path only as the whole reply, or in the JSON or fenced format) is understood, an empty
   `"finish"` or `"ask"` beside actions means "not now", and the transcript echoes the model's
   read calls in its own output format instead of a `Called: ...` line it then imitated.
 - **Reference runner limits.** The command line makes itself non-dumpable
@@ -314,9 +315,14 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   cannot read its environment through `/proc/$PPID/environ`. Command output is read as it
   streams (head and tail kept in memory, never a file) and the process group is killed past
   `MAX_STREAMED_OUTPUT_BYTES` (`output_overflow`). The finish check is the host's own exact
-  `finish_check` action, no longer an allowed command prefix that other commands could extend;
-  `run_command` is withheld while the mandate allows no command. Documented, not closed: a
-  `setsid` child outlives the kill; a check runs tests the agent may have written.
+  `finish_check` action, never an allowed command prefix that other commands could extend (the
+  agent may run exactly the check line; see below); `run_command` is withheld while the mandate
+  allows no command. Documented, not closed: a `setsid` child outlives the kill; a check runs
+  tests the agent may have written; the provider key stays readable from a launching
+  ancestor's environment and `/proc/<parent>/cmdline` shows the state directory (being
+  non-dumpable covers the CLI process only); an allowed prefix admits any options after it;
+  mount points inside the workspace are crossed; a directory above a walk that is renamed
+  during it carries the operation along.
 - **Default protections** (any letter case): `.git`, `.githooks`, `.husky`, `.envrc`, `.env*`,
   `.vscode`, `.idea`, `.github/workflows`, `.gitlab-ci.yml`. Tests are not protected by default.
 - **Prompt fencing.** Observation blocks carry a random tag per decision on their opening and
@@ -327,6 +333,56 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   are never replay-safe (an unknown outcome pauses, it is never retried), and a mandate's `*`
   (any command in an attested isolated runner) is refused with such a runner. The CLI strips
   control characters from everything model- or observation-derived it prints.
+- **Text the engine never trips on.** An undecodable file name (a lone surrogate in Python) is
+  listed escaped and marked, and reading or writing it is refused cleanly; observation text is
+  stored with lone surrogates escaped; content and workspace digests hash bytes
+  (`surrogatepass`, `os.fsencode`), so digests of valid UTF-8 names are unchanged. No host- or
+  strategy-supplied text makes the engine's bookkeeping raise out of `execute_run` or leave a
+  run `running` (tested with a lone surrogate in observation text, a step title, a rationale
+  and a finish summary, over the in-memory and JSON-lines stores).
+- **A working set that never shows stale content.** `DecisionContext.first_of_drive` (also on
+  the HTTP wire) tells the strategy a drive began; the strategy drops its working set then,
+  after any command on a runner without isolation, and whenever a command's change list is
+  unknown or cut: `run_command` and `finish_check` refs carry `workspace_changed: "listed"`
+  (with `changed_count` / `deleted_count`) or `"unknown"`. The derived progress signature adds
+  an epoch per settled step that a non-read settled after, or a pause or ask, so a re-read
+  after a drop counts as progress, not a repeat.
+- **Unknown outcomes a member can settle.** `slimx-agent pending` lists an action left
+  `running`; `slimx-agent resolve STEP --happened | --did-not-happen` settles it (completed or
+  failed, with a step event), recorded as **`agent.outcome.resolved`** with who decided. A
+  replay-safe L0 read left unknown is retried once per drive (it runs again on every resume);
+  other replay-safe actions keep the once-per-action rule. Ctrl-C while a command runs ends
+  the command's process group, settles its step as failed (`CommandInterrupted`) and stops the
+  drive once that is recorded (the host's `check_lease`); the CLI exits 3.
+- **One way to change a mandate.** `slimx-agent run --resume` refuses `--scope`, `--protect`,
+  `--allow-command`, every budget flag and a different `--check`, naming `revise`; it keeps the
+  stored grants (no command grant is added or dropped by `--unisolated-host-commands`). Budget
+  changes are recorded as **`agent.budget.revised`** with old and new values (budgets are
+  outside the mandate digest); `agent.mandate.revised` is for authority changes only.
+  `EVENT_TYPES` has 37 entries.
+- **Exact allowed commands.** An allowed-command entry starting with `=` (`exact_command`)
+  admits exactly that command line, nothing appended. The reference mandate allows the finish
+  check that way, so the agent can run what will verify its finish; `approve STEP
+  --allow-always` adds a parked command's exact line, recorded as a member's mandate revision.
+  `run --help` and the README agree that `*` is refused by the unisolated runner.
+- **Model calls with a deadline.** The reference host gives every call a hard total deadline
+  (`DeadlineModel`: `call_seconds`, default 300, or what remains of the wall budget when less);
+  past it the run pauses resumably naming the timeout, the call counts (`usage.json`
+  `abandoned`), and the request is abandoned, not cancelled. `RecordingModel` records every
+  attempt, refusals included. The `[slimx]` adapter no longer asks the client for transport
+  retries (`retries=0`), so one port call is one provider request.
+- **Budgets that hold.** A missing `usage.json` while the journal shows decisions stops a run
+  under any model budget. A token budget needs both input and output counts; a call whose
+  estimated input alone would exceed what remains is not made; the call that crosses a budget
+  completes.
+- **Smaller fixes.** New files are `0o666 & ~umask`; a replace keeps the permission bits, never
+  setuid, setgid or sticky. Terminal output escapes format characters (bidirectional overrides
+  and isolates, zero-width characters, direction marks) and lone surrogates. `search_files`
+  walks once with directory handles, reading only the files its glob selects. Without a native
+  call, a reply is used only when it is exactly one JSON object or one fenced block (a block
+  quoted inside prose is not a call). The exact-name rule refuses a spelling only when the
+  filesystem resolves it to another existing entry. `run_objective(announce=)` gives the
+  mandate summary the decider gets, one line per action, and the CLI prints it.
 
 ### Changed
 
@@ -350,7 +406,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 
 ### Host migration (plan mode only, no behavior change)
 
-- Re-pin. `ALLOWED_STEP_TYPES` is unchanged; `EVENT_TYPES` has 35 entries; `APPROVAL_POLICIES`
+- Re-pin. `ALLOWED_STEP_TYPES` is unchanged; `EVENT_TYPES` has 37 entries; `APPROVAL_POLICIES`
   has `every_action` (refuse it at the host route until the product offers it).
 - `run_command` is objective-only: plans, `validate_plan` and `repair_plan_data` treat it exactly
   as 0.21.0 did (not a step type), and a plan step of that type fails as unsupported even when a

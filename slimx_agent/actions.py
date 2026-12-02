@@ -779,6 +779,14 @@ def _quoted_argv(command: str) -> list[str] | None:
     return tokens if tokens and shlex.join(tokens) == command else None
 
 
+EXACT_COMMAND: Final = "="
+
+
+def exact_command(argv: Sequence[str]) -> str:
+    """The allowed-command entry that admits exactly ``argv`` and nothing appended to it."""
+    return EXACT_COMMAND + shlex.join(argv)
+
+
 def command_allowed(command: str, allowed: Sequence[str]) -> bool:
     """Whether one claimed command line is inside the allowed command prefixes.
 
@@ -787,7 +795,8 @@ def command_allowed(command: str, allowed: Sequence[str]) -> bool:
     entry; a line with shell syntax (``;``, ``&&``, pipes, substitutions, quotes, globs …) is a
     shell program and only ``"*"`` admits it, because it can chain anything after a prefix —
     except a line that is exactly the shell-quoted form of an argv (``shlex.join``, so every
-    special character sits inside single quotes), which is matched by its tokens.
+    special character sits inside single quotes), which is matched by its tokens. An entry that
+    starts with ``=`` (:func:`exact_command`) admits exactly its tokens, with nothing appended.
     """
     if "*" in allowed:
         return True
@@ -804,11 +813,12 @@ def command_allowed(command: str, allowed: Sequence[str]) -> bool:
     else:
         tokens = command.split()
     for entry in allowed:
+        exact = entry.startswith(EXACT_COMMAND)
         try:
-            prefix = shlex.split(entry)
+            words = shlex.split(entry[len(EXACT_COMMAND) :] if exact else entry)
         except ValueError:
             continue
-        if prefix and tokens[: len(prefix)] == prefix:
+        if words and (tokens == words if exact else tokens[: len(words)] == words):
             return True
     return False
 

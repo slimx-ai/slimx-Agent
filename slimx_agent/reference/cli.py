@@ -21,13 +21,15 @@ import os
 import re
 import shlex
 import sys
+import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
 from slimx_agent.capabilities.command import UnisolatedLocalRunner, make_process_undumpable
-from slimx_agent.mandate import Budgets, Mandate, describe_mandate
+from slimx_agent.mandate import Budgets, Mandate
 from slimx_agent.model import ModelPort
+from slimx_agent.objective import LeaseLost
 from slimx_agent.reference.run import (
     COMMAND_GRANT,
     DEFAULT_PROTECTED,
@@ -97,8 +99,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-command",
         action="append",
         metavar="PREFIX",
-        help="a command prefix that runs without asking (repeatable; '*' allows any command "
-        "line); needs --unisolated-host-commands",
+        help="a command prefix that runs without asking, with any arguments after it (repeatable; "
+        "'=' before it allows that exact command line only); needs --unisolated-host-commands. "
+        "'*' (any command) is refused here: it needs an attested isolated runner",
     )
     run.add_argument(
         "--check",
@@ -136,16 +139,28 @@ def build_parser() -> argparse.ArgumentParser:
         ("pending", "list the actions waiting for a member, and why"),
         ("approve", "approve a waiting action (bound to the exact action and mandate)"),
         ("deny", "decline a waiting action; the run sees your reason"),
+        ("resolve", "say whether an action whose outcome is unknown happened"),
         ("revise", "change the stored mandate (recorded); the next resume works under it"),
     ):
         member = commands.add_parser(name, help=text)
         member.add_argument("--workspace", help="the run's workspace (finds the default state dir)")
         member.add_argument("--state-dir", help="the run's state directory")
         member.add_argument("--json", action="store_true", help="print JSON")
-        if name in ("approve", "deny"):
+        if name in ("approve", "deny", "resolve"):
             member.add_argument("step", help="the step id `slimx-agent pending` shows")
+        if name == "approve":
+            member.add_argument(
+                "--allow-always",
+                action="store_true",
+                help="for a command: also allow exactly this command line from now on (a "
+                "recorded mandate revision)",
+            )
         if name == "deny":
             member.add_argument("--reason", default="", help="why, for the run")
+        if name == "resolve":
+            said = member.add_mutually_exclusive_group(required=True)
+            said.add_argument("--happened", action="store_true", help="it took effect")
+            said.add_argument("--did-not-happen", action="store_true", help="it did not")
         if name == "revise":
             for flag, meta, about in (
                 ("--protect", "GLOB", "add a protected path"),
@@ -196,37 +211,50 @@ def _budgets(args: argparse.Namespace, base: Budgets) -> Budgets:
     return dataclasses.replace(base, **changes)
 
 
-def _mandate(args: argparse.Namespace, objective: str, config: dict[str, Any] | None) -> Mandate:
-    """The mandate from the flags; on resume, the stored one with the flags given now applied
-    (a member's revision). Commands are granted only for this invocation's flag."""
-    stored = config.get("mandate") if config else None
-    check: list[str] | None = shlex.split(args.check) if args.check else None
-    if check is None and config and config.get("check"):
-        check = [str(part) for part in config["check"]]
-    commands = bool(args.unisolated_host_commands)
-    if stored is None:
-        return reference_mandate(
-            objective,
-            scope=args.scope or ("**",),
-            protected=(*DEFAULT_PROTECTED, *(args.protect or ())),
-            run_commands=commands,
-            allowed_commands=args.allow_command or (),
-            check=check,
-            budgets=_budgets(args, Budgets(max_decisions=40)),
+def _mandate(args: argparse.Namespace, objective: str) -> Mandate:
+    """A new run's mandate, from the flags."""
+    return reference_mandate(
+        objective,
+        scope=args.scope or ("**",),
+        protected=(*DEFAULT_PROTECTED, *(args.protect or ())),
+        run_commands=bool(args.unisolated_host_commands),
+        allowed_commands=args.allow_command or (),
+        check=shlex.split(args.check) if args.check else None,
+        budgets=_budgets(args, Budgets(max_decisions=40)),
+    )
+
+
+# The flags that set a run's mandate or budgets: given with --resume, each would change the
+# stored mandate, which only `revise` does (one recorded way to change it).
+MANDATE_FLAGS = (
+    ("scope", "--scope"),
+    ("protect", "--protect"),
+    ("allow_command", "--allow-command"),
+    ("max_actions", "--max-actions"),
+    ("max_decisions", "--max-decisions"),
+    ("max_seconds", "--max-seconds"),
+    ("max_tokens", "--max-tokens"),
+    ("max_model_calls", "--max-model-calls"),
+)
+
+
+def _refuse_mandate_flags(args: argparse.Namespace, stored: dict[str, Any]) -> None:
+    """A resume continues the run under the mandate it has: a flag that would narrow or widen it
+    is refused, naming `revise`, never applied silently."""
+    given = [flag for name, flag in MANDATE_FLAGS if getattr(args, name) is not None]
+    if given:
+        raise UsageError(
+            f"{', '.join(given)} would change the run's stored mandate; a resume never does. "
+            "Change it with `slimx-agent revise` (recorded in the journal), then resume"
         )
-    base = Mandate.from_wire(stored)
-    scope = base.scope
-    allowed = list(args.allow_command or scope.allowed_commands)
-    scope = dataclasses.replace(
-        scope,
-        file_globs=tuple(args.scope) if args.scope else scope.file_globs,
-        protected_paths=tuple(dict.fromkeys([*scope.protected_paths, *(args.protect or ())])),
-        allowed_commands=tuple(dict.fromkeys(allowed)),
-    )
-    grants = set(base.grants) - {COMMAND_GRANT} | ({COMMAND_GRANT} if commands else set())
-    return dataclasses.replace(
-        base, scope=scope, grants=frozenset(grants), budgets=_budgets(args, base.budgets)
-    )
+    if args.check and list(shlex.split(args.check)) != list(stored.get("check") or []):
+        raise UsageError("--check differs from this run's finish check, which is set at its start")
+    grants = (stored.get("mandate") or {}).get("grants") or []
+    if args.unisolated_host_commands and COMMAND_GRANT not in grants:
+        raise UsageError(
+            "this run was started without commands, so its mandate grants none; "
+            "--unisolated-host-commands cannot add them to it (start a new run)"
+        )
 
 
 def _objective(args: argparse.Namespace, stored: dict[str, Any] | None) -> str:
@@ -254,7 +282,11 @@ def _report(outcome: RunOutcome, args: argparse.Namespace, out: TextIO) -> None:
         lines.append("What happened (from the run's records):")
         lines.extend(f"  - {line}" for line in outcome.evidence)
     if outcome.status == "completed" and outcome.summary:
-        lines.append(f"The model's summary (its own words, not checked): {outcome.summary}")
+        # The model's own account can misstate details; the records above are what happened.
+        lines.append(
+            "The model's claim (its own summary, not checked against the records above): "
+            + outcome.summary
+        )
     if outcome.reason_code:
         lines.append(f"Paused ({outcome.reason_code}): {outcome.reason}")
         if outcome.detail:
@@ -283,9 +315,21 @@ def _report(outcome: RunOutcome, args: argparse.Namespace, out: TextIO) -> None:
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f  ]")
 
 
+_ESCAPED_CATEGORIES = frozenset({"Cf", "Cs"})
+
+
 def printable(text: str) -> str:
-    """``text`` without control characters other than newline and tab."""
-    return _CONTROL.sub("", text)
+    """``text`` without control characters other than newline and tab, and with every invisible
+    format character (bidirectional overrides and isolates, zero-width characters, direction
+    marks) and every lone surrogate shown as an escape such as ``\\u202e``: the terminal shows
+    what the text holds, never text that it reorders or hides."""
+    text = _CONTROL.sub("", text)
+    if text.isascii():
+        return text
+    return "".join(
+        f"\\u{ord(char):04x}" if unicodedata.category(char) in _ESCAPED_CATEGORIES else char
+        for char in text
+    )
 
 
 def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err: TextIO) -> int:
@@ -296,11 +340,11 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
         )
     if commands and not args.resume and not (args.allow_command or args.check):
         raise UsageError(
-            "--unisolated-host-commands needs at least one --allow-command ('*' allows any "
-            "command) or a --check"
+            "--unisolated-host-commands needs at least one --allow-command or a --check"
         )
     state_dir = Path(args.state_dir) if args.state_dir else default_state_dir(args.workspace)
     stored: dict[str, Any] | None = None
+    mandate: Mandate | None = None
     if args.resume:
         stored = load_config(state_dir)
         if stored.get("check") and not commands:
@@ -308,8 +352,11 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
                 "this run verifies its finish with a command: resume it with "
                 "--unisolated-host-commands"
             )
-    objective = _objective(args, stored)
-    mandate = _mandate(args, objective, stored)
+        _refuse_mandate_flags(args, stored)
+        objective = _objective(args, stored)
+    else:
+        objective = _objective(args, stored)
+        mandate = _mandate(args, objective)
     model = model_factory(args)
     runner = None
     if commands:
@@ -317,11 +364,14 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
         # (the provider key) through /proc/$PPID/environ.
         make_process_undumpable()
         runner = UnisolatedLocalRunner(unisolated_host_commands=True)
-    # The reference host meters usage and stops a run whose model does not report what a usage
-    # budget needs, so both usage budgets hold here.
-    err.write("Mandate:\n" + describe_mandate(mandate, enforced_budgets=("tokens", "cost")) + "\n")
-    if commands:
-        err.write("Commands run on this machine, as this user, with no isolation.\n")
+
+    def announce(summary: str) -> None:
+        # The mandate as the run applies it, one line per action it can propose (the same text
+        # the decider is given).
+        err.write("Mandate:\n" + printable(summary) + "\n")
+        if commands:
+            err.write("Commands run on this machine, as this user, with no isolation.\n")
+
     try:
         outcome = run_objective(
             objective,
@@ -335,6 +385,7 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
             record_prompts=args.record_prompts,
             max_model_calls=args.max_model_calls,
             started_by="slimx-agent run --resume" if args.resume else "slimx-agent run",
+            announce=announce,
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from None
@@ -379,15 +430,35 @@ def _member(args: argparse.Namespace, out: TextIO) -> int:
         if args.command == "pending":
             items = member.pending(state_dir)
         elif args.command == "approve":
-            items = [member.approve(state_dir, args.step)]
+            items = [member.approve(state_dir, args.step, allow_always=args.allow_always)]
+        elif args.command == "resolve":
+            items = [member.resolve(state_dir, args.step, happened=args.happened)]
         else:
             items = [member.deny(state_dir, args.step, reason=args.reason)]
-        verb = {"pending": "waiting", "approve": "approved", "deny": "declined"}[args.command]
-        lines = [
-            f"{verb}: {item.step_id} {item.type} {item.arguments} ({item.reason_code}: "
-            f"{item.reason})"
-            for item in items
-        ] or ["nothing is waiting for a member"]
+        verb = {
+            "pending": "waiting",
+            "approve": "approved",
+            "deny": "declined",
+            "resolve": "resolved",
+        }[args.command]
+        lines = []
+        for item in items:
+            lines.append(
+                f"{verb}: {item.step_id} {item.type} {item.arguments} ({item.reason_code}: "
+                f"{item.reason})"
+            )
+            if args.command == "pending" and item.reason_code == member.REASON_OUTCOME_UNKNOWN:
+                lines.append(
+                    f"  settle it: slimx-agent resolve {item.step_id} --happened | --did-not-happen"
+                )
+            elif args.command == "pending" and item.type == "run_command":
+                lines.append(
+                    f"  approve {item.step_id} --allow-always also allows exactly this command "
+                    "line from now on (a recorded mandate revision)"
+                )
+            elif args.command == "approve" and args.allow_always:
+                lines.append("  this exact command line is now allowed (mandate revised)")
+        lines = lines or ["nothing is waiting for a member"]
         payload = [vars(item) for item in items]
     if args.json:
         out.write(json.dumps(payload, indent=2) + "\n")
@@ -421,12 +492,20 @@ def main(
     try:
         if args.command == "guide":
             return _guide(args, out)
-        if args.command in ("pending", "approve", "deny", "revise"):
+        if args.command in ("pending", "approve", "deny", "resolve", "revise"):
             return _member(args, out)
         return _run(args, model_factory or _slimx_model, out, err)
     except (UsageError, ValueError, OSError) as exc:
         err.write(f"slimx-agent: {exc}\n")
         return EXIT_USAGE
+    except (KeyboardInterrupt, LeaseLost):
+        # A command in progress had its process group ended and its step settled; any other
+        # action in progress is left unknown, for `pending` and `resolve`.
+        err.write(
+            "slimx-agent: interrupted. Continue with `slimx-agent run --resume`; "
+            "`slimx-agent pending` lists anything whose outcome is unknown.\n"
+        )
+        return EXIT_RESUMABLE
 
 
 if __name__ == "__main__":  # pragma: no cover - the console script calls main()

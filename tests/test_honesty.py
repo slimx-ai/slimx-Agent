@@ -65,16 +65,17 @@ def test_a_token_budget_is_enforced_from_the_metered_usage(greet):
     model = ScriptedModel(
         [_with_usage(say("actions", READ), 10_000) for _ in range(3)], MODES["actions"]
     )
-    mandate = reference_mandate(OBJECTIVE, budgets=Budgets(max_tokens=10))
+    mandate = reference_mandate(OBJECTIVE, budgets=Budgets(max_tokens=5_000))
     outcome = run_objective(OBJECTIVE, workspace=greet, model=model, mandate=mandate)
     assert (outcome.status, outcome.reason_code) == ("paused", "budget_exhausted")
-    assert "token budget reached (10000/10 tokens)" in outcome.reason
+    # The call that crosses the budget completes (usage is known only after it).
+    assert "token budget reached (10000/5000 tokens)" in outcome.reason
     assert outcome.actions == 1
 
 
 def test_a_model_that_reports_no_usage_cannot_run_under_a_token_budget(greet):
     model = ScriptedModel([say("actions", READ) for _ in range(3)], MODES["actions"])
-    mandate = reference_mandate(OBJECTIVE, budgets=Budgets(max_tokens=1_000))
+    mandate = reference_mandate(OBJECTIVE, budgets=Budgets(max_tokens=100_000))
     outcome = run_objective(OBJECTIVE, workspace=greet, model=model, mandate=mandate)
     assert (outcome.status, outcome.reason_code) == ("paused", "budget_exhausted")
     assert "reported no token usage" in outcome.reason and outcome.actions == 0
@@ -105,22 +106,22 @@ def test_metered_usage_survives_a_resume(greet, tmp_path):
     from slimx_agent.model import ModelRefused
 
     state = tmp_path / "state"
-    mandate = reference_mandate(OBJECTIVE, budgets=Budgets(max_tokens=25))
+    mandate = reference_mandate(OBJECTIVE, budgets=Budgets(max_tokens=25_000))
     first = ScriptedModel(
-        [_with_usage(say("actions", READ), 10), ModelRefused("pause")], MODES["actions"]
+        [_with_usage(say("actions", READ), 10_000), ModelRefused("pause")], MODES["actions"]
     )
     run_objective(OBJECTIVE, workspace=greet, model=first, mandate=mandate, state_dir=state)
-    assert json.loads((state / "usage.json").read_text())["tokens"] == 10
+    assert json.loads((state / "usage.json").read_text())["tokens"] == 10_000
     second = ScriptedModel(
         [
-            _with_usage(say("actions", ("list_files", {})), 10),
-            _with_usage(say("actions", ("list_files", {"depth": 1})), 10),
+            _with_usage(say("actions", ("list_files", {})), 10_000),
+            _with_usage(say("actions", ("list_files", {"depth": 1})), 10_000),
         ],
         MODES["actions"],
     )
     outcome = run_objective(OBJECTIVE, workspace=greet, model=second, state_dir=state, resume=True)
-    assert outcome.reason_code == "budget_exhausted" and "30/25" in outcome.reason
-    assert json.loads((state / "usage.json").read_text())["tokens"] == 30
+    assert outcome.reason_code == "budget_exhausted" and "30000/25000" in outcome.reason
+    assert json.loads((state / "usage.json").read_text())["tokens"] == 30_000
 
 
 # --------------------------------------------------------------------------- commands
@@ -197,25 +198,35 @@ def test_the_model_is_told_commands_run_without_isolation(greet):
 # --------------------------------------------------------------------------- the summary
 
 
-def _mandates(seed: int, count: int) -> list[Mandate]:
+def _mandates(seed: int, count: int) -> list[tuple[Mandate, frozenset[str]]]:
+    """Mandates with the run's own grants: all grantable tools, or narrower than the
+    mandate's (a grant counts only when both hold it)."""
     chooser = random.Random(seed)
     found = []
     for _ in range(count):
-        found.append(
-            Mandate(
-                brief_digest="sha256:b",
-                actor="member",
-                auto_level=chooser.choice([None, EffectLevel.L0, EffectLevel.L1, EffectLevel.L2]),
-                grants=frozenset(chooser.sample(["code_read", "code_write", "web_search"], 2)),
-                scope=ResourceScope(
-                    file_globs=chooser.choice([(), ("**",), ("src/**",)]),
-                    protected_paths=chooser.choice([(), ("src/secret/**",)]),
-                    allowed_commands=chooser.choice([(), ("make",), ("*",)]),
-                ),
-                consented=frozenset(chooser.choice([(), ("web_search",)])),
-                honor_review_marks=chooser.random() < 0.3,
-            )
+        grants = frozenset(chooser.sample(["code_read", "code_write", "web_search"], 2))
+        run_grants = chooser.choice(
+            [
+                frozenset(contracts.GRANTABLE_TOOLS),
+                grants,
+                frozenset(chooser.sample(sorted(grants), 1)),
+                frozenset(),
+            ]
         )
+        mandate = Mandate(
+            brief_digest="sha256:b",
+            actor="member",
+            auto_level=chooser.choice([None, EffectLevel.L0, EffectLevel.L1, EffectLevel.L2]),
+            grants=grants,
+            scope=ResourceScope(
+                file_globs=chooser.choice([(), ("**",), ("src/**",), ("src/lib/**",)]),
+                protected_paths=chooser.choice([(), ("src/secret/**",)]),
+                allowed_commands=chooser.choice([(), ("make",), ("*",)]),
+            ),
+            consented=frozenset(chooser.choice([(), ("web_search",)])),
+            honor_review_marks=chooser.random() < 0.3,
+        )
+        found.append((mandate, run_grants))
     return found
 
 
@@ -235,10 +246,31 @@ CASES: dict[str, tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]] = {
     ),
     "apply_patch_sandbox": (contracts.BUILTIN_ACTIONS.get("apply_patch_sandbox"), [{}], []),
     "create_note": (contracts.BUILTIN_ACTIONS.get("create_note"), [{}], []),
+    # Tree claims: a staged path may be a whole directory.
+    "stage_files": (
+        contracts.BUILTIN_ACTIONS.get("stage_files"),
+        [{"paths": ["src/lib"]}, {"paths": ["src/lib/a.py"]}],
+        [{"paths": ["src"]}, {"paths": ["docs"]}, {"paths": ["src/secret"]}],
+    ),
 }
 
 
-def _verdict(descriptor: Any, arguments: dict[str, Any], mandate: Mandate) -> str:
+def _in_scope(arguments: dict[str, Any], mandate: Mandate) -> bool:
+    from slimx_agent.actions import tree_in_scope, tree_protected
+
+    if "paths" in arguments:  # the tree rule
+        scope = mandate.scope
+        return all(
+            not tree_protected(path, scope.protected_paths)
+            and tree_in_scope(path, scope.file_globs)
+            for path in arguments["paths"]
+        )
+    return mandate.write_verdict([arguments.get("path", "src/a.py")]) is None
+
+
+def _verdict(
+    descriptor: Any, arguments: dict[str, Any], mandate: Mandate, run_grants: frozenset[str]
+) -> str:
     claims = None
     if descriptor.host_claims:
         from slimx_agent.actions import ResourceClaims
@@ -248,22 +280,24 @@ def _verdict(descriptor: Any, arguments: dict[str, Any], mandate: Mandate) -> st
         descriptor,
         arguments,
         mandate,
-        run_grants=contracts.GRANTABLE_TOOLS,
+        run_grants=run_grants,
         resolved_claims=claims,
     ).decision
 
 
 @pytest.mark.parametrize("seed", range(6))
 def test_every_statement_of_the_summary_holds_under_evaluate(seed):
-    for mandate in _mandates(seed, 60):
-        summary = describe_mandate(mandate, [case[0] for case in CASES.values()])
+    for mandate, run_grants in _mandates(seed, 60):
+        summary = describe_mandate(
+            mandate, [case[0] for case in CASES.values()], run_grants=run_grants
+        )
         for name, (descriptor, inside, outside) in CASES.items():
-            category, sentence = action_rule(descriptor, mandate)
+            category, sentence = action_rule(descriptor, mandate, run_grants=run_grants)
             assert f"- {name} ({descriptor.label}): {sentence}" in summary
-            inside_verdicts = [_verdict(descriptor, args, mandate) for args in inside]
-            outside_verdicts = [_verdict(descriptor, args, mandate) for args in outside]
+            inside_verdicts = [_verdict(descriptor, a, mandate, run_grants) for a in inside]
+            outside_verdicts = [_verdict(descriptor, a, mandate, run_grants) for a in outside]
             if category == RULE_REFUSED:
-                assert set(inside_verdicts) == {REFUSE}, (name, mandate)
+                assert set(inside_verdicts + outside_verdicts) == {REFUSE}, (name, mandate)
             elif category in (RULE_ASKED, RULE_CONSENT):
                 assert set(inside_verdicts) == {ASK}, (name, mandate)
             elif category == RULE_FREE:
@@ -273,8 +307,8 @@ def test_every_statement_of_the_summary_holds_under_evaluate(seed):
                 for args, verdict in zip(
                     inside + outside, inside_verdicts + outside_verdicts, strict=True
                 ):
-                    in_scope = mandate.write_verdict([args.get("path", "src/a.py")]) is None
-                    assert verdict == (AUTO if in_scope else ASK), (name, args, mandate)
+                    expected = AUTO if _in_scope(args, mandate) else ASK
+                    assert verdict == expected, (name, args, mandate)
             else:
                 assert category == RULE_DERIVED and mandate.auto_level is not None
                 allowed = bool({"make", "*"} & set(mandate.scope.allowed_commands))
@@ -355,6 +389,6 @@ def test_the_cli_prints_no_control_characters(greet, tmp_path):
     )
     assert code == cli.EXIT_COMPLETED, err.getvalue()
     text = out.getvalue()
-    assert "(its own words, not checked): [2Jdone" in text and "bell and ]0;t" in text
+    assert "not checked against the records above): [2Jdone" in text and "bell and ]0;t" in text
     assert not any(ch in text for ch in "\x07\x1b\x9b")
     assert cli.printable("a\tb\nc\x00") == "a\tb\nc"

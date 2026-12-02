@@ -100,6 +100,9 @@ _CLOSE_PREFIX = "<<<END OBSERVATION"
 _READ_FILE: Final = "read_file"
 _CHANGES_PATH: Final = frozenset({"write_file", "edit_file"})
 _MAX_FILES: Final = 30
+# A structured output reference: "unknown" when an action may have changed files it does not
+# list completely ("listed" with complete counts otherwise). The command pack sets it.
+WORKSPACE_CHANGED: Final = "workspace_changed"
 _FILES_HEADING: Final = (
     "## Files you have read (their latest content; a file the run changes leaves this list "
     "until you read it again)"
@@ -244,6 +247,10 @@ class NativeDecider[RunT, StepT]:
         # was written before the tag existed, so it cannot close its own fence.
         self._fence = secrets.token_hex(6)
         state = _State.restore(self._checkpoints.load(key), self._strongest_mode())
+        if context.first_of_drive:
+            # Files may have changed between drives (edits outside the run): nothing read in an
+            # earlier drive is shown as the latest content.
+            state.files.clear()
         new = self._ingest(state, context.observations)
         for item in context.guidance:
             state.guidance.append(clip(item.text, 2_000))
@@ -536,12 +543,21 @@ class NativeDecider[RunT, StepT]:
         name, completed = entry["name"], entry["status"] == "completed"
         if name in _CHANGES_PATH and isinstance(path, str):
             state.files.pop(path, None)  # the run changed it: its old content is stale
-        if refs.get("applied") is True:  # a command's kept file changes
+        if refs.get("applied") is True or WORKSPACE_CHANGED in refs:
+            # A command's changes, from structured references only: the complete list, or
+            # (unknown or cut) the whole working set goes.
+            listed = (
+                refs.get(WORKSPACE_CHANGED) == "listed"
+                and refs.get("changed_count") == len(_paths(refs.get("changed")))
+                and refs.get("deleted_count") == len(_paths(refs.get("deleted")))
+            )
+            if not listed:
+                state.files.clear()
             for changed in (*_paths(refs.get("changed")), *_paths(refs.get("deleted"))):
                 state.files.pop(changed, None)
         if name != _READ_FILE or not completed or not isinstance(path, str) or not text:
             return ""
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
         known = state.files.get(path)
         if known is not None and known.get("digest") == digest:
             return (

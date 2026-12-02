@@ -17,20 +17,21 @@ import hashlib
 import json
 import os
 import shlex
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-from slimx_agent import contracts, engine
-from slimx_agent.actions import EffectLevel
+from slimx_agent import contracts, engine, policies
+from slimx_agent.actions import EffectLevel, exact_command
 from slimx_agent.capabilities import command as command_pack
 from slimx_agent.capabilities import notes as notes_pack
 from slimx_agent.capabilities import workspace as workspace_pack
 from slimx_agent.capabilities.base import ObservationSink, Pack, catalog_of
 from slimx_agent.capabilities.notes import MemoryNotebook, Note, Notebook
 from slimx_agent.capabilities.workspace import Workspace
-from slimx_agent.mandate import Budgets, Mandate, ResourceScope, reason_text
+from slimx_agent.mandate import Budgets, Mandate, ResourceScope, describe_mandate, reason_text
 from slimx_agent.model import ModelPort
 from slimx_agent.native import MemoryCheckpoints, MemoryObservations, NativeDecider
 from slimx_agent.native.decider import StrategySettings
@@ -43,6 +44,8 @@ from slimx_agent.reference.host import (
     finish_check_pack,
 )
 from slimx_agent.reference.state import (
+    DEFAULT_CALL_SECONDS,
+    DeadlineModel,
     FileCheckpoints,
     FileObservations,
     GuidanceInbox,
@@ -157,10 +160,15 @@ def reference_mandate(
     actor: str = "local-user",
 ) -> Mandate:
     """The mandate a standalone run works under. Commands need ``run_commands`` (which grants
-    ``run_command``) and allowed prefixes; the finish check is the host's own exact action and
-    is not an allowed prefix. ``protected`` defaults to :data:`DEFAULT_PROTECTED`."""
+    ``run_command``) and allowed prefixes. The finish check is offered to the agent as that
+    exact command line (:func:`~slimx_agent.actions.exact_command`: nothing can be appended to
+    it), so the agent can run what will verify its finish; the host still runs its own check at
+    finish. ``protected`` defaults to :data:`DEFAULT_PROTECTED`."""
     if (allowed_commands or check) and not run_commands:
         raise ValueError("allowed commands and a finish check need run_commands=True")
+    if check:
+        argv = shlex.split(check) if isinstance(check, str) else list(check)
+        allowed_commands = (*allowed_commands, exact_command(argv))
     return Mandate(
         brief_digest="sha256:" + hashlib.sha256(objective.strip().encode("utf-8")).hexdigest(),
         actor=actor,
@@ -272,8 +280,17 @@ def run_objective(
     guidance: GuidanceInbox | None = None,
     max_model_calls: int | None = None,
     started_by: str = "run_objective",
+    announce: Callable[[str], None] | None = None,
+    call_seconds: float = DEFAULT_CALL_SECONDS,
 ) -> RunOutcome:
     """Drive ``objective`` on ``workspace`` with ``model`` to its next stop.
+
+    ``announce``, when given, receives the mandate summary before the first decision: the
+    same text the decider is given, with one line per action the run can propose.
+
+    Every model call has a hard total deadline: ``call_seconds``, or what remains of the
+    execution's wall budget when that is less (:class:`~slimx_agent.reference.state.DeadlineModel`).
+    Past it the run pauses, resumably, with a reason naming the timeout.
 
     Budgets count over the whole run, across resumes (actions, decisions, model calls,
     tokens), except wall time, which each execution starts afresh. ``max_model_calls`` is
@@ -307,6 +324,8 @@ def run_objective(
             guidance=guidance,
             max_model_calls=max_model_calls,
             started_by=started_by,
+            announce=announce,
+            call_seconds=call_seconds,
         )
     finally:
         state.close()
@@ -327,6 +346,8 @@ def _run(
     guidance: GuidanceInbox | None,
     max_model_calls: int | None,
     started_by: str,
+    announce: Callable[[str], None] | None,
+    call_seconds: float,
 ) -> RunOutcome:
     if state.directory is None and (resume or record_prompts):
         raise ValueError("resuming and recording prompts need a state directory")
@@ -415,17 +436,39 @@ def _run(
     for item in packs:
         item.register(registry)
     catalog = catalog_of(contracts.GRANTABLE_TOOLS, *packs)
-    port: ModelPort = model
+    usage_path = state.directory / "usage.json" if state.directory is not None else None
+    meter = UsageMeter(usage_path)
+    wall = mandate.budgets.max_wall_seconds
+    started = time.monotonic()
+    # Every call has a hard total deadline: the per-call limit, or what remains of this
+    # execution's wall budget when that is less.
+    port: ModelPort = DeadlineModel(
+        model,
+        per_call=call_seconds,
+        remaining=lambda: None if wall is None else wall - (time.monotonic() - started),
+        on_abandoned=meter.abandon,
+    )
     if record_prompts:
         assert state.directory is not None
-        port = RecordingModel(model, state.directory / "prompts.jsonl")
-    meter = UsageMeter(state.directory / "usage.json" if state.directory is not None else None)
+        port = RecordingModel(port, state.directory / "prompts.jsonl")
+    # Each decision the strategy made (not a host re-verification) took at least one model
+    # call: with those in the journal, a missing usage record means spending is unknown.
+    decided = sum(
+        event["type"] == contracts.DECISION_MADE
+        and (event.get("payload_json") or {}).get("reverified") is not True
+        for event in state.store.events(run.id)
+    )
     port = MeteredModel(
         port,
         meter,
         max_tokens=mandate.budgets.max_tokens,
         max_cost=mandate.budgets.max_cost,
         max_calls=max_model_calls,
+        usage_lost=(
+            f"the usage record is missing but the journal shows {decided} decisions already made"
+            if usage_path is not None and decided and not usage_path.exists()
+            else ""
+        ),
     )
     decider = NativeDecider(
         objective=objective,
@@ -444,7 +487,20 @@ def _run(
         check=check_argv,
         guidance=guidance or state.guidance,
         usage=meter,
+        interrupted=lambda: bool(getattr(runner, "interrupted", False)),
     )
+    if announce is not None:
+        withheld = host.available_actions(run)
+        announce(
+            describe_mandate(
+                mandate_for(run),
+                [d for d in catalog.descriptors if not withheld.get(d.name)],
+                run_grants=policies.granted_tools(run),
+                # The meter stops a run whose model does not report what a usage budget
+                # needs, so both usage budgets hold here.
+                enforced_budgets=("tokens", "cost"),
+            )
+        )
     final = engine.execute_run(
         state.store, registry, run, profile=None, decider=decider, host=host, catalog=catalog
     )
@@ -464,10 +520,16 @@ def _budget_left(
     def of(used: object, limit: object) -> str:
         return f"{used}/{limit if limit is not None else 'no limit'}"
 
+    abandoned = (
+        f" ({meter.abandoned} abandoned at their deadline, usage unknown)"
+        if meter.abandoned
+        else ""
+    )
     return (
         f"budget used: actions {of(outcome.actions, budgets.max_actions)}, decisions "
         f"{of(outcome.decisions, budgets.max_decisions)}, model calls "
-        f"{of(meter.calls, max_calls)}, tokens {of(meter.tokens or 0, budgets.max_tokens)}; "
+        f"{of(meter.calls, max_calls)}{abandoned}, tokens "
+        f"{of(meter.tokens or 0, budgets.max_tokens)}; "
         f"wall time is {budgets.max_wall_seconds} s per execution"
     )
 

@@ -172,7 +172,8 @@ been applied, and only the host can tell. A failed read ends the drive without s
 The one engine-level retry is in objective mode: an action whose descriptor is `replay_safe` and
 whose outcome was not observed is put back to `pending` through the `retry` callback (the host
 opens a new retry generation) and dispatched once more — once per action, counted across drives
-through `agent.action.retried`.
+through `agent.action.retried`, except an L0 read (`capability: read`), which is retried once per
+drive, so a read left unknown by a stopped process runs again on every resume.
 
 ## Objective mode (protocol 2)
 
@@ -213,6 +214,12 @@ effective mandate (`Mandate.effective(policy).digest()`).
   them.
 - `finish_verdict`: the host's reason for not accepting the last finish (rejected or queued),
   until the next decision that is not a finish; empty otherwise.
+- `first_of_drive`: `true` on the first decision of a drive. Files may have changed between
+  drives, so a decider drops anything it remembers of file contents then.
+- The derived progress signature (when the host reports none) includes, per settled action, the
+  epoch it settled in: an epoch ends when an action that is not fixed at L0 settles, at a
+  pause, at an ask and at the start of a drive, so a read repeated after any of those is
+  progress, not a repeat.
 - `mandate_summary`: the effective mandate in plain language, generated from the mandate by one
   function (`slimx_agent.mandate.describe_mandate`); it never comes from model output or
   observations. It says only what `evaluate` enforces: one line per available action with its

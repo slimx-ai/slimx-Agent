@@ -48,6 +48,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from slimx_agent.actions import (
+    EXACT_COMMAND,
     ActionDescriptor,
     ActionProfile,
     ArgumentMap,
@@ -534,9 +535,18 @@ def describe_mandate(
     if "*" in scope.allowed_commands:
         lines.append("Commands: the mandate allows any command line without asking.")
     else:
+        prefixes = [c for c in scope.allowed_commands if not c.startswith(EXACT_COMMAND)]
+        exact = [
+            c[len(EXACT_COMMAND) :] for c in scope.allowed_commands if c.startswith(EXACT_COMMAND)
+        ]
+        allowed = []
+        if prefixes:
+            allowed.append("those whose first words are " + _listed(prefixes, ""))
+        if exact:
+            allowed.append("exactly " + _listed(exact, "") + " (nothing appended)")
         lines.append(
-            "Commands without asking: those whose first words are "
-            + _listed(scope.allowed_commands, "nothing (every command is asked)")
+            "Commands without asking: "
+            + ("; ".join(allowed) if allowed else "nothing (every command is asked)")
             + " (arguments may be single-quoted); a command line with other shell syntax "
             "(pipes, ;, &&, $, globs, double quotes) is asked."
         )

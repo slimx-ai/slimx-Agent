@@ -142,6 +142,12 @@ class CommandRefused(StepExecutionError):
     """The runner refused before running anything: nothing happened."""
 
 
+class CommandInterrupted(StepExecutionError):
+    """The person interrupted the process (SIGINT) while a command ran: its process group was
+    ended and the changes in its copy were discarded, so the step settles as failed. The runner
+    remembers it (``interrupted``) so the host can stop the drive at the next boundary."""
+
+
 @dataclass(frozen=True)
 class CommandRequest:
     """One command as the runner executes it. ``shown`` is the command as the mandate judged it;
@@ -339,6 +345,7 @@ class UnisolatedLocalRunner:
         )
         self.max_files = max_files
         self.max_bytes = max_bytes
+        self.interrupted = False
 
     def environment(self, request: CommandRequest, scratch: Path) -> dict[str, str]:
         """The command's whole environment: built here, never inherited."""
@@ -433,24 +440,36 @@ class UnisolatedLocalRunner:
         assert process.stdout is not None
         kept = _KeptOutput(self.output_bytes)
         timed_out = overflow = False
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                if not selector.select(timeout=min(remaining, 0.2)):
-                    if process.poll() is not None:
-                        break  # the command exited; whatever it left running is killed below
-                    continue
-                chunk = os.read(process.stdout.fileno(), 65_536)
-                if not chunk:
-                    break
-                kept.add(chunk)
-                if kept.size > self.max_output_bytes:
-                    overflow = True
-                    break
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    if not selector.select(timeout=min(remaining, 0.2)):
+                        if process.poll() is not None:
+                            break  # the command exited; whatever it left running is killed below
+                        continue
+                    chunk = os.read(process.stdout.fileno(), 65_536)
+                    if not chunk:
+                        break
+                    kept.add(chunk)
+                    if kept.size > self.max_output_bytes:
+                        overflow = True
+                        break
+        except KeyboardInterrupt:
+            # The command runs in its own session, so the terminal's SIGINT reached only this
+            # process: end the command's process group before anything else.
+            _kill_group(process)
+            process.wait()
+            process.stdout.close()
+            self.interrupted = True
+            raise CommandInterrupted(
+                "interrupted (SIGINT): the command's process group was ended and the changes in "
+                "its copy were discarded (anything it changed outside the copy is not known)"
+            ) from None
         _kill_group(process)
         process.wait()
         process.stdout.close()
@@ -566,6 +585,7 @@ def _handler(
             changed=list(result.changed[:MAX_LISTED]),
             deleted=list(result.deleted[:MAX_LISTED]),
             applied=result.applied,
+            **workspace_change(runner, result),
         )
 
     return handle
@@ -583,6 +603,24 @@ def pack(
     return Pack(
         (descriptor,), {"run_command": _handler(workspace, runner, mandate_for, observations)}
     )
+
+
+# Structured output references a decider may rely on: "workspace_changed" is "unknown" when
+# what changed cannot be listed completely (a runner without isolation may change the workspace
+# directly; a kept change listed only in part), else "listed" with the complete counts.
+WORKSPACE_CHANGED: Final = "workspace_changed"
+
+
+def workspace_change(runner: object, result: CommandResult) -> dict[str, Any]:
+    """What a decider can know about how a command changed the workspace."""
+    complete = len(result.changed) <= MAX_LISTED and len(result.deleted) <= MAX_LISTED
+    if not runs_isolated(runner) or result.direct_changes or (result.applied and not complete):
+        return {WORKSPACE_CHANGED: "unknown"}
+    return {
+        WORKSPACE_CHANGED: "listed",
+        "changed_count": len(result.changed),
+        "deleted_count": len(result.deleted),
+    }
 
 
 def runs_isolated(runner: object) -> bool:

@@ -36,7 +36,7 @@ import os
 import stat
 import unicodedata
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,8 +52,23 @@ from slimx_agent.actions import (
     path_claims,
     path_problem,
 )
-from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observe
+from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observe, safe_text
 from slimx_agent.tools import StepExecutionError
+
+
+def utf8(name: str) -> bool:
+    """Whether ``name`` is valid UTF-8 text (an undecodable file name holds lone surrogates)."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _escaped(name: str) -> str:
+    """An undecodable name shown by its bytes: ``\\xff.txt``."""
+    return os.fsencode(name).decode("utf-8", "backslashreplace")
+
 
 MAX_READ_BYTES: Final = 1_000_000
 MAX_WRITE_BYTES: Final = 1_000_000
@@ -129,25 +144,32 @@ class Workspace:
         if directory and relative == ".":
             return []
         problem = path_problem(relative)
+        if problem is None and not utf8(relative):
+            problem = "the name is not valid UTF-8 (listed escaped); it cannot be read or written"
         if problem is not None:
-            raise WorkspaceError(f"{relative!r}: {problem}")
+            raise WorkspaceError(f"{safe_text(relative)!r}: {problem}")
         return relative.split("/")
 
     @staticmethod
     def _entry(parent: int, name: str, relative: str) -> os.stat_result | None:
-        """The entry ``name`` in ``parent`` under exactly that spelling, or ``None`` when there
-        is none; a near twin (same name but for case or normalization) is refused."""
+        """The entry ``name`` in ``parent`` under exactly that spelling, or ``None`` when the
+        directory has none. A name the directory lists differently but still resolves (a
+        case-insensitive or normalizing filesystem: ``.GIT`` for ``.git``) is refused, because
+        the path the mandate judged would not be the entry written. On a filesystem that keeps
+        them apart, ``Makefile`` beside ``makefile`` is simply another name."""
         names = os.listdir(parent)
-        if name not in names:
-            folded = _fold(name)
-            twin = next((other for other in names if _fold(other) == folded), None)
-            if twin is not None:
-                raise WorkspaceError(
-                    f"{relative!r}: {name!r} differs only by case or Unicode normalization from "
-                    f"the existing {twin!r}; use the exact name"
-                )
+        if name in names:
+            return os.stat(name, dir_fd=parent, follow_symlinks=False)
+        try:
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
             return None
-        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+        folded = _fold(name)
+        twin = next((other for other in names if _fold(other) == folded), "an existing entry")
+        raise WorkspaceError(
+            f"{relative!r}: {name!r} differs only by case or Unicode normalization from "
+            f"{twin!r}, which this filesystem resolves it to; use the exact name"
+        )
 
     @staticmethod
     def _link_refusal(parent: int, name: str, relative: str) -> WorkspaceError:
@@ -252,16 +274,19 @@ class Workspace:
                 raise self._link_refusal(parent, name, relative)
             if found is not None and not stat.S_ISREG(found.st_mode):
                 raise WorkspaceError(f"{relative!r} is not a regular file; not written")
-            if mode is None:
-                mode = stat.S_IMODE(found.st_mode) if found is not None else 0o644
+            if mode is None and found is not None:
+                mode = stat.S_IMODE(found.st_mode)
             temporary = f".slimx-{uuid.uuid4().hex}.tmp"
-            descriptor = os.open(temporary, _CREATE_FLAGS, 0o600, dir_fd=parent)
+            # A new file gets 0o666 less the umask, like any program's; a replaced file keeps
+            # its permission bits, never setuid, setgid or sticky.
+            descriptor = os.open(temporary, _CREATE_FLAGS, 0o666, dir_fd=parent)
             try:
                 try:
                     view = memoryview(data)
                     while view:
                         view = view[os.write(descriptor, view) :]
-                    os.fchmod(descriptor, mode)
+                    if mode is not None:
+                        os.fchmod(descriptor, mode & 0o777)
                 finally:
                     os.close(descriptor)
                 os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -312,6 +337,43 @@ class Workspace:
                             yield Entry(base + name, "other")
                     if level + 1 >= depth:
                         directories[:] = []
+        except FileNotFoundError:
+            raise WorkspaceError(f"{relative!r} is not a directory in the workspace") from None
+
+    def read_tree(
+        self, relative: str, max_size: int, include: Callable[[str], bool] = lambda path: True
+    ) -> Iterator[tuple[str, bytes | None, int]]:
+        """Every regular file under the directory ``relative`` whose path ``include`` accepts,
+        in ONE walk: its workspace path, its content (``None`` past ``max_size``) and its size.
+        Each file is opened through its own directory's handle without following a link, and
+        checked again after opening."""
+        parts = self._parts(relative, directory=True)
+        prefix = "" if not parts else relative + "/"
+        try:
+            with self._directory(parts, relative) as start:
+                for current, directories, names, here in os.fwalk(
+                    ".", dir_fd=start, follow_symlinks=False
+                ):
+                    directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
+                    base = prefix + ("" if current == "." else current[2:] + "/")
+                    for name in sorted(names):
+                        if not include(base + name):
+                            continue
+                        try:
+                            descriptor = os.open(name, _READ_FLAGS, dir_fd=here)
+                        except OSError:
+                            continue  # a link (never followed), or gone
+                        try:
+                            found = os.fstat(descriptor)
+                            if not stat.S_ISREG(found.st_mode):
+                                continue
+                            if found.st_size > max_size:
+                                yield base + name, None, found.st_size
+                                continue
+                            data, size = self._read_from(descriptor, max_size)
+                        finally:
+                            os.close(descriptor)
+                        yield base + name, data, size
         except FileNotFoundError:
             raise WorkspaceError(f"{relative!r} is not a directory in the workspace") from None
 
@@ -462,7 +524,12 @@ def _list(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]
     depth = int(arguments.get("depth", 3))
     lines: list[str] = []
     for entry in workspace.entries(relative, depth=depth):
-        if entry.kind == "dir":
+        if not utf8(entry.path):
+            lines.append(
+                f"{_escaped(entry.path)} (name is not valid UTF-8; shown escaped; it cannot be "
+                "read or written)"
+            )
+        elif entry.kind == "dir":
             lines.append(entry.path + "/")
         elif entry.kind == "file":
             lines.append(f"{entry.path} ({entry.size} bytes)")
@@ -501,23 +568,22 @@ def _search(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, in
     pattern = str(arguments["pattern"])
     relative = str(arguments.get("path", "."))
     wanted = arguments.get("glob")
+
+    def chosen(path: str) -> bool:
+        return utf8(path) and not (
+            isinstance(wanted, str) and not fnmatch.fnmatchcase(path, wanted)
+        )
+
+    files: Iterator[tuple[str, bytes | None, int]]
     if relative != "." and workspace.is_file(relative):
-        paths = [relative]
+        content, length = workspace.read(relative, MAX_SEARCH_FILE_BYTES + 1)
+        files = iter([(relative, content, length)] if chosen(relative) else [])
     else:
-        paths = [
-            entry.path
-            for entry in workspace.entries(relative)
-            if entry.kind == "file" and entry.size <= MAX_SEARCH_FILE_BYTES
-        ]
-    if isinstance(wanted, str):
-        paths = [path for path in paths if fnmatch.fnmatchcase(path, wanted)]
+        # One walk with directory handles; never a walk from the root per file.
+        files = workspace.read_tree(relative, MAX_SEARCH_FILE_BYTES, chosen)
     hits: list[str] = []
-    for path in paths:
-        try:
-            data, size = workspace.read(path, MAX_SEARCH_FILE_BYTES + 1)
-        except WorkspaceError:
-            continue  # replaced or removed while searching
-        text = _text(data) if size <= MAX_SEARCH_FILE_BYTES else None
+    for path, data, size in files:
+        text = _text(data) if data is not None and size <= MAX_SEARCH_FILE_BYTES else None
         if text is None:
             continue
         for number, line in enumerate(text.splitlines(), start=1):

@@ -82,6 +82,7 @@ class RemoteDecider:
             ],
             "mandate_summary": context.mandate_summary,
             "finish_verdict": context.finish_verdict,
+            "first_of_drive": context.first_of_drive,
         }
         try:
             data = self._client.decide(run.id, wire, self._profile)

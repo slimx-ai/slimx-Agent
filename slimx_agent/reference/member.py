@@ -3,10 +3,15 @@
 Each takes the state directory's lock (so it is refused while a run is driving) and is
 recorded on the journal, so the journal alone explains the run:
 
-- :func:`pending` lists the actions parked for a member, with the reason they were asked.
+- :func:`pending` lists the actions parked for a member, with the reason they were asked, and
+  any action left ``running`` whose outcome is unknown.
+- :func:`resolve` settles such an action on the member's word (it happened, or it did not),
+  recorded as ``agent.outcome.resolved`` with who decided; the next resume continues.
 - :func:`approve` approves one parked action. The approval is bound to the exact mandate and
   action digests the action was asked under (the engine's own rule): if the mandate or the
-  action changed since, the next drive evaluates it again and asks again.
+  action changed since, the next drive evaluates it again and asks again. With
+  ``allow_always`` (a command), the member also adds exactly that command line to the mandate's
+  allowed commands, so the same command does not park again.
 - :func:`deny` declines one parked action: it is skipped with ``reason_code: declined`` and the
   decider sees the member's reason.
 - :func:`revise` changes the stored mandate (protected paths added or removed, allowed commands,
@@ -25,10 +30,17 @@ from pathlib import Path
 from typing import Any
 
 from slimx_agent import contracts
+from slimx_agent.actions import exact_command
 from slimx_agent.mandate import Mandate, reason_text
+from slimx_agent.native.ports import OBSERVATION_REF
 from slimx_agent.native.render import arguments_text
 from slimx_agent.reference.run import AskedAction, load_config
-from slimx_agent.reference.state import StateLock, record_revision, write_atomically
+from slimx_agent.reference.state import (
+    FileObservations,
+    StateLock,
+    record_revision,
+    write_atomically,
+)
 from slimx_agent.reference.store import JsonlRunStore, StepRecord
 
 REASON_DECLINED = "declined"
@@ -62,15 +74,77 @@ def _describe(step: StepRecord, ask: dict[str, Any]) -> AskedAction:
     return AskedAction(step.id, step.type, code, reason_text(code), arguments_text(step.arguments))
 
 
+REASON_OUTCOME_UNKNOWN = "outcome_unknown"
+UNKNOWN_TEXT = (
+    "it was running when the run stopped and its outcome was not observed; say whether it "
+    "happened (resolve), or resume if it is a read (a read runs again)"
+)
+
+
 def pending(state_dir: str | os.PathLike[str]) -> list[AskedAction]:
-    """The actions parked for a member, in order."""
+    """What waits for a member, in order: the actions parked for approval, and any action left
+    ``running`` whose outcome is unknown (to :func:`resolve`)."""
     with _locked(state_dir) as (store, run_id):
         asked = _asked(store, run_id)
         return [
             _describe(step, asked.get(step.id, {}))
-            for step in store.get_steps(run_id)
             if step.status == "awaiting_approval"
+            else AskedAction(
+                step.id,
+                step.type,
+                REASON_OUTCOME_UNKNOWN,
+                UNKNOWN_TEXT,
+                arguments_text(step.arguments),
+            )
+            for step in store.get_steps(run_id)
+            if step.status in ("awaiting_approval", "running")
         ]
+
+
+def resolve(
+    state_dir: str | os.PathLike[str],
+    step_id: str,
+    *,
+    happened: bool,
+    actor: str = "local-user",
+) -> AskedAction:
+    """Settle an action whose outcome is unknown, on the member's word: ``happened`` completes
+    it, otherwise it fails. Recorded as ``agent.outcome.resolved`` with who decided; the decider
+    sees the member's statement, and the next resume continues the run."""
+    directory = Path(state_dir).resolve()
+    with _locked(directory) as (store, run_id):
+        step = store.get_step(step_id)
+        if step is None or step.run_id != run_id or step.status != "running":
+            raise ValueError(f"{step_id} is not an action whose outcome is unknown")
+        said = (
+            f"{actor} said this action happened; its output was not observed"
+            if happened
+            else f"{actor} said this action did not happen"
+        )
+        if happened:
+            ref = FileObservations(directory / "observations").put(said)
+            refs = {OBSERVATION_REF: ref, "resolved_by": actor}
+            store.set_step_state(step.id, "completed", error=None, output_refs=refs)
+            store.append_event(
+                run_id, contracts.STEP_COMPLETED, step_id=step.id, payload={"type": step.type}
+            )
+        else:
+            store.set_step_state(step.id, "failed", error=said)
+            store.append_event(
+                run_id,
+                contracts.STEP_FAILED,
+                step_id=step.id,
+                payload={"type": step.type, "error": said},
+            )
+        store.append_event(
+            run_id,
+            contracts.OUTCOME_RESOLVED,
+            step_id=step.id,
+            payload={"happened": happened, "actor": actor, "type": step.type},
+        )
+        return AskedAction(
+            step.id, step.type, REASON_OUTCOME_UNKNOWN, said, arguments_text(step.arguments)
+        )
 
 
 def _parked(store: JsonlRunStore, run_id: str, step_id: str) -> StepRecord:
@@ -80,13 +154,51 @@ def _parked(store: JsonlRunStore, run_id: str, step_id: str) -> StepRecord:
     return step
 
 
+def allowed_always(step: StepRecord) -> str | None:
+    """The allowed-command entry that ``approve --allow-always`` adds for ``step``: exactly its
+    command line, nothing appended; ``None`` when the step is not a command."""
+    argv = (step.arguments or {}).get("argv")
+    if step.type != "run_command" or not isinstance(argv, list) or not argv:
+        return None
+    if not all(isinstance(word, str) for word in argv):
+        return None
+    return exact_command(argv)
+
+
 def approve(
-    state_dir: str | os.PathLike[str], step_id: str, *, actor: str = "local-user"
+    state_dir: str | os.PathLike[str],
+    step_id: str,
+    *,
+    actor: str = "local-user",
+    allow_always: bool = False,
 ) -> AskedAction:
-    """Approve a parked action, bound to the digests it was asked under."""
-    with _locked(state_dir) as (store, run_id):
+    """Approve a parked action, bound to the digests it was asked under. With ``allow_always``
+    (a command only), the member also revises the mandate to allow exactly that command line
+    from now on, recorded as ``agent.mandate.revised``: one move, by the member only."""
+    directory = Path(state_dir).resolve()
+    with _locked(directory) as (store, run_id):
         step = _parked(store, run_id, step_id)
         ask = _asked(store, run_id).get(step.id, {})
+        if allow_always:
+            entry = allowed_always(step)
+            if entry is None:
+                raise ValueError("--allow-always applies to a waiting command only")
+            config = load_config(directory)
+            old = Mandate.from_wire(config.get("mandate"))
+            new = replace(
+                old,
+                scope=replace(
+                    old.scope,
+                    allowed_commands=tuple(dict.fromkeys([*old.scope.allowed_commands, entry])),
+                ),
+            )
+            calls = config.get("max_model_calls")
+            by = "slimx-agent approve --allow-always"
+            if record_revision(store, run_id, config, new.to_wire(), calls, by=by, actor=actor):
+                write_atomically(
+                    directory / "run.json",
+                    json.dumps({**config, "mandate": new.to_wire()}, indent=2, sort_keys=True),
+                )
         store.set_step_state(step.id, "approved")
         store.append_event(
             run_id,

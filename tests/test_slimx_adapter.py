@@ -159,7 +159,8 @@ def test_from_provider_reads_declared_capabilities_and_builds_a_client(monkeypat
     assert model.capabilities == ModelCapabilities(
         native_actions=False, json_mode=True, context_tokens=4096, max_output_tokens=512
     )
-    assert made == {"provider": "provider:ollama", "timeout": 9.0, "retries": 2}
+    # No transport retries: one call through the port is one request to the provider.
+    assert made == {"provider": "provider:ollama", "timeout": 9.0, "retries": 0}
     assert model.complete(_request()).text == "hi"
     assert slimx_model.slimx_kit() == SlimxKit(Message, ChatRequest, ToolSpec)
 

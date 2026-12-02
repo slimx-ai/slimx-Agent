@@ -951,7 +951,10 @@ def test_cli_runs_an_objective_with_a_verified_finish(greet, tmp_path):
     assert "completed" in out and "Verified by the finish check." in out
     assert "  - greet.py: changed (" in out
     assert "finish check `python -m unittest -q` passed, last of 1 runs" in out
-    assert "The model's summary (its own words, not checked): fixed the greeting" in out
+    assert (
+        "The model's claim (its own summary, not checked against the records above): "
+        "fixed the greeting" in out
+    )
     assert "[finding] the comma was missing" in out
 
 
@@ -967,8 +970,14 @@ def test_cli_pauses_takes_guidance_and_resumes_with_a_revised_mandate(greet, tmp
     )
     assert code == cli.EXIT_RESUMABLE
     assert "Paused (budget_exhausted)" in out and "--resume" in out
-    # A larger budget: the write outside docs/** now waits for a member (the model is not asked).
-    code, out, _ = _cli([*base, "--resume", "--max-actions", "5", "--json"], [])
+    # A resume never changes the mandate: a budget flag is refused, naming `revise`.
+    code, _, err = _cli([*base, "--resume", "--max-actions", "5"], [])
+    assert code == cli.EXIT_USAGE and "slimx-agent revise" in err
+    # A larger budget, revised: the write outside docs/** now waits for a member (the model is
+    # not asked).
+    code, out, _ = _cli(["revise", "--state-dir", state, "--max-actions", "5"])
+    assert code == cli.EXIT_COMPLETED and "max_actions 1 -> 5" in out
+    code, out, _ = _cli([*base, "--resume", "--json"], [])
     assert code == cli.EXIT_RESUMABLE
     body = json.loads(out)
     assert body["status"] == "awaiting_approval"
@@ -982,9 +991,9 @@ def test_cli_pauses_takes_guidance_and_resumes_with_a_revised_mandate(greet, tmp
         assert "superseded_by_guidance" in _user(request)
         return say("actions", ("write_file", {"path": "README.md", "content": "# greet"}))
 
-    code, out, _ = _cli(
-        [*base, "--resume", "--scope", "**"], [guided, finish("actions", "README written")]
-    )
+    code, out, _ = _cli(["revise", "--state-dir", state, "--scope", "**"])
+    assert code == cli.EXIT_COMPLETED
+    code, out, _ = _cli([*base, "--resume"], [guided, finish("actions", "README written")])
     assert code == cli.EXIT_COMPLETED, out
     assert (greet / "README.md").read_text() == "# greet"
     assert "Finished on the model's word" in out
@@ -1010,12 +1019,13 @@ def test_cli_resume_of_a_checked_run_needs_the_commands_flag(greet, tmp_path):
     code, _, err = _cli([*base, "--resume"], [])
     assert code == cli.EXIT_USAGE and "resume it with --unisolated-host-commands" in err
     code, _, err = _cli(
-        [*base, "--resume", "--unisolated-host-commands", "--allow-command", "git status"],
-        [ModelRefused("again")],
+        [*base, "--resume", "--unisolated-host-commands", "--allow-command", "git status"], []
     )
+    assert code == cli.EXIT_USAGE and "--allow-command would change" in err
+    code, _, err = _cli([*base, "--resume", "--unisolated-host-commands"], [ModelRefused("again")])
     assert code == cli.EXIT_RESUMABLE, err
     allowed = load_config(state)["mandate"]["scope"]["allowed_commands"]
-    assert allowed == ["git status"]  # the finish check is the host's own exact action
+    assert allowed == ["=python -m unittest -q"]  # the finish check, exactly
 
 
 def test_cli_explains_a_missing_model_library_or_provider(greet, tmp_path, monkeypatch):
@@ -1095,9 +1105,15 @@ def test_cli_reports_run_setup_errors_and_finds_the_default_state_dir(greet, tmp
     assert code == cli.EXIT_USAGE and "objective differs" in err
 
 
-def test_the_finish_check_is_not_an_allowed_command_prefix(greet):
+def test_the_finish_check_is_offered_as_that_exact_command_never_as_a_prefix(greet):
+    from slimx_agent.actions import command_allowed
+
     mandate = reference_mandate(OBJECTIVE, run_commands=True, check=CHECK)
-    assert mandate.scope.allowed_commands == ()
-    assert "python -m unittest" not in describe_mandate(mandate)
+    assert mandate.scope.allowed_commands == ("=python -m unittest -q",)
+    allowed = mandate.scope.allowed_commands
+    assert command_allowed("python -m unittest -q", allowed)
+    assert not command_allowed("python -m unittest -q -k x", allowed)
+    assert not command_allowed("python -m unittest", allowed)
+    assert "exactly python -m unittest -q (nothing appended)" in describe_mandate(mandate)
     assert mandate.grants == frozenset({"code_write"})
     assert StrategySettings().max_model_turns >= 2

@@ -60,8 +60,10 @@ from typing import Any, Final
 
 from slimx_agent import contracts, policies
 from slimx_agent.actions import (
+    READ,
     ActionCatalog,
     ActionDescriptor,
+    EffectLevel,
     Idempotency,
     ResourceClaims,
     action_digest,
@@ -649,6 +651,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.deferred_finishes = 0
         # Digest of each settled action's observation text, for the derived progress signature.
         self.content_digests: dict[str, str] = {}
+        # Epochs of the log (see ``_advance_epochs``): step id -> epoch, the current epoch, and
+        # the last event sequence numbered.
+        self.epochs: dict[str, int] = {}
+        self.epoch = 0
+        self.epoch_seen = 0
         # The host's last usage report (read only when a token or cost budget is set).
         self.last_usage: Usage | None = None
         # A finish the host deferred (decision id, summary): once the actions it queued have
@@ -659,6 +666,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.ran: set[str] = set()
         self.proposed: dict[str, tuple[str, str]] = {}
         self.retried: set[str] = set()
+        self.retried_this_drive: set[str] = set()
         self.bindings: dict[str, tuple[str, str]] = {}
         self.superseded: list[HostId] = []
         # Steps guidance superseded: never evaluated or dispatched again, whatever status a host
@@ -728,6 +736,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 bound = (payload.get("mandate_digest"), payload.get("action_digest"))
                 if all(isinstance(part, str) for part in bound):
                     self.bindings[str(step_id)] = (str(bound[0]), str(bound[1]))
+
+        # This drive is an epoch of its own: the world may have changed since the last one.
+        self._advance_epochs(run, steps)
+        self.epoch += 1
 
     def _restore_decision(self, payload: dict[str, Any], status: dict[str, str]) -> None:
         verdict = payload.get("verdict")
@@ -838,6 +850,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         **without** the fresh observation reference (:data:`OBSERVATION_REF`, new on every run of
         an action), and a digest of what the action observed (the host's ``observation_text``).
         Reading an unchanged file again is therefore no progress; reading new content is."""
+        self._advance_epochs(run, steps)
         seen: set[str] = set()
         for step in (each for each in steps if each.status in _SETTLED_OBJECTIVE):
             refs = getattr(step, "output_refs", None)
@@ -852,9 +865,34 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 step.status,
                 kept,
                 self._content_digest(run, step),
+                # Observed in a later "epoch" (after something that may change the world, or in
+                # a later drive): new information, even when it reads the same.
+                self.epochs.get(str(step.id), 0),
             ]
             seen.add(json.dumps(entry, sort_keys=True, default=str))
         return "log:" + hashlib.sha256(json.dumps(sorted(seen)).encode("utf-8")).hexdigest()
+
+    def _advance_epochs(self, run: RunT, steps: Sequence[StepT]) -> None:
+        """Number the epochs of the log: a new one begins after every settled action that may
+        change the world (anything but a fixed-L0 action), after every pause or ask (a member
+        or time may intervene), and at the start of every drive."""
+        types = {str(step.id): step.type for step in steps}
+        for event in self.reader.drained_events(run.id, self.epoch_seen):
+            sequence = event.get("sequence")
+            if isinstance(sequence, int) and not isinstance(sequence, bool):
+                self.epoch_seen = max(self.epoch_seen, sequence)
+            kind, step_id = event.get("type"), event.get("agent_step_id")
+            if kind in _SETTLED_EVENTS and step_id is not None:
+                self.epochs[str(step_id)] = self.epoch
+                descriptor = self.catalog.get(types.get(str(step_id), ""))
+                if not (
+                    descriptor is not None
+                    and descriptor.level == EffectLevel.L0
+                    and descriptor.derive is None
+                ):
+                    self.epoch += 1
+            elif kind in (contracts.RUN_PAUSED, contracts.MANDATE_ASKED):
+                self.epoch += 1
 
     def _content_digest(self, run: RunT, step: StepT) -> str:
         """The digest of a settled action's observation text (cached: it never changes)."""
@@ -864,8 +902,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             text = None
             if source is not None:
                 text = self._call("observation_text", _bound(_checked_text, source, run, step))
+            # ``surrogatepass``: host text may hold a lone surrogate (an undecodable file name,
+            # say); the engine's own bookkeeping never raises on it.
             self.content_digests[key] = (
-                hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
+                hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest() if text else ""
             )
         return self.content_digests[key]
 
@@ -1065,6 +1105,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             available_actions=available,
             unavailable_actions=unavailable,
             finish_verdict=self.finish_verdict,
+            first_of_drive=self.drive_decisions == 0,
             mandate_summary=describe_mandate(
                 mandate,
                 [d for d in self.catalog.descriptors if d.name in available],
@@ -1377,8 +1418,18 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
 
         The retry is recorded before the host is asked for it, so the once-per-action rule holds
         whatever becomes of the call (it may take effect and still fail to answer)."""
-        if self._replay_safe(descriptor, arguments) and str(step.id) not in self.retried:
+        # A replay-safe L0 read is retried once per drive, so a read left unknown by a stopped
+        # process runs again on every resume instead of asking a member; any other replay-safe
+        # action (model reasoning, say, which costs) once per action, across drives.
+        read = (
+            descriptor is not None
+            and descriptor.capability == READ
+            and descriptor.level == EffectLevel.L0
+        )
+        tried = self.retried_this_drive if read else self.retried
+        if self._replay_safe(descriptor, arguments) and str(step.id) not in tried:
             self.retried.add(str(step.id))
+            self.retried_this_drive.add(str(step.id))
             self.generation.pop(str(step.id), None)  # the retry generation has not started
             self.store.append_event(
                 run.id,

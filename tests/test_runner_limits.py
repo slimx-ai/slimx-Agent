@@ -195,11 +195,13 @@ def test_the_undumpable_switch_uses_prctl_on_linux_only(monkeypatch):
 # --------------------------------------------------------------------------- the finish check
 
 
-def test_the_finish_check_runs_exactly_and_is_not_an_allowed_prefix(greet, tmp_path):
+def test_the_finish_check_is_offered_exactly_and_is_not_an_allowed_prefix(greet, tmp_path):
+    # The member named a check and commands can run: the agent may run exactly that command
+    # (nothing appended) to see what will verify its finish; the host still runs its own.
     def offered(request: Any) -> ModelReply:
-        assert "run_command" not in [spec.name for spec in request.actions]
-        assert "run_command (no command is allowed without asking" in _system(request)
-        return finish("actions", "done")
+        assert "run_command" in [spec.name for spec in request.actions]
+        assert "exactly python -m unittest -q (nothing appended)" in _system(request)
+        return say("actions", ("run_command", {"argv": CHECK}))
 
     model = ScriptedModel([offered, finish("actions", "done")], MODES["actions"])
     out = io.StringIO()
@@ -222,10 +224,11 @@ def test_the_finish_check_runs_exactly_and_is_not_an_allowed_prefix(greet, tmp_p
     )
     assert code == cli.EXIT_COMPLETED and "Verified by the finish check." in out.getvalue()
     store = JsonlRunStore(tmp_path / "s" / "journal.jsonl")
-    (check,) = store.get_steps(store.runs()[0].id)
+    ran, check = store.get_steps(store.runs()[0].id)
+    assert (ran.type, ran.status, ran.arguments) == ("run_command", "completed", {"argv": CHECK})
     assert check.type == "finish_check" and check.arguments == {}
     config = json.loads((tmp_path / "s" / "run.json").read_text())
-    assert config["mandate"]["scope"]["allowed_commands"] == []
+    assert config["mandate"]["scope"]["allowed_commands"] == ["=python -m unittest -q"]
     # With commands allowed, a longer command under the check's prefix is still asked.
     model = ScriptedModel(
         [say("actions", ("run_command", {"argv": [*CHECK, "discover", "-s", "/"]}))],

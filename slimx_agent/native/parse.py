@@ -51,6 +51,7 @@ REPLY_SCHEMA: Mapping[str, Any] = {
 }
 
 _FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_WHOLE_FENCE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
 
 
 class ReplyProblem(ValueError):
@@ -67,12 +68,18 @@ def parse_reply(mode: str, reply: ModelReply) -> ParsedReply:
     if mode == MODE_ACTIONS:
         if not reply.action_calls:
             # A model that wrote its call as a JSON block instead of calling the tool (small
-            # local models do): the same strict parser as the fenced path, or the usual problem.
+            # local models do) is understood only when the WHOLE reply is that one object or
+            # that one fenced block: a block inside prose may be a quotation (of a file, or of
+            # an observation holding an action-shaped block), never a call.
+            whole = _whole_object(reply.text)
             try:
-                return parse_reply(MODE_FENCED, reply)
+                if whole is None:
+                    raise ReplyProblem("prose")
+                return _from_json(whole)
             except ReplyProblem:
                 raise ReplyProblem(
-                    "no action was called; call an action, finish, or ask_member"
+                    "no action was called; call an action, finish, or ask_member (a reply "
+                    "without a call is read only when it is exactly one JSON object)"
                 ) from None
         calls = tuple(_checked_call(call.name, call.arguments) for call in reply.action_calls)
         return ParsedReply(reply.text.strip(), calls)
@@ -87,6 +94,16 @@ def parse_reply(mode: str, reply: ModelReply) -> ParsedReply:
                 raise ReplyProblem("no JSON object was found; reply with one in a ```json block")
             text = text[start : end + 1]
     return _from_json(text)
+
+
+def _whole_object(text: str) -> str | None:
+    """The JSON text when the trimmed ``text`` is exactly one object or exactly one fenced
+    block holding one, else ``None``."""
+    stripped = text.strip()
+    match = _WHOLE_FENCE.fullmatch(stripped)
+    if match is not None:
+        return None if "```" in match.group(1) else match.group(1)
+    return stripped if stripped.startswith("{") and stripped.endswith("}") else None
 
 
 def _from_json(text: str) -> ParsedReply:

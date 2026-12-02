@@ -17,10 +17,11 @@ from __future__ import annotations
 import hashlib
 import os
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from slimx_agent import contracts
 from slimx_agent.actions import WRITE, ActionDescriptor, EffectLevel, Idempotency
 from slimx_agent.capabilities.base import ObservationSink, Pack, observe
 from slimx_agent.capabilities.command import (
@@ -29,6 +30,7 @@ from slimx_agent.capabilities.command import (
     CommandRunner,
     describe,
     runs_isolated,
+    workspace_change,
 )
 from slimx_agent.capabilities.workspace import SKIPPED_DIRECTORIES, Workspace
 from slimx_agent.mandate import Mandate
@@ -39,6 +41,7 @@ from slimx_agent.objective import (
     Decision,
     FinishVerdict,
     Guidance,
+    LeaseLost,
     Proposal,
     Usage,
 )
@@ -61,9 +64,11 @@ def workspace_digest(workspace: Workspace) -> str:
         for name in sorted(names):
             path = Path(current) / name
             relative = path.relative_to(workspace.root).as_posix()
-            digest.update(relative.encode("utf-8") + b"\x00")
+            # The name's bytes: the same as UTF-8 for every valid name, and defined for one
+            # that is not (an undecodable name never makes the digest raise).
+            digest.update(os.fsencode(relative) + b"\x00")
             if path.is_symlink():
-                digest.update(b"link:" + os.readlink(path).encode("utf-8"))
+                digest.update(b"link:" + os.fsencode(os.readlink(path)))
             elif path.is_file():
                 digest.update(hashlib.sha256(path.read_bytes()).digest())
             digest.update(b"\x00")
@@ -112,6 +117,7 @@ def finish_check_pack(
             describe(request, result),
             exit_code=result.exit_code,
             timed_out=result.timed_out,
+            **workspace_change(runner, result),
         )
 
     return Pack((descriptor,), {FINISH_CHECK: handle})
@@ -154,7 +160,9 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         check_seconds: int = DEFAULT_WALL_SECONDS,
         guidance: GuidanceInbox | None = None,
         usage: UsageMeter | None = None,
+        interrupted: Callable[[], bool] = lambda: False,
     ) -> None:
+        self._interrupted = interrupted
         self._store = store
         self._mandate = mandate
         self._observations = observations
@@ -168,6 +176,27 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
 
     def mandate(self, run: RunRecord, /) -> Mandate:
         return self._mandate
+
+    def check_lease(self) -> None:
+        """Once the person interrupted a command, the drive stops as soon as that command's step
+        is settled on the journal (state and event): :class:`~slimx_agent.objective.LeaseLost`,
+        which ends the drive without writing anything more."""
+        if self._interrupted() and self._all_settled():
+            raise LeaseLost("interrupted by the person (SIGINT)")
+
+    def _all_settled(self) -> bool:
+        for run in self._store.runs():
+            recorded = {
+                str(event.get("agent_step_id"))
+                for event in self._store.events(run.id)
+                if event["type"] in (contracts.STEP_COMPLETED, contracts.STEP_FAILED)
+            }
+            for step in self._store.get_steps(run.id):
+                if step.status == "running":
+                    return False
+                if step.status in ("completed", "failed") and str(step.id) not in recorded:
+                    return False
+        return True
 
     def available_actions(self, run: RunRecord, /) -> Mapping[str, str | None]:
         """The host's own finish check is never the decider's to propose, and ``run_command`` is

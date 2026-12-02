@@ -622,6 +622,9 @@ RUN_RECLAIMED = "agent.run.reclaimed"
 # member's mandate revision (host-emitted). NO_PROGRESS: the progress signature stayed unchanged
 # or an action that already ran was proposed again, and the run paused. ACTION_RETRIED: a
 # replay-safe action whose outcome was not observed was retried (once per action).
+# BUDGET_REVISED: the host recorded a member's change to the run's budgets, which are outside
+# the mandate digest (old and new values; host-emitted). OUTCOME_RESOLVED: a member said
+# whether an action whose outcome was unknown happened (host-emitted, with who decided).
 DECISION_MADE = "agent.decision.made"
 GUIDANCE_APPLIED = "agent.guidance.applied"
 MANDATE_ASKED = "agent.mandate.asked"
@@ -629,6 +632,8 @@ MANDATE_REFUSED = "agent.mandate.refused"
 MANDATE_REVISED = "agent.mandate.revised"
 NO_PROGRESS = "agent.run.no_progress"
 ACTION_RETRIED = "agent.action.retried"
+BUDGET_REVISED = "agent.budget.revised"
+OUTCOME_RESOLVED = "agent.outcome.resolved"
 
 EVENT_TYPES: tuple[str, ...] = (
     RUN_CREATED,
@@ -666,4 +671,6 @@ EVENT_TYPES: tuple[str, ...] = (
     MANDATE_REVISED,
     NO_PROGRESS,
     ACTION_RETRIED,
+    BUDGET_REVISED,
+    OUTCOME_RESOLVED,
 )

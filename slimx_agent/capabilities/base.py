@@ -87,7 +87,16 @@ def redact(text: str) -> str:
     return text
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def safe_text(text: str) -> str:
+    """``text`` with every lone surrogate (an undecodable file name, say) written as an escape
+    (``\\udcff``), so it can always be encoded as UTF-8."""
+    return _SURROGATE.sub(lambda match: f"\\u{ord(match.group()):04x}", text)
+
+
 def observe(sink: ObservationSink, text: str, **refs: Any) -> dict[str, Any]:
-    """Redact and store ``text``; the output references a handler returns for it."""
-    stored = redact(text)[:MAX_OBSERVATION_CHARS]
+    """Redact and store ``text`` (always encodable); the output references a handler returns."""
+    stored = safe_text(redact(text))[:MAX_OBSERVATION_CHARS]
     return {OBSERVATION_REF: sink.put(stored), **refs}

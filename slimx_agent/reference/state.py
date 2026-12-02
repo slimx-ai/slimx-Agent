@@ -25,8 +25,9 @@ import hashlib
 import json
 import os
 import re
+import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -153,18 +154,44 @@ def record_revision(
     by: str,
     actor: str = "local-user",
 ) -> list[str]:
-    """Record ``agent.mandate.revised`` (old and new digests, what changed, who) when the
-    mandate or the run's model-call budget changes; what changed."""
+    """Record what a member changed, and return it. A change to the mandate's authority is
+    ``agent.mandate.revised`` (old and new digests, what changed, who). Budgets are outside the
+    digest (a raised budget does not void an approval), so a budget change is recorded apart as
+    ``agent.budget.revised``, with each budget's old and new value."""
     old_wire = config.get("mandate") or {}
     changes = mandate_changes(old_wire, new_wire, config.get("max_model_calls"), new_calls)
-    if changes:
+    old_budgets = {
+        **(old_wire.get("budgets") or {}),
+        "max_model_calls": config.get("max_model_calls"),
+    }
+    new_budgets = {**(new_wire.get("budgets") or {}), "max_model_calls": new_calls}
+    budget_names = sorted(
+        name
+        for name in {*old_budgets, *new_budgets}
+        if old_budgets.get(name) != new_budgets.get(name)
+    )
+    budget_changes = [change for change in changes if change.split(" ", 1)[0] in budget_names]
+    authority_changes = [change for change in changes if change not in budget_changes]
+    if authority_changes:
         store.append_event(
             run_id,
             contracts.MANDATE_REVISED,
             payload={
                 "old_digest": Mandate.from_wire(old_wire).digest(),
                 "new_digest": Mandate.from_wire(new_wire).digest(),
-                "changes": changes[:50],
+                "changes": authority_changes[:50],
+                "by": by,
+                "actor": actor,
+            },
+        )
+    if budget_changes:
+        store.append_event(
+            run_id,
+            contracts.BUDGET_REVISED,
+            payload={
+                "old": {name: old_budgets.get(name) for name in budget_names},
+                "new": {name: new_budgets.get(name) for name in budget_names},
+                "changes": budget_changes,
                 "by": by,
                 "actor": actor,
             },
@@ -298,14 +325,22 @@ class RecordingModel:
         return self._model.capabilities
 
     def complete(self, request: ModelRequest) -> ModelReply:
-        reply = self._model.complete(request)
+        sent = {
+            "purpose": request.purpose,
+            "messages": [{"role": m.role, "text": m.text} for m in request.messages],
+            "actions": [spec.name for spec in request.actions],
+            "json": request.reply_schema is not None,
+        }
+        try:
+            reply = self._model.complete(request)
+        except ModelRefused as refused:
+            # Every attempt is recorded, including one whose wait was ended.
+            append_line(self.path, {**sent, "reply": None, "refused": refused.reason})
+            raise
         append_line(
             self.path,
             {
-                "purpose": request.purpose,
-                "messages": [{"role": m.role, "text": m.text} for m in request.messages],
-                "actions": [spec.name for spec in request.actions],
-                "json": request.reply_schema is not None,
+                **sent,
                 "reply": {
                     "text": reply.text,
                     "calls": [
@@ -335,6 +370,7 @@ class UsageMeter:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
             saved = loaded if isinstance(loaded, dict) else {}
         self.calls = int(saved.get("calls", 0))
+        self.abandoned = int(saved.get("abandoned", 0))
         tokens, cost = saved.get("tokens"), saved.get("cost")
         self.tokens: int | None = int(tokens) if isinstance(tokens, int) else None
         self.cost: float | None = float(cost) if isinstance(cost, int | float) else None
@@ -347,17 +383,111 @@ class UsageMeter:
             self.tokens = (self.tokens or 0) + reported
         if usage.cost is not None:
             self.cost = (self.cost or 0.0) + usage.cost
+        self._save()
+
+    def abandon(self) -> None:
+        """A call whose wait was ended at its deadline: it was sent, so it counts as a call; what
+        it used is unknown."""
+        self.calls += 1
+        self.abandoned += 1
+        self._save()
+
+    def _save(self) -> None:
         if self.path is not None:
-            write_atomically(
-                self.path,
-                json.dumps({"calls": self.calls, "tokens": self.tokens, "cost": self.cost}),
+            saved = {"calls": self.calls, "tokens": self.tokens, "cost": self.cost}
+            write_atomically(self.path, json.dumps({**saved, "abandoned": self.abandoned}))
+
+
+CHARS_PER_TOKEN = 4
+
+
+def estimated_input_tokens(request: ModelRequest) -> int:
+    """A rough count of the tokens a request sends: its text and action schemas at
+    :data:`CHARS_PER_TOKEN` characters per token (an estimate; providers count differently)."""
+    chars = sum(len(message.text) for message in request.messages) + sum(
+        len(spec.name) + len(spec.description) + len(json.dumps(spec.input_schema))
+        for spec in request.actions
+    )
+    return chars // CHARS_PER_TOKEN
+
+
+DEFAULT_CALL_SECONDS = 300
+
+
+class DeadlineModel:
+    """A model port whose every call has a hard total deadline: the smaller of ``per_call``
+    seconds and what ``remaining()`` says is left of the run's wall budget. The call runs on a
+    daemon thread and the wait ends at the deadline even while the transport is still receiving
+    bytes (a read timeout alone does not end a reply that trickles in); the run then stops with
+    a reason naming the timeout, resumably.
+
+    The abandoned request is NOT cancelled: a port cannot cancel what its transport will not.
+    It may still complete at the provider (and be billed); its reply is discarded. It counts as
+    a model call (``on_abandoned``), and its usage is unknown."""
+
+    def __init__(
+        self,
+        model: ModelPort,
+        *,
+        per_call: float = DEFAULT_CALL_SECONDS,
+        remaining: Callable[[], float | None] = lambda: None,
+        on_abandoned: Callable[[], None] = lambda: None,
+    ) -> None:
+        if per_call <= 0:
+            raise ValueError("the per-call limit must be positive")
+        self._model = model
+        self._per_call = per_call
+        self._remaining = remaining
+        self._on_abandoned = on_abandoned
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return self._model.capabilities
+
+    def complete(self, request: ModelRequest) -> ModelReply:
+        limit, which, code = float(self._per_call), "the per-call limit", "model_call_seconds"
+        left = self._remaining()
+        if left is not None and left < limit:
+            limit, which, code = left, "what remained of the run's wall budget", "wall_seconds"
+        if limit <= 0:
+            raise ModelRefused(
+                "the run's wall budget is spent; no model call is made", limit="wall_seconds"
             )
+        outcome: dict[str, Any] = {}
+        done = threading.Event()
+
+        def call() -> None:
+            try:
+                outcome["reply"] = self._model.complete(request)
+            except BaseException as exc:  # noqa: BLE001 - handed to the waiting thread
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=call, name="slimx-agent-model-call", daemon=True).start()
+        if not done.wait(limit):
+            self._on_abandoned()
+            raise ModelRefused(
+                f"the model call did not finish within {limit:.1f} s ({which}); the wait was "
+                "ended and the request abandoned (it may still complete, and be billed, at the "
+                "provider)",
+                limit=code,
+            )
+        if "error" in outcome:
+            raise outcome["error"]
+        reply: ModelReply = outcome["reply"]
+        return reply
 
 
 class MeteredModel:
     """A model port that adds every reply's usage to a :class:`UsageMeter`, and stops the run as
     a budget pause when a token or cost budget is set but the model does not report that
-    usage (the budget could not hold; the reply is not used)."""
+    usage (the budget could not hold; the reply is not used). A token budget needs BOTH input
+    and output tokens: a model that reports only one of them stops the run the same way, since
+    counting half the usage would let the budget be exceeded.
+
+    ``usage_lost`` names a usage record that should exist and does not (the journal shows the
+    model was called): no budgeted call is made, since what was already spent is unknown."""
 
     def __init__(
         self,
@@ -367,34 +497,64 @@ class MeteredModel:
         max_tokens: int | None = None,
         max_cost: float | None = None,
         max_calls: int | None = None,
+        usage_lost: str = "",
     ) -> None:
         self._model = model
         self.meter = meter
         self._max_tokens = max_tokens
         self._max_cost = max_cost
         self._max_calls = max_calls
+        self._usage_lost = usage_lost
 
     @property
     def capabilities(self) -> ModelCapabilities:
         return self._model.capabilities
 
     def complete(self, request: ModelRequest) -> ModelReply:
+        budgets = (
+            ("model_calls", self._max_calls),
+            ("tokens", self._max_tokens),
+            ("cost", self._max_cost),
+        )
+        lost = next((name for name, limit in budgets if limit is not None), None)
+        if self._usage_lost and lost is not None:
+            raise ModelRefused(
+                f"{self._usage_lost}, so the run's budgets cannot be enforced; the run stops "
+                "here (restore the usage record, or start a new run)",
+                limit=lost,
+            )
         if self._max_calls is not None and self.meter.calls >= self._max_calls:
             # A budget of the run (counted across resumes), not of this process.
             raise ModelRefused(
                 f"model-call budget reached ({self.meter.calls}/{self._max_calls} calls)",
                 limit="model_calls",
             )
+        if self._max_tokens is not None:
+            # Usage is known only after a call, so a call that starts under the budget can end
+            # past it (it completes and is counted). A call whose input alone, estimated, would
+            # cross what remains is not made.
+            left = self._max_tokens - (self.meter.tokens or 0)
+            estimate = estimated_input_tokens(request)
+            if estimate > left:
+                raise ModelRefused(
+                    f"the next model call's input alone (about {estimate} tokens, estimated) "
+                    f"would exceed what remains of the token budget ({left} of "
+                    f"{self._max_tokens})",
+                    limit="tokens",
+                )
         reply = self._model.complete(request)
         self.meter.add(reply)
         usage = reply.usage
-        if (
-            self._max_tokens is not None
-            and usage.input_tokens is None
-            and (usage.output_tokens is None)
+        if self._max_tokens is not None and (
+            usage.input_tokens is None or usage.output_tokens is None
         ):
+            what = (
+                "no token usage"
+                if usage.input_tokens is None and usage.output_tokens is None
+                else "only part of its token usage"
+            )
             raise ModelRefused(
-                f"the model reported no token usage, so the token budget of {self._max_tokens} "
+                f"the model reported {what}, so the token budget of {self._max_tokens} "
                 "cannot be enforced; the run stops here",
                 limit="tokens",
             )

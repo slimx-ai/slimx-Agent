@@ -297,6 +297,9 @@ class DecisionContext:
     # The host's reason for not accepting the last finish (rejected, or verification queued),
     # until the next decision that is not a finish; empty otherwise.
     finish_verdict: str = ""
+    # The first decision of this drive: what a decider remembers from earlier drives may be
+    # stale (the world may have changed between drives).
+    first_of_drive: bool = False
 
 
 @dataclass(frozen=True)
