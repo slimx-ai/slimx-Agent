@@ -384,17 +384,20 @@ progress: the person interrupted the process).
 **Stalls and the reflection turn.** Before a `no_progress` or `repeated_action` pause the
 decider gets one reflection turn: the next decision context carries `reflection` naming the
 stall, and the decision is recorded with it (`agent.decision.made` `reflection`). A decision
-whose actions all already ran under the same progress signature (the engine's own record that
-nothing has changed since) is not run: each action is skipped with `agent.step.skipped`
+whose actions all already ran under the same progress signature is not run unless fresh host
+fingerprints show an outside change: each action is skipped with `agent.step.skipped`
 (`reason_code: "repeated_action"`), before the reflection and at the pause alike, and the
 decision is recorded with `repeated: true`. If the reflection decision changes nothing (its
 signature is unchanged again, or it proposes only actions that already ran in this run, a
-revert included), the run pauses. A stall gets one reflection, counted as a decision (and, for
-the native strategy, as model calls); progress or guidance resets it. A resumed drive restores
+revert included), the run pauses unless fresh host evidence shows an outside change. A stall
+gets one reflection, counted as a decision (and, for
+the native strategy, as model calls); progress, guidance or a detected outside workspace change
+resets it. A resumed drive restores
 it from the decision log, a reflection owed when the drive stopped included (it is given
 first). A resume of a stalled run gets no new allowance: a stall of writes, edits or commands
 that had its reflection pauses again (`no_progress`) before the decider is asked, unless
-guidance was given; a drive is a new epoch for reads only, so a read stall gets one new
+guidance was given or the host detected an outside workspace change; a drive is a new epoch for
+reads only, so a read stall gets one new
 reflection per resume, as a new stall ended by the stall rule within a few decisions. An action
 the mandate asks about parks at
 `awaiting_approval` with `agent.mandate.asked`, which records the mandate and action digests; a
@@ -429,6 +432,15 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   references except the fresh `observation` reference (`objective.OBSERVATION_REF`), plus a
   digest of each one's `observation_text`. New content counts as progress; an identical repeat,
   such as re-reading an unchanged file, does not.
+- **`world_fingerprint(run) -> str | None`** (optional, in process only) supplies fresh host
+  evidence before a decision, after its model reply and after settled actions. An outside
+  change resets repeat and reflection state; changes during actions only update the baseline,
+  so metadata-only command loops still stall. The engine persists the last fingerprint in
+  `agent.decision.made` and `agent.run.paused` as `world_fingerprint` (string or null), and
+  records a reset as `world_changed: true` on the decision or a pause before it, so a model
+  budget refusal cannot lose the reset on resume. Missing seams, old events or
+  unavailable fingerprints retain the existing outcome-based rule; in particular outside
+  edits cannot be detected beyond the reference host's 20,000-entry or 128-MiB bound.
 - **`available_actions(run)`** (optional) returns `{name: reason}` for registered actions the host
   withholds now; they reach the decider as `unavailable_actions` and stay refusable by policy.
 - **`observation_text(run, step)`** (optional) returns the bounded, redacted text of a settled
@@ -451,7 +463,13 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   for an unusable reply, then falls back to the next weaker format and remembers it. It answers
   `update_notes`, `read_observation` and `describe_action` itself (L0, never dispatched), keeps a
   rolling progress log and working notes in its checkpoint, and refers to oversized observations
-  by reference instead of inlining them. Every request is assembled against one budget (the
+  by reference instead of inlining them. Only observations and deferred reads carried by a
+  request that got a reply are acknowledged; omitted entries remain owed, and entries that
+  cannot fit even alone in their available section are named and released. A log entry may
+  retain `unshown_text` (at most twice `observation_chars`) when no readable store reference
+  exists; it is removed after acknowledgment and bounded by the rolling log. Older checkpoints
+  default to no fallback excerpt, with no format-version change. Every request is assembled
+  against one budget (the
   model's context less its output reserve) that counts the messages and the declared tool
   schemas, at `chars_per_token` characters per token with every character outside ASCII counted
   as a whole token: the mandatory parts (rules, reply format, the objective and mandate summary
@@ -492,8 +510,9 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   outcome is not progress by itself.
   The native strategy follows these reports: the files a complete report names leave its working
   set (a listed change without `applied: false` counts as kept, and counts that disagree with
-  their lists make the report incomplete), an incomplete report keeps only what the host's view
-  shows unchanged, and a complete report that names no change keeps it. Any other settled action
+  their lists make the report incomplete), an incomplete report retains explicitly reported
+  kept/direct paths in the evidence and keeps only other files the host's view shows unchanged,
+  and a complete report that names no change keeps it. Any other settled action
   not fixed at L0 counts as a change of unknown extent. It states the standing evidence near the
   end of each request: the files the run changed and each command line as JSON strings, the last
   result of each distinct command (exit code, step, whether the workspace has changed since),
@@ -515,9 +534,11 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   check command as its own `finish_check` action, run by that runner, and decides that finish
   from the action's exit code. A check that passed on the workspace as it is verifies a later
   finish without running again; after a check that did not pass, a later finish runs it again
-  (what it checks may lie outside the workspace), at most three times in a row on the same
+  (what it checks may lie outside the workspace), at most three executed checks in a row on the same
   content (`MAX_CHECK_RUNS`), after which a finish on that content is rejected on the last
-  result without running it. Its journal is the record of
+  result without running it. Skipped checks and refusals without a result settle their own
+  finish as rejected but neither spend the cap nor supply a reusable verdict. Its journal is the
+  record of
   the run's configuration: `agent.run.created`, `agent.run.resumed`, `agent.mandate.revised`
   and `agent.budget.revised` carry the whole configuration (`config`) and its digest
   (`state_digest`), and `run.json` is written after, as their copy; when the copy and the
@@ -571,6 +592,16 @@ A runner MUST:
 - list every change it keeps in the workspace (`changed`, `deleted`) and every change it sees
   made there directly (`direct_changes`), or report `changes_listed=False`;
 - return a `CommandResult` whose fields have the declared types.
+
+A partial apply is not transactional: `changed` and `deleted` list only the paths successfully
+kept, `applied=True` applies to those lists, and `not_applied` names the failure and paths not
+kept; `changes_listed=False` keeps the report incomplete. With none kept, `applied=False`
+retains its existing meaning. No result fields are added: `checked_result` checks every kept
+path, `changed`/`deleted` references name the kept subset, and `workspace_change` reports
+`unknown` without complete counts. The example snapshot includes the root as `.` (type and
+permission bits, no modification time), counting it against the entry bound; `writes_allowed`
+refuses `.` as a noncanonical file path and `checked_result` reports a host fault. An unreadable
+or replaced root makes the report incomplete.
 
 The package cannot ensure any of these, and checks what it cheaply can. It cannot tell a runner
 that lists fewer changes than it made: the native strategy's working set then trusts that report

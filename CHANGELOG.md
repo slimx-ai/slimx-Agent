@@ -414,7 +414,11 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   mandate, while a lock file another process creates and removes meanwhile is not) and reports
   `changes_listed=False` when its bounded snapshot cannot cover the workspace, cannot read an
   entry, or a change could not be kept. Every entry counts against that snapshot's bound
-  (directories, links and special files as well as regular files), and the walk stops there.
+  (the root as `.`, directories, links and special files as well as regular files), and the walk
+  stops there. The mandate refuses `.` as a noncanonical file path, so a direct root change
+  reaches `checked_result` and fails closed. A partial apply reports only the kept paths with
+  `applied=True`, names the failure and unkept paths in `not_applied`, and remains incomplete;
+  the strategy retains those known changes in its evidence.
   A strategy given a workspace probe (`NativeDecider(workspace=...)`,
   returning a `WorkspaceView`: the host's fingerprint and a digest per file; the reference host
   gives one) takes it once per decision: at the start of a drive, and whenever the fingerprint
@@ -430,11 +434,12 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   numbers, exit codes, enumerated words, and every file name and command line as a JSON string;
   no command output (it is in the fenced observations); the sentence that the check passed is
   built only from the host's check line (`NativeDecider(check=...)`) and its check record. An
-  observation counts as shown only once a request carrying it got a reply: one the drive
-  stopped before showing (a call budget, an interrupt, a refused call) stays owed in the
-  checkpoint and is shown with the first request after the resume, under the same budget rules
-  as any new observation (its text from the engine, or from the observation store when the
-  engine does not give it again); so do reads asked beside actions. A checkpoint written before
+  observation counts as shown only once a request carrying it got a reply: one omitted by a
+  stopped drive or a tight context stays owed under the same budget rules as a new observation;
+  so do reads asked beside actions, acknowledged individually. An entry that cannot fit even
+  alone in its available section is named and released. Without a readable store reference,
+  the log retains a bounded `unshown_text` excerpt until delivery; older checkpoints need no
+  migration. A checkpoint written before
   this restores with nothing owed.
 - **Every dispatched command runs; a repeat is no progress.** Every command that is dispatched
   runs, and no earlier result is given in its place; a decision that only repeats actions
@@ -473,7 +478,8 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   link targets (file and directory links, never followed), with size and modification time for
   content inside the metadata directories; it is bounded at 20,000 entries and 128 MiB of content
   (`FINGERPRINT_MAX_ENTRIES`, `FINGERPRINT_MAX_BYTES`; about 0.7 s per fingerprint at the bound,
-  taken before and after each command and once per decision), past which it raises
+  taken by command and strategy probes, plus engine probes before decisions, after model
+  replies and after settled actions), past which it raises
   `WorkspaceTooLarge`, recognition is off for the run and the strategy goes on without a view.
   The finish check's "unchanged workspace" test (`workspace_digest`) is the same fingerprint
   without the bound, so a mode-only change makes the check run again; with a runner that runs
@@ -482,13 +488,15 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   without `apply` keeps no change, modification times and permission bits included). The
   host's finish check runs whenever a finish needs it: when no check has run on the workspace
   as it is, and again for a later finish after a check that did not pass (what it checks may
-  lie outside the workspace), at most three times in a row on the same content
+  lie outside the workspace), at most three executed checks in a row on the same content
   (`reference.host.MAX_CHECK_RUNS`), after which a finish on that content is rejected on the
   last result without running it; a check that passed on the workspace as it is verifies a
-  later finish without running again. A reply may batch up to
+  later finish without running again. Skipped checks and refusals without a result neither
+  spend the cap nor supply a reusable verdict. A reply may batch up to
   `max_reads_per_turn` (8) fixed-L0
   reads beside `max_actions_per_turn` (4) other actions, and the strategy's own reads asked
-  beside other actions are answered in the next request instead of costing a turn of their own.
+  beside other actions are answered in the next request with room instead of costing a turn of
+  their own.
 - **For hosts: what changed in the command references and the wire.** `workspace_change(result)`
   lost its `runner` parameter. `changed_count` and `deleted_count` now count the changes kept
   (0 when they were discarded), and `direct_count` is new. A runner that attests no isolation
@@ -520,16 +528,18 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   wire) names the stall, the native strategy's request (purpose `reflect`) says what stalled and
   asks it to finish if the objective is met, take a different action or ask a member, and the
   decision is recorded with `reflection`. A decision whose actions all already ran under the
-  same progress signature (the engine's own record that nothing has changed since) is not run:
+  same progress signature is not run unless fresh host fingerprints show an outside change:
   its actions are skipped (`agent.step.skipped`, `reason_code: "repeated_action"`, left out of
   the progress signature; the decision records `repeated: true`), before the reflection and at
   the pause alike, so a resume never runs them. If the reflection decision changes nothing (an
   unchanged signature again, or only actions that already ran in the run, a revert included),
-  the run pauses. One reflection per stall, counted as a decision and a model call; the engine
+  the run pauses unless fresh host evidence shows an outside change. One reflection per stall,
+  counted as a decision and a model call; the engine
   restores it from the decision log on resume, including a reflection owed when the drive
   stopped. A resume of a stalled run gets no new allowance: a stall of writes, edits or
   commands that had its reflection pauses again (`no_progress`) before the decider is asked,
-  unless guidance was given; a drive is a new epoch for reads only, so a read stall gets one new
+  unless guidance was given or the host detected an outside workspace change; a drive is a new
+  epoch for reads only, so a read stall gets one new
   reflection per resume, as a new stall. A stall now costs at most one more model call than
   before.
 - **Unknown outcomes a member can settle.** `slimx-agent pending` lists an action left
