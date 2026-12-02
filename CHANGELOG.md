@@ -517,7 +517,15 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   from the directory themselves and check it again: a change the policy would not have allowed
   fails the delegation (`policy_violation`) with the delta kept. Only an explicit environment
   allowlist reaches an adapter, and a credential-like name is refused in it; guidance an agent
-  cannot take is recorded and refused, never dropped. No kernel behaviour changes.
+  cannot take is recorded and refused, never dropped. The budget seam with a parent run:
+  `effective_budget(budget, mandate, remaining=None)` caps the delegation's wall time, tokens,
+  cost and actions (`DelegationBudget.max_actions`) by the mandate and by the parent's
+  `RemainingBudget`, and refuses a remainder that is unknown or used up; the result's
+  `consumed` (`Consumption`: usage with its basis, wall seconds measured by the runner, observed
+  actions or `None`) is what the parent subtracts with `remaining_after`, where an unknown
+  consumption makes the parent's remainder unknown rather than untouched. An action budget is
+  enforced by refusing further actions where the agent asks first, otherwise by interrupting.
+  No kernel behaviour changes.
 - **Claude Code adapter** (`slimx_agent.adapters.claude_code`, new optional extra `claude`:
   `claude-agent-sdk>=0.2.189,<0.3`; never imported by the core). `ClaudeCodeAgent` drives the
   SDK's long-lived client (guidance, interrupt, resume with a `state_dir`). Every tool call
@@ -533,10 +541,16 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   workspace, auto memory off, non-essential traffic off and the CLI's credential scrub for its
   tools on; the adapter reads no credential. Tests use a scripted double built from the SDK's own
   types; an opt-in live test (`SLIMX_LIVE_CLAUDE=1`) and `examples/delegate_claude_code.py` are
-  the only places the CLI starts. The `dev` extra pins `claude-agent-sdk==0.2.189` (its wheel
-  bundles the CLI, about 170 MB); `scripts/verify_distribution.py` checks that the SDK stays
-  behind the `claude` extra, that the core install refuses the adapter by naming the extra, and
-  that a `[claude]` install imports it.
+  the only places the CLI starts. The default development install does not download the SDK
+  (its wheel bundles the CLI, about 170 MB): there the adapter's tests skip and
+  `scripts/check_coverage.py` leaves the adapter out of the total. A new extra `claude-test`
+  pins `claude-agent-sdk==0.2.189`, and a third CI job (Python 3.12) installs
+  `.[dev,service,claude-test]`, runs mypy against the SDK's real types and the adapter's tests,
+  and enforces the adapter's floor (`check_coverage.py --extra claude`) and the `[claude]`
+  install (`verify_distribution.py --extra claude`). The main jobs' distribution check still
+  proves that a core-only install refuses the adapter by naming the extra, and that the SDK stays
+  behind the `claude` extra. The import-tier guard reads module sources without importing them,
+  so it checks the adapter everywhere.
 
 ### Changed
 

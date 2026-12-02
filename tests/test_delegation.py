@@ -35,6 +35,7 @@ from slimx_agent.delegation import (
     OBSERVATION_PER_ACTION,
     OTHER,
     READ,
+    REASON_ACTION_BUDGET,
     REASON_ASKER_DENIED,
     REASON_CAPABILITY_NOT_OFFERED,
     REASON_HOST_ERROR,
@@ -57,6 +58,7 @@ from slimx_agent.delegation import (
     AgentCapabilities,
     BudgetEvent,
     CapabilityResult,
+    Consumption,
     ContextReference,
     DecisionEvent,
     DelegateAction,
@@ -74,12 +76,14 @@ from slimx_agent.delegation import (
     GuidanceRefused,
     HostCapability,
     ProgressEvent,
+    RemainingBudget,
     WorkspaceDelta,
     authority_summary,
     delegation_environment,
     effective_budget,
     path_inside,
     redact,
+    remaining_after,
     run_delegation,
     snapshot_workspace,
     start_delegation,
@@ -555,6 +559,187 @@ def test_the_budget_is_capped_by_the_mandate(workspace):
     agent = FakeExternalAgent([Finish()])
     run_delegation(agent, request_for(workspace), mandate)
     assert agent.session.request.budget.max_wall_seconds == 60.0
+
+
+# --------------------------------------------------------------------------- the parent's budget
+
+
+@pytest.mark.parametrize(
+    ("own", "mandate_limits", "remaining", "expected"),
+    [
+        (
+            DelegationBudget(max_wall_seconds=600, max_tokens=10_000, max_cost=2.0, max_actions=50),
+            Budgets(max_wall_seconds=1800, max_tokens=20_000, max_cost=5.0),
+            RemainingBudget(tokens=4_000, cost=0.5, wall_seconds=120.0, actions=7),
+            DelegationBudget(max_wall_seconds=120.0, max_tokens=4_000, max_cost=0.5, max_actions=7),
+        ),
+        (
+            DelegationBudget(),
+            Budgets(max_wall_seconds=None),
+            RemainingBudget(tokens=900, actions=3),
+            DelegationBudget(max_tokens=900, max_actions=3),
+        ),
+        (
+            DelegationBudget(max_wall_seconds=30, max_tokens=100, max_cost=0.1, max_actions=2),
+            Budgets(max_wall_seconds=60),
+            RemainingBudget(tokens=5_000, cost=9.0, wall_seconds=999.0, actions=40),
+            DelegationBudget(max_wall_seconds=30, max_tokens=100, max_cost=0.1, max_actions=2),
+        ),
+        (
+            DelegationBudget(max_turns=4),
+            Budgets(max_wall_seconds=60, max_tokens=50, max_cost=0.0),
+            None,
+            DelegationBudget(max_turns=4, max_wall_seconds=60.0, max_tokens=50, max_cost=0.0),
+        ),
+    ],
+)
+def test_the_budget_never_exceeds_the_mandate_or_what_the_parent_has_left(
+    own, mandate_limits, remaining, expected
+):
+    budget = effective_budget(own, make_mandate(budgets=mandate_limits), remaining)
+    assert budget == expected
+    for name, field_name in (
+        ("tokens", "max_tokens"),
+        ("cost", "max_cost"),
+        ("wall_seconds", "max_wall_seconds"),
+        ("actions", "max_actions"),
+    ):
+        left = None if remaining is None else getattr(remaining, name)
+        if left is not None:
+            assert getattr(budget, field_name) <= left, name
+
+
+def test_an_unknown_or_used_up_remainder_refuses_the_delegation(workspace):
+    mandate = make_mandate()
+    with pytest.raises(DelegationError, match="remaining cost, tokens budget is unknown"):
+        effective_budget(
+            DelegationBudget(), mandate, RemainingBudget(unknown=frozenset({"tokens", "cost"}))
+        )
+    with pytest.raises(DelegationError, match="no tokens, actions budget left"):
+        effective_budget(DelegationBudget(), mandate, RemainingBudget(tokens=0, actions=0))
+    agent = FakeExternalAgent([Finish()])
+    with pytest.raises(DelegationError, match="unknown"):
+        start_delegation(
+            agent,
+            request_for(workspace),
+            mandate,
+            remaining=RemainingBudget(unknown=frozenset({"actions"})),
+        )
+    assert agent.sessions == []  # nothing started
+
+
+def test_the_agent_sees_the_budget_capped_by_what_the_parent_has_left(workspace):
+    agent = FakeExternalAgent([Finish()])
+    remaining = RemainingBudget(tokens=700, cost=0.25, wall_seconds=45.0, actions=5)
+    run_delegation(agent, request_for(workspace), make_mandate(), remaining=remaining)
+    seen = agent.session.request.budget
+    assert (seen.max_tokens, seen.max_cost, seen.max_wall_seconds, seen.max_actions) == (
+        700,
+        0.25,
+        45.0,
+        5,
+    )
+
+
+def test_the_result_reports_what_was_consumed_for_the_parent_to_subtract(workspace):
+    usage = DelegateUsage(tokens=300, tokens_basis=REPORTED, cost=0.04, cost_basis=ESTIMATED)
+    agent = FakeExternalAgent(
+        [Act(read("src/app.py")), Act(write("src/x.py", "w2")), Usage(usage), Finish()]
+    )
+    remaining = RemainingBudget(tokens=1_000, cost=1.0, wall_seconds=600.0, actions=10)
+    outcome = run_delegation(agent, request_for(workspace), make_mandate(), remaining=remaining)
+    consumed = outcome.result.consumed
+    assert consumed.usage == usage and consumed.actions == 2
+    assert consumed.wall_seconds is not None and 0 <= consumed.wall_seconds < 30
+    assert consumed.unknown == frozenset()
+    after = remaining_after(remaining, consumed)
+    assert (after.tokens, after.cost, after.actions) == (700, pytest.approx(0.96), 8)
+    assert after.wall_seconds == pytest.approx(600.0 - consumed.wall_seconds)
+    assert after.unknown == frozenset()
+    json.dumps(outcome.result.to_dict())
+
+
+def test_an_unknown_consumption_makes_the_parents_remainder_unknown(workspace):
+    capabilities = AgentCapabilities(approvals=APPROVALS_NONE, action_events=False)
+    agent = FakeExternalAgent([Act(write("src/x.py")), Finish()], capabilities=capabilities)
+    remaining = RemainingBudget(tokens=1_000, cost=None, wall_seconds=600.0, actions=10)
+    outcome = run_delegation(agent, request_for(workspace), make_mandate(), remaining=remaining)
+    consumed = outcome.result.consumed
+    assert consumed.usage == UNKNOWN_USAGE  # unknown stays unknown, never zero
+    assert consumed.actions is None  # the agent does not observe each action
+    assert consumed.unknown == frozenset({"tokens", "cost", "actions"})
+    after = remaining_after(remaining, consumed)
+    assert after.unknown == frozenset({"tokens", "actions"})  # limited, consumption unknown
+    assert (after.tokens, after.actions, after.cost) == (None, None, None)  # cost: no limit
+    assert after.wall_seconds is not None and after.wall_seconds < 600.0
+    with pytest.raises(DelegationError, match="unknown"):
+        effective_budget(DelegationBudget(), make_mandate(), after)
+    # An unknown remainder stays unknown; an overspent figure is left at zero.
+    again = remaining_after(
+        after,
+        Consumption(DelegateUsage(tokens=5, tokens_basis=REPORTED), wall_seconds=9999.0, actions=1),
+    )
+    assert again.unknown == frozenset({"tokens", "actions"}) and again.wall_seconds == 0
+
+
+def test_the_action_budget_refuses_further_actions_where_the_agent_asks_first(workspace):
+    agent = FakeExternalAgent(
+        [
+            Act(read("src/app.py", "r1")),
+            Act(write("src/a.py", "w1")),
+            Act(write("src/b.py", "w2")),
+            Finish(),
+        ]
+    )
+    request = request_for(workspace, budget=DelegationBudget(max_actions=2))
+    outcome = run_delegation(agent, request, make_mandate())
+    (refusal,) = outcome.result.refused
+    assert refusal.reason_code == REASON_ACTION_BUDGET and refusal.action_id == "w2"
+    assert outcome.delta.created == ("src/a.py",)
+    assert outcome.result.consumed.actions == 2 and outcome.result.status == COMPLETED
+
+
+def test_an_action_asked_about_twice_counts_once(workspace):
+    agent = FakeExternalAgent(
+        [Act(write("src/a.py", "w1")), Act(write("src/a.py", "w1")), Finish()]
+    )
+    request = request_for(workspace, budget=DelegationBudget(max_actions=1))
+    outcome = run_delegation(agent, request, make_mandate())
+    assert outcome.result.refused == ()
+
+
+def test_the_action_budget_interrupts_an_agent_that_does_not_ask(workspace):
+    capabilities = AgentCapabilities(approvals=APPROVALS_NONE, action_events=True, interrupt=True)
+    agent = FakeExternalAgent(
+        [Act(write("src/a.py")), Act(write("src/b.py")), Block(), Finish()],
+        capabilities=capabilities,
+    )
+    request = request_for(workspace, budget=DelegationBudget(max_actions=1))
+    outcome = run_delegation(agent, request, make_mandate())
+    (stop,) = events_of(outcome, BudgetEvent)
+    assert (stop.limit, stop.value, stop.maximum) == ("actions", 2, 1)
+    assert outcome.result.status == INTERRUPTED and outcome.result.error.code == ERROR_BUDGET
+    assert outcome.result.consumed.actions == 2  # what really happened, for the parent
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: RemainingBudget(tokens=-1),
+        lambda: RemainingBudget(cost=float("nan")),
+        lambda: RemainingBudget(actions=1.5),
+        lambda: RemainingBudget(unknown={"tokens"}),
+        lambda: RemainingBudget(unknown=frozenset({"turns"})),
+        lambda: RemainingBudget(tokens=5, unknown=frozenset({"tokens"})),
+        lambda: Consumption(usage={"tokens": 1}),
+        lambda: Consumption(wall_seconds=-1.0),
+        lambda: Consumption(actions=-2),
+        lambda: DelegationBudget(max_actions=0),
+    ],
+)
+def test_budget_values_are_validated(build):
+    with pytest.raises((ValueError, TypeError)):
+        build()
 
 
 # --------------------------------------------------------------------------- guidance

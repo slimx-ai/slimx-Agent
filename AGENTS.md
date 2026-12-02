@@ -101,5 +101,17 @@ Rules for coding agents and contributors working in this repository.
   python scripts/verify_distribution.py
   ```
 
+  The default install does not download the Claude Agent SDK: the adapter's tests skip, and the
+  coverage gate leaves the adapter out of the total. When you change the adapter, also run its
+  own gate (the `claude-adapter` CI job, one Python version):
+
+  ```bash
+  pip install -e '.[dev,service,claude-test]'
+  mypy
+  pytest tests/test_claude_code_adapter.py --cov --cov-report=json:coverage.json
+  python scripts/check_coverage.py coverage.json --extra claude
+  python scripts/verify_distribution.py --extra claude
+  ```
+
 - Tests stay offline and deterministic: no provider, database, host service, credentials, or
   GPU.

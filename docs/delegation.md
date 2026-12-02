@@ -12,9 +12,9 @@ not claim control or observation the harness does not give it. What crosses the 
 
 | Contract | Carries |
 | --- | --- |
-| `DelegationRequest` | objective, deliverables, workspace (absolute path, the delegate's working directory), `ContextReference`s, offered `HostCapability`s (name, description, schema in the engine's subset, effect level), the authority rendered from the mandate and its digest, `DelegationBudget` (turns, wall seconds, tokens, cost), an optional session to resume, an optional model or agent variant, an optional output schema |
+| `DelegationRequest` | objective, deliverables, workspace (absolute path, the delegate's working directory), `ContextReference`s, offered `HostCapability`s (name, description, schema in the engine's subset, effect level), the authority rendered from the mandate and its digest, `DelegationBudget` (turns, wall seconds, tokens, cost, actions), an optional session to resume, an optional model or agent variant, an optional output schema |
 | events | `started` (session, agent, version, model), `progress`, `action` (kind, bounded redacted summary, outcome, exit code where known), `approval_requested`, `usage`, `finished` (text, structured output), `failed` (typed error), `interrupted`; and the runner's own `decision`, `guidance`, `budget_exhausted` records |
-| `DelegationResult` | status (`completed`, `failed`, `interrupted`), summary, session reference, usage, counts of observed actions by kind, `control`, `observation`, what the host refused, violations, typed error, structured output |
+| `DelegationResult` | status (`completed`, `failed`, `interrupted`), summary, session reference, usage, counts of observed actions by kind, `control`, `observation`, what the host refused, violations, typed error, structured output, what it consumed (`Consumption`) |
 
 Action kinds: `read`, `file_change`, `command`, `web`, `tool_call` (an offered host capability),
 `subagent`, `internal` (the harness's own bookkeeping: its task list, the output of its own
@@ -61,7 +61,7 @@ search the harness's provider runs); a mandate admits them only through its scop
 `send_guidance`, `interrupt`, `close`, `wait`); `run_delegation(...)` runs one to its end. It:
 
 1. resolves the workspace, sets the request's authority text and mandate digest from the mandate,
-   and caps the budget by the mandate's budgets;
+   and caps the budget by the mandate's budgets and by what the parent run has left (below);
 2. builds the tools' environment from an explicit allowlist (default `PATH`, `LANG`, `LC_ALL`,
    `LC_CTYPE`, `TZ`, `TERM`) and refuses a credential-like name in it;
 3. snapshots the workspace (path → content digest, executable bit, link target; `.git` included;
@@ -71,7 +71,9 @@ search the harness's provider runs); a mandate admits them only through its scop
    against the capability's schema again;
 5. enforces `max_wall_seconds` itself and interrupts once a reported `max_tokens` or `max_cost`
    is passed (an agent that cannot be interrupted is closed; one that does not stop within the
-   grace period is closed, then given up as `did_not_stop`);
+   grace period is closed, then given up as `did_not_stop`); `max_actions` refuses further
+   actions where the agent asks before each one, and otherwise interrupts once more actions are
+   observed (actions in flight may overshoot, and are reported);
 6. computes the delta from the directory (created, modified, deleted, with digests), never from
    the harness's report, and checks every change again: a non-canonical path, something that is
    neither a file nor a symbolic link, a link pointing outside the workspace, or a change the
@@ -85,6 +87,30 @@ search the harness's provider runs); a mandate admits them only through its scop
 
 Guidance is never silently dropped: when the agent cannot take guidance while it runs, or the
 session has ended, the runner records the refusal and raises `GuidanceRefused`.
+
+## Budgets and the parent run
+
+A standalone delegation is bounded by its own `DelegationBudget` capped by the mandate's limits.
+Inside a larger run (the engine integration), the parent passes what it has left:
+
+```python
+budget = effective_budget(request.budget, mandate, remaining)  # what start_delegation applies
+outcome = run_delegation(agent, request, mandate, remaining=remaining)
+remaining = remaining_after(remaining, outcome.result.consumed)
+```
+
+- `RemainingBudget(tokens, cost, wall_seconds, actions, unknown)`: `None` means the parent sets
+  no limit on that figure; a figure in `unknown` is limited but its remainder cannot be told.
+  Whether a delegate's own actions count against the parent's `actions` is the parent's choice.
+- `effective_budget` never gives the delegate more than the mandate allows or the parent has
+  left, and refuses (`DelegationError`) when a remaining figure is unknown or used up: an
+  unknown remainder cannot bound anything.
+- `DelegationResult.consumed` (`Consumption`) is in the same units: `usage` (tokens and cost, each
+  `reported`, `estimated` or `unknown`), `wall_seconds` measured by the runner, and `actions`
+  observed (`None` when the agent does not observe each action).
+- `remaining_after` subtracts it, never below zero (an estimated cost is subtracted as it
+  stands). A limited figure whose consumption is unknown becomes **unknown**, not untouched, so
+  the next delegation against it is refused until the parent settles it.
 
 ## Claude Code (`slimx_agent.adapters.claude_code`, extra `claude`)
 
@@ -192,6 +218,7 @@ environment is confined with a dedicated `CODEX_HOME` and `shell_environment_pol
 - The symbolic-link check is made when an action is decided; a link swapped in afterwards is
   caught only by the delta check.
 - Paths are matched literally and case-sensitively, as in the engine.
-- Budgets are capped by the mandate's limits, not carved from what the parent run has already
-  spent; the host accounts for the parent's consumption.
+- It does not account for the parent run by itself: the parent passes its `RemainingBudget` and
+  subtracts the result's `consumed`. Token and cost limits bind only as far as the harness
+  reports usage while it runs.
 - Redaction of logged text is a best effort for logs, never a boundary.

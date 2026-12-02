@@ -15,12 +15,14 @@
    and run one standalone objective with a scripted model.
 4. Service install: another fresh environment with ``wheel[service]``; ``GET /health`` must
    report the installed metadata version.
-5. Claude install: another fresh environment with ``wheel[claude]``; the Claude Code adapter
-   imports and reports its capabilities. Claude Code itself is never started.
+5. Claude install, only with ``--extra claude`` (the Claude Code adapter's own CI job, instead of
+   steps 3 and 4): a fresh environment with ``wheel[claude]``; the adapter imports and reports
+   its capabilities. Claude Code itself is never started.
 
 Network access is used only to install dependencies from the package index; no provider,
 database, or host service is contacted. ``uv`` is used when available, else ``venv`` + ``pip``.
-Usage: ``python scripts/verify_distribution.py [--keep]``. Prints a JSON evidence summary.
+Usage: ``python scripts/verify_distribution.py [--extra claude] [--keep]``. Prints a JSON
+evidence summary.
 """
 
 from __future__ import annotations
@@ -289,6 +291,11 @@ def _smoke(python: Path, code: str, cwd: Path) -> str:
 
 def main(argv: list[str]) -> int:
     keep = "--keep" in argv
+    rest = [argument for argument in argv if argument != "--keep"]
+    if rest not in ([], ["--extra", "claude"]):
+        print("usage: verify_distribution.py [--extra claude] [--keep]", file=sys.stderr)
+        return 2
+    claude_only = bool(rest)
     work = Path(tempfile.mkdtemp(prefix="slimx-agent-dist-"))
     try:
         version = source_version()
@@ -307,25 +314,22 @@ def main(argv: list[str]) -> int:
             return 1
         outside = work / "outside-the-source-tree"
         outside.mkdir()
-        core_python = _environment(work / "core-env", str(wheel))
-        core = _smoke(core_python, f"MODULES = {CORE_MODULES!r}\n{CORE_SMOKE}", outside)
-        service_python = _environment(work / "service-env", f"{wheel}[service]")
-        service = _smoke(service_python, SERVICE_SMOKE, outside)
-        claude_python = _environment(work / "claude-env", f"{wheel}[claude]")
-        claude = _smoke(claude_python, CLAUDE_SMOKE, outside)
-        print(
-            json.dumps(
-                {
-                    "version": version,
-                    "wheel": {"file": wheel.name, "sha256": _sha256(wheel)},
-                    "sdist": {"file": sdist.name, "sha256": _sha256(sdist)},
-                    "core_only_install": json.loads(core),
-                    "service_install_health": json.loads(service),
-                    "claude_install": json.loads(claude),
-                },
-                indent=2,
-            )
-        )
+        evidence: dict[str, object] = {
+            "version": version,
+            "wheel": {"file": wheel.name, "sha256": _sha256(wheel)},
+            "sdist": {"file": sdist.name, "sha256": _sha256(sdist)},
+        }
+        if claude_only:
+            claude_python = _environment(work / "claude-env", f"{wheel}[claude]")
+            evidence["claude_install"] = json.loads(_smoke(claude_python, CLAUDE_SMOKE, outside))
+        else:
+            core_python = _environment(work / "core-env", str(wheel))
+            core = _smoke(core_python, f"MODULES = {CORE_MODULES!r}\n{CORE_SMOKE}", outside)
+            service_python = _environment(work / "service-env", f"{wheel}[service]")
+            service = _smoke(service_python, SERVICE_SMOKE, outside)
+            evidence["core_only_install"] = json.loads(core)
+            evidence["service_install_health"] = json.loads(service)
+        print(json.dumps(evidence, indent=2))
         return 0
     finally:
         if keep:

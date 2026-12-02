@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import importlib.util
 import inspect
 import re
 import sys
@@ -212,13 +213,20 @@ def _module_level_nodes(body: list[ast.stmt]) -> list[ast.stmt]:
     return nodes
 
 
+def _source(module_name: str) -> str:
+    """A package module's source, read from its file without executing the module, so the guard
+    also checks an adapter whose optional dependency is not installed."""
+    spec = importlib.util.find_spec(f"slimx_agent.{module_name}")
+    assert spec is not None and spec.origin is not None, module_name
+    return Path(spec.origin).read_text(encoding="utf-8")
+
+
 def _module_level_imports(module_name: str, *, full: bool = False) -> set[str]:
     """Top-level package names imported at module level (lazy imports inside functions are
     deliberately excluded: host_client imports httpx only when it builds a real client).
     ``full`` keeps the whole dotted module name."""
-    module = importlib.import_module(f"slimx_agent.{module_name}")
     names: set[str] = set()
-    for node in _module_level_nodes(ast.parse(inspect.getsource(module)).body):
+    for node in _module_level_nodes(ast.parse(_source(module_name)).body):
         if isinstance(node, ast.Import):
             names |= {alias.name if full else alias.name.split(".")[0] for alias in node.names}
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
@@ -425,8 +433,7 @@ def test_the_execution_scan_sees_what_it_must(tmp_path):
 @pytest.mark.parametrize("module_name", CORE_MODULES)
 def test_no_core_module_imports_an_adapter(module_name):
     """Adapters need their own extras: the core never imports them, at any level."""
-    module = importlib.import_module(f"slimx_agent.{module_name}")
-    for node in ast.walk(ast.parse(inspect.getsource(module))):
+    for node in ast.walk(ast.parse(_source(module_name))):
         if isinstance(node, ast.ImportFrom) and node.module:
             assert not node.module.startswith("slimx_agent.adapters"), module_name
         elif isinstance(node, ast.Import):
@@ -435,6 +442,16 @@ def test_no_core_module_imports_an_adapter(module_name):
 
 def test_the_import_guard_sees_imports_inside_a_top_level_try():
     assert "claude_agent_sdk" in _module_level_imports("adapters.claude_code", full=True)
+
+
+def test_the_adapter_refuses_to_import_without_its_extra_naming_it(monkeypatch):
+    """Whether or not the SDK is installed here: with it unavailable, the adapter's import fails
+    naming the extra to install, and the core still imports."""
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)  # None means "not importable"
+    monkeypatch.delitem(sys.modules, "slimx_agent.adapters.claude_code", raising=False)
+    with pytest.raises(ImportError, match=r"pip install 'slimx-agent\[claude\]'"):
+        importlib.import_module("slimx_agent.adapters.claude_code")
+    importlib.import_module("slimx_agent.delegation")
 
 
 def test_no_agent_frameworks_anywhere():

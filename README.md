@@ -477,8 +477,8 @@ pip install "slimx-agent[service] @ https://github.com/slimx-ai/SlimX-Agent/arch
 The core install needs only pydantic. The `service` extra adds FastAPI, uvicorn, and httpx; the
 `slimx` extra adds the `slimx` model library that `slimx-agent run` uses. The `claude` extra adds
 the Claude Agent SDK for `slimx_agent.adapters.claude_code`; its platform wheel bundles the
-Claude Code CLI (about 170 MB). The `dev` extra pins the same SDK exactly, so the adapter's tests
-run against its real types.
+Claude Code CLI (about 170 MB). The development install does not download it; the `claude-test`
+extra pins it exactly for the adapter's own tests.
 Release identity and the gated release procedure are in [`docs/release.md`](docs/release.md);
 changes are in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -496,10 +496,21 @@ python scripts/check_coverage.py coverage.json
 python scripts/verify_distribution.py  # build sdist+wheel; install and import outside the tree
 ```
 
+Without the Claude Agent SDK the Claude Code adapter's tests skip and the coverage gate leaves the
+adapter out of the total. A separate CI job (Python 3.12) installs it and checks the adapter:
+
+```bash
+pip install -e '.[dev,service,claude-test]'  # the pinned SDK (about 170 MB)
+mypy                                           # the adapter against the SDK's real types
+pytest tests/test_claude_code_adapter.py --cov --cov-report=json:coverage.json
+python scripts/check_coverage.py coverage.json --extra claude
+python scripts/verify_distribution.py --extra claude
+```
+
 Tests are offline: no provider, database, or host service; models are scripted. The one live
 test (`tests/test_live_slimx.py`) is skipped unless `SLIMX_AGENT_LIVE=1` is set where model
-credentials are authorized. Contributor rules for this repository are in
-[`AGENTS.md`](AGENTS.md).
+credentials are authorized, and the Claude Code live tests unless `SLIMX_LIVE_CLAUDE=1` is.
+Contributor rules for this repository are in [`AGENTS.md`](AGENTS.md).
 
 ## License
 

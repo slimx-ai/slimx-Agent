@@ -22,7 +22,11 @@ crosses that boundary and nothing more:
   of claim;
 - :func:`start_delegation` / :func:`run_delegation`, which snapshot the workspace, run the
   session under the policy and the budgets, and afterwards compute the source delta themselves
-  from the directory, never from the harness's report.
+  from the directory, never from the harness's report;
+- the budget seam with a parent run: :func:`effective_budget` never gives a delegate more than
+  the mandate allows or the parent has :class:`RemainingBudget`, and the result's
+  :class:`Consumption` is what the parent subtracts (:func:`remaining_after`), an unknown
+  consumption making the parent's remainder unknown rather than untouched.
 
 **The enforceable boundary is the environment.** A delegate works on a prepared copy of the
 authorized source, in an isolated place with no credentials but its own, network limited to its
@@ -166,6 +170,7 @@ REASON_HOST_ERROR: Final = "host_error"
 REASON_ASKER_DENIED: Final = "asker_denied"
 REASON_SPECIAL_FILE: Final = "special_file"
 REASON_SYMLINK_ESCAPES: Final = "symlink_escapes"
+REASON_ACTION_BUDGET: Final = "action_budget_exhausted"
 
 _POLICY_TEXT: dict[str, str] = {
     REASON_OUTSIDE_WORKSPACE: "It reaches outside the delegated workspace.",
@@ -178,6 +183,9 @@ _POLICY_TEXT: dict[str, str] = {
     REASON_ASKER_DENIED: "A person declined this action.",
     REASON_SPECIAL_FILE: "It left something that is neither a file nor a symbolic link.",
     REASON_SYMLINK_ESCAPES: "It left a symbolic link that points outside the workspace.",
+    REASON_ACTION_BUDGET: (
+        "This delegation's action budget is used up: finish, and summarise what is left to do."
+    ),
 }
 
 ASK_PREFIX: Final = "needs a person's approval: "
@@ -280,19 +288,58 @@ def _limit(value: object, what: str, *, integer: bool, zero: bool = False) -> No
 class DelegationBudget:
     """Limits for one delegated session (``None``: no limit of its own). ``max_turns`` and
     ``max_cost`` go to the adapter where its harness enforces them; the runner itself enforces
-    ``max_wall_seconds`` and interrupts once a reported ``max_tokens`` or ``max_cost`` is passed.
-    :func:`start_delegation` caps each by the mandate's budgets."""
+    ``max_wall_seconds``, interrupts once a reported ``max_tokens`` or ``max_cost`` is passed, and
+    for ``max_actions`` refuses further actions where the agent asks before each one (otherwise
+    it interrupts once more actions are observed). :func:`effective_budget` caps each by the
+    mandate's budgets and by what the parent run has left."""
 
     max_turns: int | None = None
     max_wall_seconds: float | None = None
     max_tokens: int | None = None
     max_cost: float | None = None
+    max_actions: int | None = None
 
     def __post_init__(self) -> None:
         _limit(self.max_turns, "max_turns", integer=True)
         _limit(self.max_wall_seconds, "max_wall_seconds", integer=False)
         _limit(self.max_tokens, "max_tokens", integer=True)
         _limit(self.max_cost, "max_cost", integer=False, zero=True)
+        _limit(self.max_actions, "max_actions", integer=True)
+
+
+# The figures a parent run's remaining budget and a delegation's consumption share.
+TOKENS: Final = "tokens"
+COST: Final = "cost"
+WALL_SECONDS: Final = "wall_seconds"
+ACTIONS: Final = "actions"
+BUDGET_FIGURES: tuple[str, ...] = (TOKENS, COST, WALL_SECONDS, ACTIONS)
+
+
+@dataclass(frozen=True)
+class RemainingBudget:
+    """What the parent run has left, in the units a delegation consumes (the engine integration
+    passes it; a standalone delegation has none). ``None``: the parent sets no limit on that
+    figure. A figure named in ``unknown`` is limited but its remainder cannot be told (an earlier
+    consumption was unknown); its value is ``None`` and no delegation starts against it.
+    Whether a delegate's own actions count against the parent's ``actions`` is the parent's
+    choice: it passes ``actions`` only when they do."""
+
+    tokens: int | None = None
+    cost: float | None = None
+    wall_seconds: float | None = None
+    actions: int | None = None
+    unknown: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        _limit(self.tokens, "remaining tokens", integer=True, zero=True)
+        _limit(self.cost, "remaining cost", integer=False, zero=True)
+        _limit(self.wall_seconds, "remaining wall_seconds", integer=False, zero=True)
+        _limit(self.actions, "remaining actions", integer=True, zero=True)
+        unknown: object = self.unknown
+        if not isinstance(unknown, frozenset) or not unknown <= set(BUDGET_FIGURES):
+            raise ValueError("unknown must be a frozenset of tokens, cost, wall_seconds, actions")
+        if any(getattr(self, name) is not None for name in unknown):
+            raise ValueError("a figure whose remainder is unknown carries no value")
 
 
 @dataclass(frozen=True)
@@ -449,6 +496,36 @@ class DelegateUsage:
 
 
 UNKNOWN_USAGE: Final = DelegateUsage()
+
+
+@dataclass(frozen=True)
+class Consumption:
+    """What one delegation consumed, in the units of :class:`RemainingBudget`, so the parent run
+    can subtract it (:func:`remaining_after`). ``usage`` keeps each figure's basis (reported,
+    estimated, unknown); ``wall_seconds`` is measured by the runner; ``actions`` counts the
+    actions observed, and is ``None`` (unknown) when the agent does not observe each action.
+    ``None`` everywhere means unknown, never zero."""
+
+    usage: DelegateUsage = UNKNOWN_USAGE
+    wall_seconds: float | None = None
+    actions: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.usage, DelegateUsage):
+            raise TypeError("usage must be a DelegateUsage")
+        _limit(self.wall_seconds, "consumed wall_seconds", integer=False, zero=True)
+        _limit(self.actions, "consumed actions", integer=True, zero=True)
+
+    @property
+    def unknown(self) -> frozenset[str]:
+        """The figures whose consumption is not known."""
+        missing = {
+            TOKENS: self.usage.tokens is None,
+            COST: self.usage.cost is None,
+            WALL_SECONDS: self.wall_seconds is None,
+            ACTIONS: self.actions is None,
+        }
+        return frozenset(name for name, absent in missing.items() if absent)
 
 
 @dataclass(frozen=True)
@@ -700,8 +777,9 @@ class DelegationResult:
     An adapter returns what it knows: status, summary, session, usage, error, structured output,
     and the ``control`` / ``observation`` it can claim for the session that ran. The runner then
     completes it from its own records (counts of observed actions by kind, what it refused, the
-    violations its delta check found) and lowers each label to what the agent's static
-    capabilities and the runner's own evidence support. It never raises a label.
+    violations its delta check found, what the session consumed) and lowers each label to what
+    the agent's static capabilities and the runner's own evidence support. It never raises a
+    label.
     """
 
     status: str
@@ -717,6 +795,7 @@ class DelegationResult:
     structured_output: Any = None
     agent: str = ""
     model: str = ""
+    consumed: Consumption = Consumption()
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -1237,17 +1316,62 @@ def _capped[N: (int, float)](own: N | None, parent: N | None) -> N | None:
     return min(own, parent)
 
 
-def effective_budget(budget: DelegationBudget, mandate: Mandate) -> DelegationBudget:
-    """``budget`` capped by the mandate's: a delegate never gets more wall time, tokens or cost
-    than the run it belongs to allows."""
+def effective_budget(
+    budget: DelegationBudget, mandate: Mandate, remaining: RemainingBudget | None = None
+) -> DelegationBudget:
+    """``budget`` capped by the mandate's limits and, when the caller passes it, by what the
+    parent run has ``remaining``: a delegate never gets more wall time, tokens, cost or actions
+    than either allows. A remaining figure that is unknown, or used up, refuses the delegation
+    (:class:`DelegationError`): it cannot be bounded, or there is nothing left to give."""
+    if remaining is not None:
+        if remaining.unknown:
+            names = ", ".join(sorted(remaining.unknown))
+            raise DelegationError(
+                f"the parent run's remaining {names} budget is unknown; settle it first"
+            )
+        spent = [
+            name
+            for name in BUDGET_FIGURES
+            if getattr(remaining, name) is not None and getattr(remaining, name) <= 0
+        ]
+        if spent:
+            raise DelegationError(f"the parent run has no {', '.join(spent)} budget left")
+    left = remaining or RemainingBudget()
     limits = mandate.budgets
-    wall = limits.max_wall_seconds
+    wall = None if limits.max_wall_seconds is None else float(limits.max_wall_seconds)
     return DelegationBudget(
         max_turns=budget.max_turns,
-        max_wall_seconds=_capped(budget.max_wall_seconds, None if wall is None else float(wall)),
-        max_tokens=_capped(budget.max_tokens, limits.max_tokens),
-        max_cost=_capped(budget.max_cost, limits.max_cost),
+        max_wall_seconds=_capped(_capped(budget.max_wall_seconds, wall), left.wall_seconds),
+        max_tokens=_capped(_capped(budget.max_tokens, limits.max_tokens), left.tokens),
+        max_cost=_capped(_capped(budget.max_cost, limits.max_cost), left.cost),
+        max_actions=_capped(budget.max_actions, left.actions),
     )
+
+
+def remaining_after(remaining: RemainingBudget, consumed: Consumption) -> RemainingBudget:
+    """What the parent run has left after a delegation consumed ``consumed``: each limited figure
+    minus the consumption (never below zero; an estimated cost is subtracted as it stands). A
+    limited figure whose consumption is unknown becomes unknown rather than untouched; an
+    unlimited figure stays unlimited, and an unknown one stays unknown."""
+    unknown = set(remaining.unknown)
+    used: dict[str, float | int | None] = {
+        TOKENS: consumed.usage.tokens,
+        COST: consumed.usage.cost,
+        WALL_SECONDS: consumed.wall_seconds,
+        ACTIONS: consumed.actions,
+    }
+    left: dict[str, Any] = {}
+    for name in BUDGET_FIGURES:
+        value = getattr(remaining, name)
+        spent = used[name]
+        if value is None or name in unknown:
+            left[name] = None
+        elif spent is None:
+            unknown.add(name)
+            left[name] = None
+        else:
+            left[name] = max(value - spent, 0)
+    return RemainingBudget(**left, unknown=frozenset(unknown))
 
 
 def _weaker(claimed: str, ceiling: str, order: Sequence[str]) -> str:
@@ -1282,6 +1406,8 @@ class DelegationRun:
         self._events: list[EventRecord] = []
         self._refused: list[Refusal] = []
         self._decided: set[str] = set()
+        self._allowed = 0  # distinct actions the host allowed (the action budget counts them)
+        self._observed = 0  # actions the agent reported as taken
         self._usage: DelegateUsage | None = None
         self._budget_stop: BudgetEvent | None = None
         self._finished = False
@@ -1315,6 +1441,11 @@ class DelegationRun:
             if isinstance(clean, UsageEvent):
                 self._usage = clean.usage
                 self._note_usage(clean.usage)
+            elif isinstance(clean, ActionEvent):
+                self._observed += 1
+                limit = self.request.budget.max_actions
+                if limit is not None and self._observed > limit and self._budget_stop is None:
+                    self._budget_stop = BudgetEvent(ACTIONS, self._observed, limit)
         if self._on_event is not None:
             try:
                 self._on_event(record)
@@ -1332,9 +1463,16 @@ class DelegationRun:
             self._budget_stop = BudgetEvent("cost", cost, budget.max_cost)
 
     def _decide(self, action: DelegateAction) -> ActionDecision:
-        decision = self.policy.decide(action)
+        limit = self.request.budget.max_actions
+        with self._lock:
+            again = bool(action.action_id) and action.action_id in self._decided
+            spent = limit is not None and not again and self._allowed >= limit
+        # An action already allowed (asked again about a changed input) is not counted twice.
+        decision = _refuse(REASON_ACTION_BUDGET) if spent else self.policy.decide(action)
         summary = action.describe()
         with self._lock:
+            if decision.allowed and not again:
+                self._allowed += 1
             if not decision.allowed:
                 self._refused.append(
                     Refusal(
@@ -1514,6 +1652,11 @@ class DelegationRun:
                 ERROR_POLICY_VIOLATION,
                 f"{len(violations)} change(s) outside what the delegation allowed",
             )
+        consumed = Consumption(
+            usage=usage,
+            wall_seconds=round(time.monotonic() - self._started, 3),
+            actions=sum(counts.values()) if observation == OBSERVATION_PER_ACTION else None,
+        )
         result = replace(
             raw,
             status=status,
@@ -1526,6 +1669,7 @@ class DelegationRun:
             violations=violations,
             error=error,
             agent=raw.agent or self.agent.name,
+            consumed=consumed,
         )
         self._outcome = DelegationOutcome(result, delta, events)
         return self._outcome
@@ -1543,13 +1687,16 @@ def start_delegation(
     on_event: Callable[[EventRecord], None] | None = None,
     allow_subagents: bool = True,
     interrupt_grace: float = 30.0,
+    remaining: RemainingBudget | None = None,
 ) -> DelegationRun:
     """Start one delegation and return its :class:`DelegationRun`.
 
     ``mandate`` is the (effective) authority the delegate works under: the request's
-    ``authority`` and ``mandate_digest`` are set from it, and its budget is capped by it. Every
-    offered capability needs a host ``handler``. ``environ`` (default ``os.environ``) is read
-    only through ``env_allowlist``. The workspace is snapshotted before the agent starts."""
+    ``authority`` and ``mandate_digest`` are set from it, and its budget is capped by it and by
+    ``remaining``, what the parent run has left (:func:`effective_budget`; the result's
+    ``consumed`` is what to subtract, :func:`remaining_after`). Every offered capability needs a
+    host ``handler``. ``environ`` (default ``os.environ``) is read only through
+    ``env_allowlist``. The workspace is snapshotted before the agent starts."""
     root = os.path.realpath(request.workspace)
     if not os.path.isdir(root):
         raise DelegationError("the delegated workspace must be an existing directory")
@@ -1559,6 +1706,7 @@ def start_delegation(
     ]
     if missing:
         raise DelegationError(f"no host handler for offered capabilities: {', '.join(missing)}")
+    budget = effective_budget(request.budget, mandate, remaining)
     capabilities = agent.capabilities
     if request.resume is not None and not capabilities.resume:
         raise DelegationUnsupported(f"{agent.name} cannot resume a session")
@@ -1579,7 +1727,7 @@ def start_delegation(
         workspace=root,
         authority=authority_summary(mandate, request.capabilities),
         mandate_digest=mandate.digest(),
-        budget=effective_budget(request.budget, mandate),
+        budget=budget,
     )
     return DelegationRun(
         agent,
@@ -1604,11 +1752,12 @@ def run_delegation(
     on_event: Callable[[EventRecord], None] | None = None,
     allow_subagents: bool = True,
     interrupt_grace: float = 30.0,
+    remaining: RemainingBudget | None = None,
 ) -> DelegationOutcome:
     """Run one delegation to its end (:func:`start_delegation`, then
     :meth:`DelegationRun.wait`): the result (``failed``, with the violations listed, when the
-    delta holds a change the policy would not have allowed), the delta the runner computed from
-    the workspace, and the event log."""
+    delta holds a change the policy would not have allowed; ``consumed`` for the parent run to
+    subtract), the delta the runner computed from the workspace, and the event log."""
     return start_delegation(
         agent,
         request,
@@ -1620,6 +1769,7 @@ def run_delegation(
         on_event=on_event,
         allow_subagents=allow_subagents,
         interrupt_grace=interrupt_grace,
+        remaining=remaining,
     ).wait()
 
 

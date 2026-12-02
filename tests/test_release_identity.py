@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import zipfile
 from importlib.metadata import version
 from pathlib import Path
@@ -134,6 +135,68 @@ def test_the_coverage_gate_names_each_missed_floor():
     ]
 
 
+ADAPTER = "slimx_agent/adapters/claude_code.py"
+
+
+def _counted(covered: int, statements: int, covered_branches: int, branches: int) -> dict:
+    return {
+        "percent_covered": 100.0 * (covered + covered_branches) / (statements + branches),
+        "covered_lines": covered,
+        "num_statements": statements,
+        "covered_branches": covered_branches,
+        "num_branches": branches,
+    }
+
+
+def test_an_extras_module_is_left_out_of_the_main_total_and_checked_in_its_own_job():
+    """Where the SDK is not installed the adapter is measured but its tests do not run: the main
+    gate subtracts it from the total, and only ``--extra claude`` checks its floor."""
+    assert check_coverage.EXTRA_FLOORS == {"claude": {ADAPTER: 96.0}}
+    assert ADAPTER not in check_coverage.MODULE_FLOORS
+    report = _report(0.0)
+    report["totals"] = _counted(900, 1000, 90, 100)  # 90.00% with the adapter counted
+    report["files"][ADAPTER] = {"summary": _counted(0, 50, 0, 10)}
+    assert check_coverage.total_without(report, []) == pytest.approx(90.0)
+    assert check_coverage.total_without(report, [ADAPTER]) == pytest.approx(100 * 990 / 1040)
+    assert check_coverage.failures(report) == []  # 95.19% without the untested adapter
+    assert check_coverage.failures(report, extra="claude") == [
+        f"{ADAPTER} coverage 0.00% is below its 96.00% floor"
+    ]
+    report["files"][ADAPTER]["summary"]["percent_covered"] = 97.0
+    assert check_coverage.failures(report, extra="claude") == []
+    del report["files"][ADAPTER]
+    assert check_coverage.failures(report, extra="claude") == [
+        f"{ADAPTER} is missing from the coverage report"
+    ]
+    assert check_coverage.failures(report, extra="codex") == [
+        "no coverage floors are declared for the extra 'codex'"
+    ]
+    only = {"totals": _counted(5, 5, 0, 0), "files": {ADAPTER: {"summary": _counted(5, 5, 0, 0)}}}
+    assert check_coverage.total_without(only, [ADAPTER]) == 100.0
+
+
+def test_the_coverage_gate_command_line(tmp_path, capsys):
+    report = _report(100.0)
+    report["totals"] = _counted(990, 1000, 0, 0)
+    report["files"][ADAPTER] = {"summary": _counted(49, 50, 0, 0)}  # 98%
+    path = tmp_path / "coverage.json"
+    path.write_text(json.dumps(report))
+    assert check_coverage.main(["check_coverage.py", str(path)]) == 0
+    assert "99.05% total" in capsys.readouterr().out
+    assert check_coverage.main(["check_coverage.py", str(path), "--extra", "claude"]) == 0
+    assert "for the claude extra" in capsys.readouterr().out
+    assert check_coverage.main(["check_coverage.py"]) == 2
+    report["files"][ADAPTER] = {"summary": _counted(25, 50, 0, 0)}  # 50%
+    path.write_text(json.dumps(report))
+    assert check_coverage.main(["check_coverage.py", str(path), "--extra", "claude"]) == 1
+
+
+def test_the_distribution_check_takes_only_the_claude_extra(capsys):
+    assert verify_distribution.main(["--extra", "codex"]) == 2
+    assert verify_distribution.main(["--bogus"]) == 2
+    assert "usage" in capsys.readouterr().err
+
+
 def _wheel(
     tmp_path: Path,
     *,
@@ -155,7 +218,7 @@ def _wheel(
             'Requires-Dist: httpx>=0.27; extra == "service"\n'
             'Requires-Dist: slimx>=1.7.2; extra == "slimx"\n'
             'Requires-Dist: claude-agent-sdk<0.3,>=0.2.189; extra == "claude"\n'
-            'Requires-Dist: claude-agent-sdk==0.2.189; extra == "dev"\n'
+            'Requires-Dist: claude-agent-sdk==0.2.189; extra == "claude-test"\n'
         ),
         f"{dist_info}/entry_points.txt": (
             "[console_scripts]\nslimx-agent = slimx_agent.reference.cli:main\n"
