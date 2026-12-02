@@ -43,6 +43,8 @@ from slimx_agent.reference.state import (
     GuidanceInbox,
     JsonlNotebook,
     RecordingModel,
+    StateLock,
+    private_directory,
     write_atomically,
 )
 from slimx_agent.reference.store import InMemoryRunStore, JsonlRunStore, RunRecord
@@ -160,6 +162,12 @@ class _State:
     notebook: Notebook
     guidance: GuidanceInbox
     directory: Path | None
+    lock: StateLock | None = None
+
+    def close(self) -> None:
+        if self.lock is not None:
+            self.lock.release()
+            self.lock = None
 
 
 def _within(path: Path, root: Path) -> bool:
@@ -191,15 +199,21 @@ def _open_state(state_dir: str | os.PathLike[str] | None, root: Path) -> _State:
     directory = Path(state_dir).resolve()
     if _within(directory, root):
         raise ValueError("the state directory must be outside the workspace")
-    directory.mkdir(parents=True, exist_ok=True)
-    return _State(
-        JsonlRunStore(directory / "journal.jsonl"),
-        FileObservations(directory / "observations"),
-        FileCheckpoints(directory),
-        JsonlNotebook(directory / "notes.jsonl"),
-        GuidanceInbox(directory / "guidance.jsonl"),
-        directory,
-    )
+    private_directory(directory)
+    lock = StateLock(directory)  # before anything is read: one writer at a time
+    try:
+        return _State(
+            JsonlRunStore(directory / "journal.jsonl"),
+            FileObservations(directory / "observations"),
+            FileCheckpoints(directory),
+            JsonlNotebook(directory / "notes.jsonl"),
+            GuidanceInbox(directory / "guidance.jsonl"),
+            directory,
+            lock,
+        )
+    except BaseException:
+        lock.release()
+        raise
 
 
 def load_config(state_dir: str | os.PathLike[str]) -> dict[str, Any]:
@@ -233,12 +247,45 @@ def run_objective(
     one, and a given mandate replaces it as a member's revision). ``runner`` enables
     ``run_command``; ``check`` (one command, run through the runner) verifies a finish.
     ``state_dir`` makes the run durable and resumable; ``resume`` continues the run stored there.
-    ``record_prompts`` keeps every model request and reply in the state directory."""
+    ``record_prompts`` keeps every model request and reply in the state directory. A state
+    directory is locked for the life of the call: a second process is refused."""
     objective = objective.strip()
     if not objective:
         raise ValueError("an objective is required")
     root = Workspace(workspace)
     state = _open_state(state_dir, root.root)
+    try:
+        return _run(
+            objective,
+            root,
+            state,
+            model=model,
+            mandate=mandate,
+            runner=runner,
+            check=check,
+            resume=resume,
+            settings=settings,
+            record_prompts=record_prompts,
+            guidance=guidance,
+        )
+    finally:
+        state.close()
+
+
+def _run(
+    objective: str,
+    root: Workspace,
+    state: _State,
+    *,
+    model: ModelPort,
+    mandate: Mandate | None,
+    runner: command_pack.CommandRunner | None,
+    check: Sequence[str] | str | None,
+    resume: bool,
+    settings: StrategySettings | None,
+    record_prompts: bool,
+    guidance: GuidanceInbox | None,
+) -> RunOutcome:
     if state.directory is None and (resume or record_prompts):
         raise ValueError("resuming and recording prompts need a state directory")
     existing = state.store.runs()

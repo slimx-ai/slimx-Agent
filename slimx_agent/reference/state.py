@@ -12,8 +12,11 @@ A state directory holds, for one run:
 - ``guidance.jsonl``: guidance posted to the run (``slimx-agent guide``) and which was applied;
 - ``prompts.jsonl``: only when asked for (``record_prompts``): every model request and reply.
 
-Without ``record_prompts`` nothing in the directory holds a model prompt. Deleting the
-directory deletes the run.
+Without ``record_prompts`` nothing in the directory holds a model prompt, but it does hold what
+the run wrote and read (step arguments, observations), so it is private: the directories the
+reference host creates are 0700 and every file it writes is 0600, whatever the umask. A
+``lock`` file carries the single-writer lock (:class:`StateLock`) for the life of a run.
+Deleting the directory deletes the run.
 """
 
 from __future__ import annotations
@@ -32,22 +35,64 @@ from slimx_agent.model import ModelCapabilities, ModelPort, ModelReply, ModelReq
 from slimx_agent.objective import Guidance
 
 _REF = re.compile(r"^obs-[0-9]{1,9}$")
+PRIVATE_FILE = 0o600
+PRIVATE_DIRECTORY = 0o700
+
+
+def private_directory(path: Path) -> Path:
+    """``path`` as a directory; made 0700 when this call creates it (an existing directory the
+    person chose keeps its own mode)."""
+    if not path.is_dir():
+        path.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIRECTORY)
+        os.chmod(path, PRIVATE_DIRECTORY)
+    return path
 
 
 def write_atomically(path: Path, text: str) -> None:
-    """Replace ``path`` with ``text`` in one step (a reader sees the old or the new file)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Replace ``path`` with ``text`` (mode 0600) in one step: a reader sees the old or the new
+    file."""
+    private_directory(path.parent)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-    temporary.write_text(text, encoding="utf-8")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
     os.replace(temporary, path)
 
 
 def append_line(path: Path, entry: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    """Append one JSON line to ``path`` (created 0600) and flush it to disk."""
+    private_directory(path.parent)
+    line = json.dumps(entry, sort_keys=True, default=str) + "\n"
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, PRIVATE_FILE)
+    try:
+        os.write(descriptor, line.encode("utf-8"))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+class StateLock:
+    """The single-writer lock of a state directory: an exclusive ``flock`` on its ``lock`` file,
+    taken without waiting. A second process on the same directory is refused, plainly."""
+
+    def __init__(self, directory: Path) -> None:
+        import fcntl  # POSIX only, like the rest of the reference host
+
+        self._fcntl = fcntl
+        self.path = directory / "lock"
+        self._descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT, PRIVATE_FILE)
+        try:
+            fcntl.flock(self._descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self._descriptor)
+            raise ValueError(
+                f"the state directory {directory} is in use by another process (it holds the "
+                "run's lock); wait for it to stop or use another state directory"
+            ) from None
+
+    def release(self) -> None:
+        self._fcntl.flock(self._descriptor, self._fcntl.LOCK_UN)
+        os.close(self._descriptor)
 
 
 def read_lines(path: Path) -> list[dict[str, Any]]:
@@ -69,8 +114,7 @@ class FileObservations:
     """Observation text in a directory, one file per reference (``obs-N``)."""
 
     def __init__(self, directory: str | os.PathLike[str]) -> None:
-        self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory = private_directory(Path(directory))
         numbers = [
             int(path.stem.split("-", 1)[1])
             for path in self.directory.glob("obs-*.txt")

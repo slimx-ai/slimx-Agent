@@ -612,6 +612,95 @@ def test_the_journal_replays_and_tolerates_only_a_cut_short_last_line(tmp_path):
         JsonlRunStore(path)
 
 
+def test_a_torn_last_record_is_cut_away_before_the_next_append(tmp_path):
+    path = tmp_path / "journal.jsonl"
+    JsonlRunStore(path).create_run("r1")
+    with path.open("a") as handle:
+        handle.write('{"kind": "event", "rec')  # a crash mid-write
+    reopened = JsonlRunStore(path)
+    reopened.add_step("r1", "read_file", {"path": "a"})
+    third = JsonlRunStore(path)
+    assert [step.type for step in third.get_steps("r1")] == ["read_file"]
+    assert path.read_text().endswith("\n")
+    # A whole record that only lost its newline is kept, and its newline restored.
+    path.write_text(path.read_text() + "\n" + json.dumps({"kind": "run", "record": {"id": "r2"}}))
+    assert JsonlRunStore(path).get_run("r2") is not None and path.read_text().endswith("}\n")
+    # A complete final line that does not parse is not a torn record: refused, and a run on it
+    # releases the state directory's lock.
+    path.write_text(path.read_text() + "not json\n")
+    with pytest.raises(ValueError, match="is not a journal entry"):
+        JsonlRunStore(path)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "journal.jsonl").write_text("not json\n{}\n")
+    model = ScriptedModel([], MODES["actions"])
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    for _ in range(2):  # the second attempt proves the lock was released
+        with pytest.raises(ValueError, match="line 1 is not a journal entry"):
+            run_objective(OBJECTIVE, workspace=workspace, model=model, state_dir=state)
+
+
+def test_two_writers_never_mint_the_same_step_id(tmp_path):
+    path = tmp_path / "journal.jsonl"
+    first = JsonlRunStore(path)
+    first.create_run("r")
+    second = JsonlRunStore(path)
+    one, two = first.add_step("r", "a", {"n": 1}), second.add_step("r", "b", {"n": 2})
+    assert one.id != two.id
+    replayed = JsonlRunStore(path)
+    assert {step.id: step.arguments for step in replayed.get_steps("r")} == {
+        one.id: {"n": 1},
+        two.id: {"n": 2},
+    }
+
+
+def test_one_state_directory_has_one_writer_at_a_time(greet, tmp_path):
+    import fcntl
+
+    state = tmp_path / "state"
+    state.mkdir()
+    holder = os.open(state / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        model = ScriptedModel([finish("actions")], MODES["actions"])
+        with pytest.raises(ValueError, match="in use by another process"):
+            run_objective(OBJECTIVE, workspace=greet, model=model, state_dir=state)
+        assert not (state / "journal.jsonl").exists()
+    finally:
+        os.close(holder)
+    outcome = run_objective(OBJECTIVE, workspace=greet, model=model, state_dir=state)
+    assert outcome.status == "completed"
+    # Released when the run stops: another writer may take it now.
+    again = os.open(state / "lock", os.O_RDWR)
+    fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.close(again)
+
+
+def test_state_files_are_private_to_their_owner(greet, tmp_path):
+    state = tmp_path / "xdg" / "runs" / "state"
+    previous = os.umask(0o022)
+    try:
+        model = ScriptedModel(
+            [
+                say("actions", ("record_note", {"kind": "finding", "text": "x"})),
+                say("actions", ("read_file", {"path": "greet.py"})),
+                finish("actions"),
+            ],
+            MODES["actions"],
+        )
+        run_objective(OBJECTIVE, workspace=greet, model=model, state_dir=state, record_prompts=True)
+        GuidanceInbox(state / "guidance.jsonl").post("later")
+    finally:
+        os.umask(previous)
+    assert oct(state.stat().st_mode & 0o777) == oct(0o700)
+    found = list(state.rglob("*"))
+    assert {p.name for p in found} >= {"journal.jsonl", "run.json", "notes.jsonl", "prompts.jsonl"}
+    for path in found:
+        expected = 0o700 if path.is_dir() else 0o600
+        assert oct(path.stat().st_mode & 0o777) == oct(expected), path
+
+
 def test_the_in_memory_store_keeps_runs_steps_and_events():
     store = InMemoryRunStore()
     run = store.create_run("r", approval_policy="manual")

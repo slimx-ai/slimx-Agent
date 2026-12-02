@@ -98,7 +98,8 @@ class InMemoryRunStore:
         meta: Mapping[str, Any] | None = None,
     ) -> StepRecord:
         step = StepRecord(
-            id=f"s{len(self._by_id) + 1}",
+            # Ordinal for people, random suffix so two writers can never mint the same id.
+            id=f"s{len(self._by_id) + 1}-{uuid.uuid4().hex[:8]}",
             run_id=run_id,
             type=type,
             title=title or type,
@@ -190,9 +191,14 @@ class InMemoryRunStore:
 
 
 class JsonlRunStore(InMemoryRunStore):
-    """An :class:`InMemoryRunStore` that appends every change to a JSON-lines journal and
-    replays it on open. A last line cut short by a crash is ignored; any other unreadable line
-    refuses the journal."""
+    """An :class:`InMemoryRunStore` that appends every change to a JSON-lines journal (created
+    0600) and replays it on open.
+
+    Exactly one torn record is tolerated: a final line without its newline (a write cut short by
+    a crash). If it does not parse it is cut away before anything else is appended, so the next
+    record never joins it; if it does, its newline is restored. Any complete line that does not
+    parse refuses the journal. One writer at a time: the reference host holds the state
+    directory's lock for the life of a run."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         super().__init__()
@@ -202,37 +208,52 @@ class JsonlRunStore(InMemoryRunStore):
 
     def _replay(self) -> None:
         """Rebuild the records through the in-memory writers, so nothing is appended again."""
-        lines = self.path.read_text(encoding="utf-8").splitlines()
-        for number, line in enumerate(lines, start=1):
+        data = self.path.read_bytes()
+        complete, newline, torn = data.rpartition(b"\n")
+        for number, line in enumerate(complete.decode("utf-8").splitlines(), start=1):
             if not line.strip():
                 continue
             try:
-                entry = json.loads(line)
-                kind, record = entry["kind"], entry["record"]
-                if kind == "run":
-                    super()._put_run(RunRecord(**record))
-                elif kind == "step":
-                    existing = self._by_id.get(record["id"])
-                    if existing is None:
-                        super()._put_step(StepRecord(**record))
-                    else:
-                        existing.__dict__.update(record)
-                elif kind == "event":
-                    super()._put_event(record)
-                else:
-                    raise ValueError(f"unknown entry kind {kind!r}")
+                self._apply(line)
             except (ValueError, KeyError, TypeError) as exc:
-                if number == len(lines):
-                    break  # a write cut short by a crash: everything before it stands
                 raise ValueError(f"{self.path}: line {number} is not a journal entry") from exc
+        if not torn:
+            return
+        try:
+            self._apply(torn.decode("utf-8"))
+        except (ValueError, KeyError, TypeError):
+            # Cut the torn record away, so the next append starts on a line of its own.
+            with self.path.open("r+b") as handle:
+                handle.truncate(len(complete) + len(newline))
+        else:
+            with self.path.open("ab") as handle:
+                handle.write(b"\n")
+
+    def _apply(self, line: str) -> None:
+        entry = json.loads(line)
+        kind, record = entry["kind"], entry["record"]
+        if kind == "run":
+            super()._put_run(RunRecord(**record))
+        elif kind == "step":
+            existing = self._by_id.get(record["id"])
+            if existing is None:
+                super()._put_step(StepRecord(**record))
+            else:
+                existing.__dict__.update(record)
+        elif kind == "event":
+            super()._put_event(record)
+        else:
+            raise ValueError(f"unknown entry kind {kind!r}")
 
     def _append(self, kind: str, record: Mapping[str, Any]) -> None:
         line = json.dumps({"kind": kind, "record": record}, sort_keys=True, default=str)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+        descriptor = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(descriptor, (line + "\n").encode("utf-8"))
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
     def _put_run(self, run: RunRecord) -> None:
         super()._put_run(run)

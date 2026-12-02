@@ -235,8 +235,12 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - **Reference host** (`slimx_agent.reference`, core): `run_objective()` and `RunOutcome`,
   `reference_mandate()`, `ReferenceHost` (guidance inbox, transcript from stored observations, a
   deferred-verdict finish check), `StoreSink`, and the stores: `InMemoryRunStore` and
-  `JsonlRunStore`, a JSON-lines journal replayed on open (a last line cut short by a crash is
-  ignored). A state directory keeps the journal, the run's configuration, the strategy's
+  `JsonlRunStore`, a JSON-lines journal replayed on open. Exactly one torn record is tolerated:
+  a final line without its newline is cut away (or completed when it parses) before the next
+  append, and any complete line that does not parse refuses the journal. A run holds an
+  exclusive lock on its state directory (a second process is refused), step ids carry a random
+  suffix so two writers can never mint the same one, and everything the host writes there is
+  private (directories it creates 0700, files 0600). A state directory keeps the journal, the run's configuration, the strategy's
   checkpoint (which holds a bounded summary of each action's arguments, never the content it
   writes), redacted observations, notes and guidance; prompts only when asked
   (`record_prompts`).
