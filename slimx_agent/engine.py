@@ -60,6 +60,7 @@ from typing import Any, Final
 
 from slimx_agent import contracts, policies
 from slimx_agent.actions import (
+    MODEL,
     READ,
     ActionCatalog,
     ActionDescriptor,
@@ -1500,6 +1501,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 "decisions",
                 f"decision budget reached ({self.decisions}/{budgets.max_decisions} decisions)",
             )
+        return self._usage_limit(run, budgets)
+
+    def _usage_limit(self, run: RunT, budgets: Budgets) -> tuple[str, str, str] | None:
+        """Admit another model send only within the usage limits the host can report."""
         if budgets.max_tokens is None and budgets.max_cost is None:
             return None
         usage = self._call("usage", lambda: _checked_usage(self.host.usage(run)))
@@ -1577,6 +1582,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         if verdict.decision == REFUSE:
             return self._refuse(run, step, verdict.reason_code)
         limit = _action_limit(mandate.budgets, steps, drive_started, self.drive_actions)
+        if limit is None and descriptor.capability == MODEL:
+            # A host may queue model-backed verification. It is new model work, even when
+            # proposed by budget-free re-verification rather than by another decider turn.
+            limit = self._usage_limit(run, mandate.budgets)
         if limit is not None:
             return self._budget_pause(run, *limit)
         if step.status in ("pending", "awaiting_approval"):

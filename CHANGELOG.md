@@ -18,8 +18,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - An objective finish whose queued work already settled no longer needs unused model-decision,
   token or cost allowance merely to obtain the host's verdict. Deterministic settlement can also
   proceed after the drive's time/decision ceiling; any newly queued action retains its own
-  execution gates. A finish accepted just before interruption is freshly verified on resume
-  without another model decision. Guidance, cancellation, leases, source verification and
+  execution gates, and model-backed actions check the shared reported token/cost limits before
+  admission even when already approved. A finish accepted just before interruption is freshly
+  verified on resume without another model decision. Guidance, cancellation, leases, source verification and
   unknown outcomes remain authoritative; plan mode and default budgets are unchanged. This
   corrects completion semantics within the unreleased 0.22.0 candidate, with no wire migration.
 

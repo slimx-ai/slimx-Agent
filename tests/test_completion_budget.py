@@ -158,6 +158,38 @@ def test_pending_guidance_cannot_be_bypassed_by_a_budget_free_finish():
     assert contracts.RUN_COMPLETED not in store.types()
 
 
+@pytest.mark.parametrize("limit", ["tokens", "cost"])
+@pytest.mark.parametrize("remaining", [False, True])
+@pytest.mark.parametrize("status", ["pending", "approved"])
+def test_model_work_queued_by_verification_requires_usage_allowance(limit, remaining, status):
+    cap = {"tokens": 10, "cost": 0.25}[limit] * (2 if remaining else 1)
+    store, host, decider, _ = setup(Budgets(**{f"max_{limit}": cap}))
+    verify = host.verify_finish
+    model_calls: list[str] = []
+
+    def queue_model(run, decision):
+        if host.finish_calls == 1:
+            host.finish_calls += 1
+            store.steps.append(Step("new-model", "model_call", status=status, arguments={}))
+            return FinishVerdict(False, "model verification queued", deferred=True)
+        return verify(run, decision)
+
+    def model(context, run, step, profile):
+        model_calls.append(step.id)
+        return {"source": host.source}
+
+    host.verify_finish = queue_model
+    _drive(store, host, decider, _registry(run_command=host.package, model_call=model))
+    assert host.artifacts == ["package-1"] and len(decider.contexts) == 1
+    if remaining:
+        assert model_calls == ["new-model"] and store.run.status == "completed"
+    else:
+        assert not model_calls and store.run.status == "paused"
+        assert store.steps[-1].status == status
+        assert [step for step, _ in host.admitted] == ["package-1"]
+        assert store.payloads(contracts.BUDGET_EXHAUSTED)[-1]["limit"] == limit
+
+
 @pytest.mark.parametrize("status", ["paused", "cancelled"])
 def test_a_human_stop_during_the_last_action_prevents_verification(status):
     store, host, decider, registry = setup(Budgets(max_decisions=1))

@@ -294,6 +294,8 @@ token, cost or per-drive decision ceiling does not prevent settling work already
 The host may also settle existing evidence after the drive's wall budget expires. A rejected
 verdict still needs the applicable budget before another decider turn; any new action the host
 queues still passes its ordinary mandate, approval, action/time limits and lease admission.
+Model-backed actions also check the same reported token/cost limits before admission, including
+already approved actions; a free verification callback cannot admit another model send for free.
 Pending guidance prevents this finish path, and pause/cancel and unknown-outcome handling remain
 authoritative. After interruption between an accepted verdict and durable run completion, the
 engine re-verifies that same finish against fresh host evidence instead of spending another model
