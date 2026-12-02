@@ -1,16 +1,29 @@
 """The workspace pack: list, read, search, write and edit files inside one directory.
 
-Every path is confined to the workspace root. A path argument must be canonical (relative, no
-``..``, ``.`` or empty segment, no backslash: :func:`~slimx_agent.actions.path_problem`), which
-the mandate already requires; the handlers check again and then compare what the path
-**resolves** to with the root, so a symlink cannot lead a read outside it. A write is refused when
-any existing component of its path is a symlink, even one that stays inside the workspace: the
-mandate judged the path as written, and a link could redirect the write to a protected directory.
-The final component is opened without following links. Sizes are bounded: files read, files
-written, listings and search results.
+Every operation walks from the workspace root **one directory file descriptor at a time**,
+opening each component without following links (``O_NOFOLLOW``), and acts on the last component
+through its parent's descriptor. A component swapped for a link between a check and its use
+cannot redirect the operation: there is no check-then-open on a path string. The rules:
+
+- A path argument must be canonical (relative, no ``..``, ``.`` or empty segment, no backslash:
+  :func:`~slimx_agent.actions.path_problem`), as the mandate already requires.
+- Every component that exists must exist under **exactly** the spelling given. A spelling that
+  differs from an existing entry only by case or Unicode normalization is refused: on a
+  case-insensitive or normalizing filesystem it would name that entry (``.GIT`` is ``.git``)
+  while the mandate judged a different string.
+- No symbolic link is followed, for reads or writes; a link is reported with its target.
+- Only regular files are read, written or edited: a named pipe, device, socket or directory is
+  refused (opened non-blocking and checked again after opening).
+- A write never changes a file in place: it writes a temporary file in the same directory and
+  renames it over the target. A hard-linked target is therefore replaced, never rewritten, and
+  the file's other names (possibly outside the workspace) keep their content. Reading a
+  hard-linked file reads its shared content, like any file in the workspace.
+- Sizes are bounded: files read, files written, listings and search results. Search matches
+  literal text only (no regular expressions, which can take exponential time), optionally in
+  files whose path matches a glob.
 
 Reads are L0 (the run's own working copy) and replay-safe; writes are L2 draft writes that claim
-the file they change, so the mandate's scope and protected paths decide them.
+the file they change, so the mandate's scope and protected paths decide them. POSIX only.
 
 This pack's ``write_file`` is not the plan-mode built-in of that name: a catalog holds one of
 them.
@@ -18,10 +31,14 @@ them.
 
 from __future__ import annotations
 
+import fnmatch
 import os
-import re
 import stat
-from collections.abc import Iterator, Mapping
+import unicodedata
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -48,10 +65,39 @@ MAX_SEARCH_FILE_BYTES: Final = 2_000_000
 SKIPPED_DIRECTORIES: Final = frozenset({".git", ".hg", ".svn", "__pycache__", "node_modules"})
 
 _PATH: Final = {"type": "string", "minLength": 1, "maxLength": 1024}
+_CLOEXEC: Final = getattr(os, "O_CLOEXEC", 0)
+_NOFOLLOW: Final = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY_FLAGS: Final = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC
+_READ_FLAGS: Final = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | _NOFOLLOW | _CLOEXEC
+_CREATE_FLAGS: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC
 
 
 class WorkspaceError(StepExecutionError):
     """A path or content the workspace refuses; nothing was changed."""
+
+
+def _fold(name: str) -> str:
+    """``name`` without the differences a case-insensitive or normalizing filesystem ignores."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
+@dataclass(frozen=True)
+class Written:
+    """What one write did: whether it created the file, and whether the entry it replaced had
+    other names (hard links), which keep their content."""
+
+    created: bool
+    hard_linked: bool
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One listing entry: its workspace path, kind (``file``, ``dir``, ``link``, ``other``) and
+    size."""
+
+    path: str
+    kind: str
+    size: int = 0
 
 
 class Workspace:
@@ -62,69 +108,212 @@ class Workspace:
         if not resolved.is_dir():
             raise ValueError(f"the workspace {resolved} is not a directory")
         self.root = resolved
+        found = os.stat(resolved)
+        self.identity = (found.st_dev, found.st_ino)
 
-    def path(self, relative: str, *, directory: bool = False) -> Path:
-        """The real path of ``relative`` for reading, after proving it stays inside the root.
-        ``"."`` is the root itself when ``directory`` is set."""
+    # --- walking ----------------------------------------------------------------------------
+
+    @contextmanager
+    def _root(self) -> Iterator[int]:
+        descriptor = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _CLOEXEC)
+        try:
+            found = os.fstat(descriptor)
+            if (found.st_dev, found.st_ino) != self.identity:
+                raise WorkspaceError("the workspace directory was replaced; nothing was done")
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _parts(relative: str, *, directory: bool = False) -> list[str]:
         if directory and relative == ".":
-            return self.root
+            return []
         problem = path_problem(relative)
         if problem is not None:
             raise WorkspaceError(f"{relative!r}: {problem}")
-        resolved = (self.root / relative).resolve(strict=False)
-        if not resolved.is_relative_to(self.root):
-            raise WorkspaceError(f"{relative!r} leads outside the workspace")
-        return resolved
+        return relative.split("/")
 
-    def writable(self, relative: str) -> Path:
-        """The path for writing ``relative``: canonical, inside the root, and with no symlink
-        anywhere along it (the target included). Missing directories are allowed."""
-        problem = path_problem(relative)
-        if problem is not None:
-            raise WorkspaceError(f"{relative!r}: {problem}")
-        current = self.root
-        for part in relative.split("/"):
-            current = current / part
+    @staticmethod
+    def _entry(parent: int, name: str, relative: str) -> os.stat_result | None:
+        """The entry ``name`` in ``parent`` under exactly that spelling, or ``None`` when there
+        is none; a near twin (same name but for case or normalization) is refused."""
+        names = os.listdir(parent)
+        if name not in names:
+            folded = _fold(name)
+            twin = next((other for other in names if _fold(other) == folded), None)
+            if twin is not None:
+                raise WorkspaceError(
+                    f"{relative!r}: {name!r} differs only by case or Unicode normalization from "
+                    f"the existing {twin!r}; use the exact name"
+                )
+            return None
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+
+    @staticmethod
+    def _link_refusal(parent: int, name: str, relative: str) -> WorkspaceError:
+        target = os.readlink(name, dir_fd=parent)
+        return WorkspaceError(
+            f"{relative!r} passes through the symbolic link {name!r} (to {target!r}); links are "
+            "not followed: use the real path"
+        )
+
+    @contextmanager
+    def _directory(
+        self, parts: Sequence[str], relative: str, *, create: bool = False
+    ) -> Iterator[int]:
+        """A descriptor for the directory ``parts``, walked from the root without following a
+        link. ``create`` makes missing directories; otherwise a missing one raises
+        ``FileNotFoundError``."""
+        with self._root() as root:
+            current = os.dup(root)
             try:
-                mode = os.lstat(current).st_mode
-            except FileNotFoundError:
+                for part in parts:
+                    found = self._entry(current, part, relative)
+                    if found is None:
+                        if not create:
+                            raise FileNotFoundError(f"{relative!r}: {part!r} does not exist")
+                        os.mkdir(part, 0o755, dir_fd=current)
+                    elif stat.S_ISLNK(found.st_mode):
+                        raise self._link_refusal(current, part, relative)
+                    elif not stat.S_ISDIR(found.st_mode):
+                        raise WorkspaceError(f"{relative!r}: {part!r} is not a directory")
+                    child = os.open(part, _DIRECTORY_FLAGS, dir_fd=current)
+                    os.close(current)
+                    current = child
+                yield current
+            finally:
+                os.close(current)
+
+    # --- files ------------------------------------------------------------------------------
+
+    def _open_regular(self, parent: int, name: str, relative: str) -> int:
+        found = self._entry(parent, name, relative)
+        if found is None:
+            raise WorkspaceError(f"{relative!r} is not a file in the workspace")
+        if stat.S_ISLNK(found.st_mode):
+            raise self._link_refusal(parent, name, relative)
+        if stat.S_ISDIR(found.st_mode):
+            raise WorkspaceError(f"{relative!r} is a directory, not a file")
+        if not stat.S_ISREG(found.st_mode):
+            raise WorkspaceError(f"{relative!r} is not a regular file; not opened")
+        descriptor = os.open(name, _READ_FLAGS, dir_fd=parent)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            raise WorkspaceError(f"{relative!r} is not a regular file; not opened")
+        return descriptor
+
+    @staticmethod
+    def _read_from(descriptor: int, limit: int) -> tuple[bytes, int]:
+        size = os.fstat(descriptor).st_size
+        chunks: list[bytes] = []
+        remaining = limit
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 1 << 20))
+            if not chunk:
                 break
-            if stat.S_ISLNK(mode):
-                raise WorkspaceError(f"{relative!r} passes through a symbolic link; not written")
-        # Canonical (no "..", not absolute) and no link along the part that exists: the path
-        # names a place inside the root, and a link planted at its end later is never followed.
-        return self.root / relative
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks), size
 
-    def relative(self, path: Path) -> str:
-        return path.relative_to(self.root).as_posix()
+    def read(self, relative: str, limit: int) -> tuple[bytes, int]:
+        """Up to ``limit`` bytes of the regular file ``relative``, and its size."""
+        parts = self._parts(relative)
+        try:
+            with self._directory(parts[:-1], relative) as parent:
+                descriptor = self._open_regular(parent, parts[-1], relative)
+                try:
+                    return self._read_from(descriptor, limit)
+                finally:
+                    os.close(descriptor)
+        except FileNotFoundError:
+            raise WorkspaceError(f"{relative!r} is not a file in the workspace") from None
 
-    def files(self, start: Path) -> Iterator[Path]:
-        """Regular files under ``start`` in sorted order, skipping the usual metadata directories
-        and never following a directory link."""
-        for current, directories, names in os.walk(start, followlinks=False):
-            directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
-            for name in sorted(names):
-                path = Path(current) / name
-                if path.is_file() and not path.is_symlink():
-                    yield path
+    def is_file(self, relative: str) -> bool:
+        try:
+            self.read(relative, 0)
+        except WorkspaceError:
+            return False
+        return True
 
-    def write(self, relative: str, data: bytes, *, limit: int | None = None) -> bool:
-        """Write ``data`` (at most ``limit`` bytes, default :data:`MAX_WRITE_BYTES`) to
-        ``relative``; whether the file was created."""
+    def write(
+        self, relative: str, data: bytes, *, limit: int | None = None, mode: int | None = None
+    ) -> Written:
+        """Replace (or create) the regular file ``relative`` with ``data`` (at most ``limit``
+        bytes, default :data:`MAX_WRITE_BYTES`): a temporary file in the same directory renamed
+        over the target, never an in-place rewrite."""
         limit = MAX_WRITE_BYTES if limit is None else limit
         if len(data) > limit:
             raise WorkspaceError(f"{relative!r}: {len(data)} bytes exceeds {limit}")
-        target = self.writable(relative)
-        created = not target.exists()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # The directories were just checked or created by this call; check them again so a link
-        # planted in between is refused rather than followed.
-        self.writable(relative)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(target, flags, 0o644)
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data)
-        return created
+        parts = self._parts(relative)
+        name = parts[-1]
+        with self._directory(parts[:-1], relative, create=True) as parent:
+            found = self._entry(parent, name, relative)
+            if found is not None and stat.S_ISLNK(found.st_mode):
+                raise self._link_refusal(parent, name, relative)
+            if found is not None and not stat.S_ISREG(found.st_mode):
+                raise WorkspaceError(f"{relative!r} is not a regular file; not written")
+            if mode is None:
+                mode = stat.S_IMODE(found.st_mode) if found is not None else 0o644
+            temporary = f".slimx-{uuid.uuid4().hex}.tmp"
+            descriptor = os.open(temporary, _CREATE_FLAGS, 0o600, dir_fd=parent)
+            try:
+                try:
+                    view = memoryview(data)
+                    while view:
+                        view = view[os.write(descriptor, view) :]
+                    os.fchmod(descriptor, mode)
+                finally:
+                    os.close(descriptor)
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            except BaseException:
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary, dir_fd=parent)
+                raise
+            return Written(found is None, found is not None and found.st_nlink > 1)
+
+    def delete(self, relative: str) -> None:
+        """Remove the file or link ``relative`` (a missing one is already gone)."""
+        parts = self._parts(relative)
+        try:
+            with self._directory(parts[:-1], relative) as parent:
+                found = self._entry(parent, parts[-1], relative)
+                if found is None:
+                    return
+                if stat.S_ISDIR(found.st_mode):
+                    raise WorkspaceError(f"{relative!r} is a directory; not removed")
+                os.unlink(parts[-1], dir_fd=parent)
+        except FileNotFoundError:
+            return
+
+    # --- trees ------------------------------------------------------------------------------
+
+    def entries(self, relative: str = ".", *, depth: int = 64) -> Iterator[Entry]:
+        """Everything under the directory ``relative`` to ``depth`` levels, skipping the usual
+        metadata directories, never following a link. Paths are workspace paths."""
+        parts = self._parts(relative, directory=True)
+        prefix = "" if not parts else relative + "/"
+        try:
+            with self._directory(parts, relative) as start:
+                for current, directories, names, here in os.fwalk(
+                    ".", dir_fd=start, follow_symlinks=False
+                ):
+                    level = 0 if current == "." else current.count("/")
+                    directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
+                    base = prefix + ("" if current == "." else current[2:] + "/")
+                    for name in directories:
+                        yield Entry(base + name, "dir")
+                    for name in sorted(names):
+                        found = os.stat(name, dir_fd=here, follow_symlinks=False)
+                        if stat.S_ISLNK(found.st_mode):
+                            yield Entry(base + name, "link")
+                        elif stat.S_ISREG(found.st_mode):
+                            yield Entry(base + name, "file", found.st_size)
+                        else:
+                            yield Entry(base + name, "other")
+                    if level + 1 >= depth:
+                        directories[:] = []
+        except FileNotFoundError:
+            raise WorkspaceError(f"{relative!r} is not a directory in the workspace") from None
 
 
 def _text(data: bytes) -> str | None:
@@ -132,12 +321,6 @@ def _text(data: bytes) -> str | None:
     if b"\x00" in data[:8192]:
         return None
     return data.decode("utf-8", errors="replace")
-
-
-def _read_bytes(path: Path, limit: int) -> tuple[bytes, int]:
-    size = path.stat().st_size
-    with path.open("rb") as handle:
-        return handle.read(limit), size
 
 
 def _numbered(lines: list[str], first: int) -> str:
@@ -169,7 +352,7 @@ LIST_FILES = ActionDescriptor(
         "additionalProperties": False,
     },
     description="List the files and directories in the workspace, or under one directory of it.",
-    returns="one path per line (directories end with /), with file sizes",
+    returns="one path per line (directories end with /), with file sizes; links are marked",
     limits=f"at most {MAX_LIST_ENTRIES} entries; depth 1 to 8 (default 3); "
     f"skips {', '.join(sorted(SKIPPED_DIRECTORIES))}",
 )
@@ -194,7 +377,7 @@ READ_FILE = ActionDescriptor(
     returns="the file's lines, each prefixed with its line number and '| ' (the prefix is not "
     "part of the file)",
     limits=f"at most {MAX_READ_LINES} lines and {MAX_READ_BYTES} bytes per read; use "
-    "start_line for more",
+    "start_line for more; links are not followed",
 )
 SEARCH_FILES = ActionDescriptor(
     name="search_files",
@@ -208,16 +391,16 @@ SEARCH_FILES = ActionDescriptor(
         "properties": {
             "pattern": {"type": "string", "minLength": 1, "maxLength": 200},
             "path": _PATH,
-            "regex": {"type": "boolean"},
+            "glob": {"type": "string", "minLength": 1, "maxLength": 200},
         },
         "required": ["pattern"],
         "additionalProperties": False,
     },
-    description="Find the lines of workspace text files that contain a string (or match a "
-    "regular expression with regex: true).",
+    description="Find the lines of workspace text files that contain a literal string, "
+    "optionally only in files whose path matches a glob such as '*.py'.",
     returns="path:line: text for each matching line",
-    limits=f"at most {MAX_SEARCH_HITS} matches; files over {MAX_SEARCH_FILE_BYTES} bytes and "
-    "binary files are skipped",
+    limits=f"literal text only (no regular expressions); at most {MAX_SEARCH_HITS} matches; "
+    f"files over {MAX_SEARCH_FILE_BYTES} bytes and binary files are skipped",
 )
 WRITE_FILE = ActionDescriptor(
     name="write_file",
@@ -275,27 +458,17 @@ DESCRIPTORS: Final = (LIST_FILES, READ_FILE, SEARCH_FILES, WRITE_FILE, EDIT_FILE
 
 
 def _list(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]:
-    start = workspace.path(str(arguments.get("path", ".")), directory=True)
-    if not start.is_dir():
-        raise WorkspaceError(f"{arguments.get('path')!r} is not a directory")
+    relative = str(arguments.get("path", "."))
     depth = int(arguments.get("depth", 3))
     lines: list[str] = []
-    base = len(start.parts)
-    for current, directories, names in os.walk(start, followlinks=False):
-        here = Path(current)
-        if len(here.parts) - base >= depth:
-            directories[:] = []
-            continue
-        directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
-        for name in sorted(directories):
-            lines.append(workspace.relative(here / name) + "/")
-        for name in sorted(names):
-            path = here / name
-            if path.is_symlink():
-                lines.append(f"{workspace.relative(path)} -> (link)")
-            else:
-                lines.append(f"{workspace.relative(path)} ({path.stat().st_size} bytes)")
-        if len(lines) >= MAX_LIST_ENTRIES:
+    for entry in workspace.entries(relative, depth=depth):
+        if entry.kind == "dir":
+            lines.append(entry.path + "/")
+        elif entry.kind == "file":
+            lines.append(f"{entry.path} ({entry.size} bytes)")
+        else:
+            lines.append(f"{entry.path} -> ({entry.kind})")
+        if len(lines) > MAX_LIST_ENTRIES:
             break
     shown = sorted(lines)[:MAX_LIST_ENTRIES]
     if len(lines) > MAX_LIST_ENTRIES:
@@ -305,10 +478,7 @@ def _list(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]
 
 def _read(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     relative = str(arguments["path"])
-    path = workspace.path(relative)
-    if not path.is_file():
-        raise WorkspaceError(f"{relative!r} is not a file in the workspace")
-    data, size = _read_bytes(path, MAX_READ_BYTES)
+    data, size = workspace.read(relative, MAX_READ_BYTES)
     text = _text(data)
     if text is None:
         return f"{relative} is a binary file ({size} bytes); not shown.", {"bytes": size}
@@ -329,32 +499,30 @@ def _read(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict
 
 def _search(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]:
     pattern = str(arguments["pattern"])
-    start = workspace.path(str(arguments.get("path", ".")), directory=True)
-    if arguments.get("regex"):
-        try:
-            matcher = re.compile(pattern)
-        except re.error as exc:
-            raise WorkspaceError(f"the pattern is not a valid regular expression: {exc}") from None
-
-        def found(line: str) -> bool:
-            return matcher.search(line) is not None
+    relative = str(arguments.get("path", "."))
+    wanted = arguments.get("glob")
+    if relative != "." and workspace.is_file(relative):
+        paths = [relative]
     else:
-
-        def found(line: str) -> bool:
-            return pattern in line
-
-    paths = [start] if start.is_file() else list(workspace.files(start))
+        paths = [
+            entry.path
+            for entry in workspace.entries(relative)
+            if entry.kind == "file" and entry.size <= MAX_SEARCH_FILE_BYTES
+        ]
+    if isinstance(wanted, str):
+        paths = [path for path in paths if fnmatch.fnmatchcase(path, wanted)]
     hits: list[str] = []
     for path in paths:
-        if path.stat().st_size > MAX_SEARCH_FILE_BYTES:
-            continue
-        data, _size = _read_bytes(path, MAX_SEARCH_FILE_BYTES)
-        text = _text(data)
+        try:
+            data, size = workspace.read(path, MAX_SEARCH_FILE_BYTES + 1)
+        except WorkspaceError:
+            continue  # replaced or removed while searching
+        text = _text(data) if size <= MAX_SEARCH_FILE_BYTES else None
         if text is None:
             continue
         for number, line in enumerate(text.splitlines(), start=1):
-            if found(line):
-                hits.append(f"{workspace.relative(path)}:{number}: {line[:300]}")
+            if pattern in line:
+                hits.append(f"{path}:{number}: {line[:300]}")
                 if len(hits) > MAX_SEARCH_HITS:
                     break
         if len(hits) > MAX_SEARCH_HITS:
@@ -365,24 +533,29 @@ def _search(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, in
     return "\n".join(shown) or "(no matches)", min(len(hits), MAX_SEARCH_HITS)
 
 
+def _linked_note(written: Written) -> str:
+    return (
+        "; it had other names (hard links), which keep their old content"
+        if written.hard_linked
+        else ""
+    )
+
+
 def _write(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     relative = str(arguments["path"])
     data = str(arguments["content"]).encode("utf-8")
-    created = workspace.write(relative, data)
-    verb = "created" if created else "replaced"
-    return f"{verb} {relative} ({len(data)} bytes)", {
+    written = workspace.write(relative, data)
+    verb = "created" if written.created else "replaced"
+    return f"{verb} {relative} ({len(data)} bytes){_linked_note(written)}", {
         "path": relative,
         "bytes": len(data),
-        "created": created,
+        "created": written.created,
     }
 
 
 def _edit(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     relative = str(arguments["path"])
-    path = workspace.writable(relative)
-    if not path.is_file():
-        raise WorkspaceError(f"{relative!r} is not a file in the workspace")
-    data, size = _read_bytes(path, MAX_WRITE_BYTES + 1)
+    data, size = workspace.read(relative, MAX_WRITE_BYTES + 1)
     if size > MAX_WRITE_BYTES:
         raise WorkspaceError(f"{relative!r} is larger than {MAX_WRITE_BYTES} bytes; not edited")
     text = _text(data)
@@ -398,17 +571,15 @@ def _edit(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict
         )
     first = text.index(old)
     changed = text.replace(old, new) if arguments.get("replace_all") else text.replace(old, new, 1)
-    workspace.write(relative, changed.encode("utf-8"))
+    written = workspace.write(relative, changed.encode("utf-8"))
     line = changed.count("\n", 0, first) + 1
     lines = changed.splitlines()
     low = max(line - 3, 1)
     high = min(line + new.count("\n") + 3, len(lines))
     context = _numbered(lines[low - 1 : high], low)
     replaced = count if arguments.get("replace_all") else 1
-    return f"replaced {replaced} occurrence(s) in {relative}\n{context}", {
-        "path": relative,
-        "replacements": replaced,
-    }
+    summary = f"replaced {replaced} occurrence(s) in {relative}{_linked_note(written)}"
+    return f"{summary}\n{context}", {"path": relative, "replacements": replaced}
 
 
 def _handler(workspace: Workspace, sink: ObservationSink, action: str) -> Handler:

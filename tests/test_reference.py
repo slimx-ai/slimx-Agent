@@ -647,6 +647,20 @@ def test_recording_model_passes_through_capabilities_and_replies(tmp_path):
 # --------------------------------------------------------------------------- run_objective checks
 
 
+def test_a_state_directory_inside_the_workspace_is_found_by_identity_not_spelling(
+    greet, tmp_path, monkeypatch
+):
+    # A second spelling of the workspace (on a case-insensitive filesystem, "WS" for "ws"; here
+    # a link, with path resolution that keeps spellings as given) still names the workspace.
+    alias = tmp_path / "alias"
+    alias.symlink_to(greet, target_is_directory=True)
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: self.absolute())
+    model = ScriptedModel([], MODES["actions"])
+    with pytest.raises(ValueError, match="outside the workspace"):
+        run_objective(OBJECTIVE, workspace=greet, model=model, state_dir=alias / "state")
+    assert not (greet / "state").exists()
+
+
 def test_run_objective_refuses_unsafe_or_inconsistent_setups(greet, tmp_path):
     model = ScriptedModel([], MODES["actions"])
     with pytest.raises(ValueError, match="objective is required"):

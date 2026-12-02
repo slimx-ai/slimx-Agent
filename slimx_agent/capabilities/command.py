@@ -379,12 +379,18 @@ class UnisolatedLocalRunner:
         done = 0
         try:
             for relative in changed:
+                # Written as a new file renamed into place (never rewritten in place), so a
+                # hard-linked target's other names keep their content.
                 source = copy / relative
-                workspace.write(relative, source.read_bytes(), limit=MAX_APPLIED_FILE_BYTES)
-                os.chmod(workspace.writable(relative), source.stat().st_mode & 0o777)
+                workspace.write(
+                    relative,
+                    source.read_bytes(),
+                    limit=MAX_APPLIED_FILE_BYTES,
+                    mode=source.stat().st_mode & 0o777,
+                )
                 done += 1
             for relative in deleted:
-                workspace.writable(relative).unlink(missing_ok=True)
+                workspace.delete(relative)
                 done += 1
         except (OSError, StepExecutionError) as exc:
             total = len(changed) + len(deleted)

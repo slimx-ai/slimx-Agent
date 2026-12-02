@@ -396,8 +396,9 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   rolling progress log and working notes in its checkpoint, and refers to oversized observations
   by reference instead of inlining them.
 - **Capability packs** (`slimx_agent.capabilities`) are descriptors plus handlers a host can
-  register: `workspace` (list, read, search, write, edit; every path confined to one directory,
-  no write through a symbolic link), `command` (`run_command` through a `CommandRunner` port; the
+  register: `workspace` (list, read, search, write, edit; every path confined to one directory
+  by walking directory descriptors without following links, exact spelling only, regular
+  files only, writes renamed into place), `command` (`run_command` through a `CommandRunner` port; the
   descriptor is the contract's own) and `notes` (`record_note`). A handler stores what it
   observed, redacted, and names it under the `observation` output reference.
 - **The reference host** (`slimx_agent.reference`: `run_objective`, the `slimx-agent` command

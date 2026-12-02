@@ -162,6 +162,22 @@ class _State:
     directory: Path | None
 
 
+def _within(path: Path, root: Path) -> bool:
+    """Whether ``path`` is ``root`` or lies below it, judged by the identity (device and inode)
+    of every existing ancestor, never by spelling: on a case-insensitive filesystem, or through
+    a link, one directory has many spellings."""
+    found = os.stat(root)
+    identity = (found.st_dev, found.st_ino)
+    for candidate in (path, *path.parents):
+        try:
+            seen = os.stat(candidate)
+        except OSError:
+            continue
+        if (seen.st_dev, seen.st_ino) == identity:
+            return True
+    return False
+
+
 def _open_state(state_dir: str | os.PathLike[str] | None, root: Path) -> _State:
     if state_dir is None:
         return _State(
@@ -173,7 +189,7 @@ def _open_state(state_dir: str | os.PathLike[str] | None, root: Path) -> _State:
             None,
         )
     directory = Path(state_dir).resolve()
-    if directory.is_relative_to(root):
+    if _within(directory, root):
         raise ValueError("the state directory must be outside the workspace")
     directory.mkdir(parents=True, exist_ok=True)
     return _State(

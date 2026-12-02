@@ -206,11 +206,18 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - **Capability packs** (`slimx_agent.capabilities`, core): `workspace` (`list_files`,
   `read_file`, `search_files` at L0; `write_file`, `edit_file` at L2 claiming the file they
   change), `command` (`run_command` through a `CommandRunner` port) and `notes` (`record_note`,
-  L0). Workspace paths are confined to the root: a path must be canonical, a read is refused
-  when it resolves outside the root, and a write is refused when any existing component of its
-  path is a symbolic link (even one that stays inside, which could redirect it to a protected
-  directory); the final component is opened without following links. Reads, writes, listings,
-  search results and kept output are bounded. Handlers store what they observed after a
+  L0). Workspace paths are confined to the root: every operation walks from the root one
+  directory descriptor at a time without following links (`O_NOFOLLOW`, `dir_fd`), so a
+  component swapped for a link between a check and its use cannot redirect it; a path must be
+  canonical and exist under exactly the spelling given (a spelling that differs from an
+  existing entry only by case or Unicode normalization, such as `.GIT` beside `.git`, is
+  refused, since a case-insensitive or normalizing filesystem would resolve it to that entry);
+  no link is followed for reads or writes; only regular files are read or written (a named pipe
+  or device is refused, checked again after a non-blocking open); a write goes to a temporary
+  file renamed over the target, so a hard-linked file's other names, possibly outside the
+  workspace, keep their content. Search matches literal text only (a regular expression could
+  run for exponential time), optionally in files matching a glob. Reads, writes, listings,
+  search results and kept output are bounded. POSIX only. Handlers store what they observed after a
   best-effort redaction of credentials of well-known shapes. The workspace pack's `write_file`
   is not the plan-mode built-in of that name: a catalog holds one of them.
 - **`UnisolatedLocalRunner`**: runs commands on this machine, as this user, with no isolation,
