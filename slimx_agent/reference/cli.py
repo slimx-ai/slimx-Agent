@@ -11,10 +11,11 @@ SlimX-Agent never runs a command. Commands are off unless ``--runner MODULE_OR_P
 names the host's runner: a callable that takes the workspace root and returns a
 :class:`~slimx_agent.capabilities.command.CommandRunner`, which runs them and states what it
 attests (taken on its word: choosing a trustworthy runner is the host's responsibility). It must
-come from outside the workspace, and it belongs to the run: a resume loads the one stored with
-it, and ``slimx-agent revise --runner`` (recorded) changes it. ``examples/local_runner.py`` in
-the source repository is such a runner for disposable environments only: it runs commands on
-the machine, as the user, with no isolation.
+come from outside the workspace, and it belongs to the run: a resume must name the same file or
+module again (compared by identity with the one stored with the run, so that the code this
+process runs comes from what the person typed), and ``slimx-agent revise --runner`` (recorded)
+changes it. ``examples/local_runner.py`` in the source repository is such a runner for
+disposable environments only: it runs commands on the machine, as the user, with no isolation.
 """
 
 from __future__ import annotations
@@ -64,7 +65,8 @@ RUNNER_HELP = (
     "workspace root and returns a CommandRunner, from outside the workspace (one there is "
     "refused). SlimX-Agent never runs a command itself: the runner does, and states whether it "
     "attests isolation, which is taken on its word. Without it no command runs. The run keeps "
-    "it: a resume uses it, and only `slimx-agent revise --runner` changes it. "
+    "it: a resume must name the same file or module again, and only `slimx-agent revise "
+    "--runner` changes it. "
     "examples/local_runner.py:make_runner (source repository) runs commands ON THIS MACHINE, AS "
     "THIS USER, WITH NO ISOLATION and is not a security boundary: use it only in a disposable "
     "environment such as a throwaway container"
@@ -370,11 +372,11 @@ def runner_reference(spec: str) -> str:
     return f"{Path(target).resolve()}:{name}" if is_path else f"{target}:{name}"
 
 
-def _module_locations(name: str) -> list[Path]:
-    """Where the module ``name`` and every package above it would be loaded from, found
-    without importing (and so without running) any of them: the module's file and each
-    package's directories, as the import system would resolve them now."""
-    found: list[Path] = []
+def _module_specs(name: str) -> list[Any]:
+    """The specs of the module ``name`` and of every package above it, outermost first, found
+    without importing (and so without running) any of them, as the import system would
+    resolve them now."""
+    specs: list[Any] = []
     search: list[str] | None = None
     parts = name.split(".")
     for index in range(len(parts)):
@@ -389,12 +391,54 @@ def _module_locations(name: str) -> list[Path]:
                     break
         if spec is None:
             raise UsageError(f"--runner: no module {fullname}")
-        if spec.origin and spec.has_location:
-            found.append(Path(spec.origin))
-        locations = list(spec.submodule_search_locations or ())
-        found.extend(Path(location) for location in locations)
-        search = locations
-    return found
+        specs.append(spec)
+        search = list(spec.submodule_search_locations or ())
+    return specs
+
+
+def _spec_places(spec: Any) -> list[Path]:
+    """Where one module spec loads from: its file and, for a package, its directories."""
+    places = [Path(spec.origin)] if spec.origin and spec.has_location else []
+    return places + [Path(location) for location in spec.submodule_search_locations or ()]
+
+
+def _module_locations(name: str) -> list[Path]:
+    """Where the module ``name`` and every package above it would be loaded from (see
+    :func:`_module_specs`): the module's file and each package's directories."""
+    return [place for spec in _module_specs(name) for place in _spec_places(spec)]
+
+
+def _identity(path: Path) -> tuple[object, ...]:
+    """One file or directory by identity (device and inode), never by spelling; a path that
+    does not exist is known only by its resolved spelling."""
+    try:
+        found = os.stat(path)
+    except OSError:
+        return ("missing", str(path.resolve()))
+    return (found.st_dev, found.st_ino)
+
+
+def runner_origin(spec: str) -> tuple[str, tuple[object, ...]]:
+    """What a ``--runner`` value names, by identity: the callable's name and the file (for a
+    package, its directories) its code would be loaded from now. Two values name the same
+    runner when these are equal, however they are spelled (a path, a link, a module name)."""
+    target, name, is_path = _split_runner(spec)
+    if is_path:
+        return name, (_identity(Path(target).resolve()),)
+    places = _spec_places(_module_specs(target)[-1])
+    # A module with no location (built in) is known by its name.
+    return name, tuple(_identity(place.resolve()) for place in places) or (("module", target),)
+
+
+def _same_runner(given: str, stored: str) -> bool:
+    """Whether ``given`` (typed by the person) names the same runner as ``stored`` (the run's
+    reference), by identity. A stored module that cannot be found now matches nothing."""
+    wanted = runner_origin(given)
+    try:
+        recorded = runner_origin(stored)
+    except UsageError:
+        return False
+    return wanted == recorded
 
 
 def load_runner(spec: str, workspace: str | os.PathLike[str]) -> CommandRunner:
@@ -462,13 +506,25 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
         if notice:
             err.write(f"slimx-agent: {notice}.\n")
         _refuse_mandate_flags(args, stored)
-        if stored.get("runner") is not None:  # the run's own; a different one needs a revision
-            if given is not None and given != stored["runner"]:
+        stored_runner = stored.get("runner")
+        if stored_runner is not None:
+            # The runner is code this process runs: it comes from what the person names, never
+            # from the stored reference alone (a file a command could have rewritten). The name
+            # must resolve to the run's own runner; a revision is the way to change it.
+            if given is None:
                 raise UsageError(
-                    f"this run uses the runner {stored['runner']}, not {given}: change it with "
-                    "`slimx-agent revise --runner` (recorded), then resume"
+                    f"this run uses the host runner {stored_runner}: name it with --runner to "
+                    "resume (a resume runs only the runner you name); to use another, change it "
+                    "with `slimx-agent revise --runner` (recorded), then resume"
                 )
-            reference = stored["runner"]
+            if not _same_runner(given, str(stored_runner)):
+                raise UsageError(
+                    f"the stored reference and the one given differ: this run's host runner is "
+                    f"{stored_runner}, and --runner names {given}, which is not the same file or "
+                    "module; name the stored one, or change it with `slimx-agent revise --runner` "
+                    "(recorded), then resume"
+                )
+            reference = str(stored_runner)  # the run's own reference; what loads is `given`
         if stored.get("check") and not reference:
             raise UsageError("this run verifies its finish with a command: resume it with --runner")
         objective = _objective(args, stored)
@@ -477,11 +533,11 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
         mandate = _mandate(args, objective)
     model = model_factory(args)
     runner = None
-    if reference:
+    if given:
         # Before a host runner can start anything: a command must not read this process's
         # environment (the provider key) through /proc/$PPID/environ.
         make_process_undumpable()
-        runner = load_runner(reference, args.workspace)
+        runner = load_runner(given, args.workspace)
 
     def announce(summary: str) -> None:
         # The mandate as the run applies it, one line per action it can propose (the same text

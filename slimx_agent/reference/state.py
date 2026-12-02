@@ -183,8 +183,9 @@ def save_config(directory: Path, config: Mapping[str, Any]) -> str:
 
 
 RESTORED: Final = (
-    "run.json did not match the configuration last recorded in the journal (a process stopped "
-    "while writing it, or it was changed outside slimx-agent); it was restored from the journal"
+    "the stored copy of the run's configuration (run.json) and the journal's last record of it "
+    "differed, so the copy was rewritten from the journal (a process may have stopped before "
+    "writing the copy, or either file may have been changed outside slimx-agent)"
 )
 
 
@@ -197,10 +198,11 @@ def settle_config(
     The journal is the record: when ``run.json`` is missing or is not the configuration last
     recorded there, and the journal holds that configuration, ``run.json`` is restored from it
     and the notice says so. A mismatch the journal cannot explain (it records the digest but
-    not the configuration: an earlier version wrote it) is refused. This makes an edit made
-    outside ``slimx-agent`` evident and undone; it cannot stop a process that rewrites the
-    journal too. A run whose journal records no digest yet (an earlier version) is accepted,
-    without any runner its ``run.json`` names."""
+    not the configuration: an earlier version wrote it) is refused. This makes an edit of
+    ``run.json`` alone evident and undone; it cannot stop a process that writes the journal
+    too: one appended event carrying a configuration makes this restore it. A run whose
+    journal records no digest yet (an earlier version) is accepted, without any runner its
+    ``run.json`` names."""
     recorded: str | None = None
     recorded_config: Mapping[str, Any] | None = None
     for event in store.events(run_id):

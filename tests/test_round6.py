@@ -142,7 +142,9 @@ def test_the_runner_belongs_to_the_run_and_only_a_revision_changes_it(ws, tmp_pa
     (revised,) = _events(state, contracts.MANDATE_REVISED)
     assert revised["config"]["runner"] == runner_double.ISOLATED_SPEC
     assert revised["config"]["runner_isolated"] is None  # the next resume records the new claim
-    code, _, err = _cli([*base, "--resume"], [finish("actions")])
+    code, _, err = _cli(
+        [*base, "--resume", "--runner", runner_double.ISOLATED_SPEC], [finish("actions")]
+    )
     assert code == cli.EXIT_COMPLETED and "; it attests isolation." in err
     resumed = _events(state, contracts.RUN_RESUMED)[-1]
     assert resumed["runner_attests_isolation"] is True

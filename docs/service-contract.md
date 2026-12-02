@@ -445,9 +445,15 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   finish on an unchanged workspace from that action's exit code. Its journal is the record of
   the run's configuration: `agent.run.created`, `agent.run.resumed`, `agent.mandate.revised`
   and `agent.budget.revised` carry the whole configuration (`config`) and its digest
-  (`state_digest`), and `run.json` is written after, as their copy; a `run.json` that differs
-  from what the journal last recorded is restored from it (and the outcome says so), and one the
-  journal cannot restore (an earlier version recorded only the digest) is refused.
+  (`state_digest`), and `run.json` is written after, as their copy; when the copy and the
+  journal's last record differ, the copy is rewritten from the journal (and the outcome says
+  so), and a difference the journal cannot explain (an earlier version recorded only the
+  digest) is refused. The state directory is protected only by file permissions: a process
+  running as the user (any command on a runner that attests no isolation included) can rewrite
+  it, and one appended journal line is enough to make the next resume restore a wider mandate.
+  The command line's resume at least runs only the runner the person names (below); the
+  mandate has no such protection, and only a runner that isolates commands from the state
+  directory closes this.
 
 ## Command execution
 
@@ -486,11 +492,16 @@ A runner MUST:
 - stop a command at the request's `wall_seconds`;
 - bound the output it returns;
 - list every change it keeps in the workspace (`changed`, `deleted`) and every change it sees
-  made there directly (`direct_changes`), or report `changes_listed=False`.
+  made there directly (`direct_changes`), or report `changes_listed=False`;
+- return a `CommandResult` whose fields have the declared types.
 
-The package cannot ensure any of these, and checks what it cheaply can. It clips the output a
-runner returns to `MAX_OUTPUT_CHARS`. It waits for the runner no longer than the command's wall
-limit plus `RUNNER_GRACE_SECONDS` (30), or what remains of the run's wall budget when less;
+The package cannot ensure any of these, and checks what it cheaply can. It checks the shape of
+what a runner returns before anything else: a `CommandResult` whose text fields are `str`, whose
+change lists are lists or tuples of `str` (never a `str`), whose numbers are `int` (not
+`bool`) and whose flags are `bool`; anything else is a host fault (below), never an unknown
+outcome and never a partial check. It clips the output a runner returns to `MAX_OUTPUT_CHARS`.
+It waits for the runner no longer than the command's wall limit plus `RUNNER_GRACE_SECONDS`
+(30), or what remains of the run's wall budget when less;
 past that the outcome is unknown (`StepOutcomeUnknown`: the run pauses resumably), the call is
 not cancelled, and no other command goes through that runner in the process until it returns.
 It checks every path a runner reports changed in the workspace against the mandate's write
@@ -501,10 +512,15 @@ the step loudly and is never treated as applied; the reference host then pauses 
 the runner's `interrupt()`, when it has one, and sets its `interrupted`.
 
 The reference host stores the runner's reference with the run (`run.json`, journaled with the
-rest of the configuration): a resume uses it and refuses a different one, and only a member's
-revision (`slimx-agent revise --runner`, recorded) changes it. What the runner attests is
-journaled when the run is created and at every resume; a runner that attested no isolation
-when the run started may not claim isolation on a resume unless a member revised the run.
+rest of the configuration), and only a member's revision (`slimx-agent revise --runner`,
+recorded) changes it. The runner is code the command line runs in its own process, so a resume
+there must name it with `--runner`, resolving to the same file or module as the stored
+reference (compared by identity, not spelling): the code comes from what the person typed,
+never from the stored reference alone; anything else is refused, naming the stored reference.
+A library host passes its runner object to `run_objective`, which refuses a `runner_ref`
+different from the stored one. What the runner attests is journaled when the run is created
+and at every resume; a runner that attested no isolation when the run started may not claim
+isolation on a resume unless a member revised the run.
 
 ## Streaming
 

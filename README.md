@@ -116,15 +116,18 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   (the runner asks it); `'*'` (any command) is refused unless the runner attests isolation. The
   runner states what it attests: one that attests no isolation (the example) is labelled "(no
   isolation)" in the mandate summary and the action menu, and its commands are never replayed.
-  The runner is the run's: it is stored with the run and a resume uses it (a different
-  `--runner` is refused, naming `revise --runner`, which records the change), and what it
-  attests is recorded when the run starts and at every resume; a runner that attested no
-  isolation when the run started cannot claim isolation later unless a member revised the run.
-  Whatever the runner, the package clips the output it returns, waits for it no longer than
-  the command's wall limit plus 30 s (or what remains of the wall budget), after which the
-  outcome is unknown and the run pauses resumably, and checks every change it reports against
-  the mandate: a change the mandate refuses, kept or made directly in the workspace, or changes
-  kept without `apply`, fail the step as a host fault and pause the run (`host_error`).
+  The runner is the run's: it is stored with the run, and a resume must name it again with
+  `--runner`, resolving to the same file or module (compared by identity, not spelling), so the
+  code the CLI runs always comes from what you typed; anything else is refused, naming the
+  stored reference and `revise --runner`, which records a change. What it attests is recorded
+  when the run starts and at every resume; a runner that attested no isolation when the run
+  started cannot claim isolation later unless a member revised the run. Whatever the runner, the
+  package checks the shape of what it returns (a result of the wrong type is a host fault),
+  clips the output, waits for it no longer than the command's wall limit plus 30 s (or what
+  remains of the wall budget), after which the outcome is unknown and the run pauses resumably,
+  and checks every change it reports against the mandate: a change the mandate refuses, kept or
+  made directly in the workspace, or changes kept without `apply`, fail the step as a host
+  fault and pause the run (`host_error`).
   The command line makes itself non-dumpable before it loads a runner, so a command the runner
   starts cannot read the CLI's environment (your provider key) through `/proc`. Ctrl-C ends the
   run resumably (exit 3); the package asks a runner that can be asked (`interrupt()`) to stop,
@@ -141,19 +144,20 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   show.
 - **Stops are resumable.** The run is kept in a state directory (default under
   `$XDG_STATE_HOME/slimx-agent/`). It exits 0 when completed, 3 when paused or waiting for a
-  member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` continues
-  from a fresh process under the mandate the run has: a flag that would change it (`--scope`,
-  `--protect`, `--allow-command`, a budget, a different `--check`) is refused, naming `revise`,
-  the one supported way to change a mandate, which the journal records. The journal is the
+  member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` (with the
+  run's `--runner`, when it has one) continues from a fresh process under the mandate the run
+  has: a flag that would change it (`--scope`, `--protect`, `--allow-command`, a budget, a
+  different `--check`) is refused, naming `revise`, the one supported way to change a mandate,
+  which the journal records. The journal is the
   record of the run's configuration (`run.json`: mandate, budgets, check, runner): the whole
   configuration and its digest are journaled when the run is created, at every resume and at
   every member revision, and `run.json` is written after, as its copy. A resume, `revise` and
-  `approve --allow-always` that find `run.json` other than what the journal last recorded (a
-  process stopped before writing it, or an edit outside `slimx-agent`) restore it from the
-  journal and say so; a run journaled by an earlier version, which recorded only the digest, is
-  refused instead. That makes an out-of-band edit evident and undone; it does not protect the
-  state directory from a process running as you, which can rewrite the journal too (see the
-  known limits).
+  `approve --allow-always` that find the copy and the journal's last record different (a
+  process stopped before writing the copy, or either file was changed outside `slimx-agent`)
+  rewrite the copy from the journal and say so; a run journaled by an earlier version, which
+  recorded only the digest, is refused instead. That makes an edit of `run.json` alone evident
+  and undone; it does not protect the state directory from a process running as you, which can
+  append to the journal too (see the known limits).
   `slimx-agent guide --workspace ./demo "text"` posts guidance that the run takes at its next
   action boundary.
 - **Budgets count over the whole run**, across resumes: actions, decisions, model calls
@@ -224,25 +228,41 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   keeps them exactly (text holding them cannot be matched), so an edit never changes bytes
   outside its replacement. New files get `0o666` less the umask; a replaced file keeps its
   permission bits, never setuid, setgid or sticky.
-- **Known limits of the reference host** (not fixed here): the provider key stays readable in
-  the environment of whatever launched the CLI (`sh -c`, `uv run`, `env KEY=...`), and
-  `/proc/<parent>/cmdline` shows the state directory: being non-dumpable covers the CLI process
-  only. The state directory is protected only by file permissions: a process running as you
-  (with a runner that attests no isolation, any command the run executes) can rewrite
-  `run.json` and the journal together, and so forge its way to a wider mandate; the journal's
-  record only makes an edit of `run.json` alone evident (and undoes it). Only a runner whose
-  isolation keeps commands away from the state directory closes that. An allowed command prefix
-  admits any options and settings after it (`python -m pytest -p ...` loads a plugin; an added
-  environment variable such as `PYTEST_ADDOPTS`, another working directory); use `=` for an exact
-  invocation, which admits only those words with no added environment from the workspace root;
-  it still leaves the wall time and `apply` to the model (what an applied command changes is
-  judged by the file scope), and the command itself reads whatever it reads (configuration
-  files in the workspace included). `resolve --happened` records the member's word, not a
-  verification. Mount points inside the workspace are crossed by listing and search. A
-  directory above the one being walked that is renamed during a walk carries the operation
-  along with it. What the runner does is the runner's: the example runner's commands can
-  start their own session (`setsid`) and outlive its kill, read any file you can, and cross
-  mount points in its copy.
+- **Known limits of the reference host** (not fixed here):
+  - The provider key stays readable in the environment of whatever launched the CLI (`sh -c`,
+    `uv run`, `env KEY=...`), and `/proc/<parent>/cmdline` shows the state directory: being
+    non-dumpable covers the CLI process only.
+  - The state directory is protected only by file permissions: a process running as you (any
+    command on a runner that attests no isolation included) can rewrite it, and one appended
+    journal line is enough to make the next resume restore a wider mandate.
+  - The runner, at least, must match what you name with `--runner` at every resume; the mandate
+    has no such protection, and only a runner that keeps commands away from the state directory
+    closes this.
+  - Only the runner's own module and the packages above it are checked for where they load
+    from: its own imports resolve normally, so do not run with the workspace on `sys.path`
+    (`python -m` from inside it, `PYTHONPATH`, a `.pth` file), and a file can still change in
+    the gap between the check and the import.
+  - A runner call abandoned after its wall limit plus the grace is not cancelled: it can still
+    change the workspace, and the process's exit can cut it off in the middle of a change.
+  - A runner that reports fewer changes than it made cannot be detected by the package.
+  - What the runner does is the runner's: the example runner's commands can start their own
+    session (`setsid`) and outlive its kill, read any file you can, and cross mount points in
+    its copy.
+  - An allowed command prefix admits any options and settings after it (`python -m pytest -p
+    ...` loads a plugin; an added environment variable such as `PYTEST_ADDOPTS`, another
+    working directory), while an `=` entry admits only those words with no added environment
+    from the workspace root but still leaves the wall time and `apply` to the model, and the
+    command reads whatever it reads (configuration files in the workspace included).
+  - Tests are not protected by default, and the finish check runs tests the agent may have
+    written.
+  - The size estimate (three ASCII characters per token, one token for every other character)
+    can still overflow the context with a tokenizer that uses more tokens per character.
+  - A journal written before the configuration digest was recorded accepts any stored
+    configuration.
+  - `resolve --happened` records the member's word, not a verification.
+  - Mount points inside the workspace are crossed by listing and search, and a directory above
+    the one being walked that is renamed during a walk carries the operation along with it.
+  - Nothing after commit `e8776d7d` has been run against a real model yet.
 - **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
   arguments, so a `write_file` step holds the content it writes) and the engine's events (the
   run's whole configuration among them, at its creation, every resume and every revision); the

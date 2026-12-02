@@ -21,8 +21,8 @@ recorded on the journal, so the journal alone explains the run:
 
 The journal is the record: every revision journals the whole new configuration with its digest
 first, and ``run.json`` is written after, as its copy. Each command that revises (and every
-resume) restores a ``run.json`` that is not the one the journal last recorded (and says so), and
-refuses one the journal cannot restore (an earlier version recorded only its digest).
+resume) rewrites the copy from the journal when the two differ (and says so), and refuses a
+difference the journal cannot explain (an earlier version recorded only its digest).
 """
 
 from __future__ import annotations

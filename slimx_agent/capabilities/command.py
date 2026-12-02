@@ -17,12 +17,13 @@ expose ``interrupted = True`` once the person interrupted a command it ran (and 
 ``interrupt()`` method the pack calls when the person interrupts the process while a command
 runs); the reference host then stops the drive at the next boundary.
 
-What the pack does for itself, whatever the runner: it clips the output a runner returns to
-:data:`MAX_OUTPUT_CHARS`; it waits for the runner no longer than the command's wall limit plus
-:data:`RUNNER_GRACE_SECONDS` (or what remains of the run's wall budget, when less), after which
-the outcome is unknown and the run pauses resumably; and it checks every path a runner reports
-changed in the workspace (kept, or changed directly) against the mandate's write verdict: a
-change there the mandate refuses (or changes kept without ``apply``) is a host fault
+What the pack does for itself, whatever the runner: it checks the shape of what a runner
+returns (a :class:`CommandResult` of the declared types, or a host fault); it clips the output
+to :data:`MAX_OUTPUT_CHARS`; it waits for the runner no longer than the command's wall limit
+plus :data:`RUNNER_GRACE_SECONDS` (or what remains of the run's wall budget, when less), after
+which the outcome is unknown and the run pauses resumably; and it checks every path a runner
+reports changed in the workspace (kept, or changed directly) against the mandate's write
+verdict: a change there the mandate refuses (or changes kept without ``apply``) is a host fault
 (:class:`RunnerContractViolation`) that fails the step loudly and is never treated as applied.
 
 ``examples/local_runner.py`` in the source repository is an example of a host's runner for
@@ -154,11 +155,13 @@ class CommandRunner(Protocol):
     - stop a command at ``wall_seconds``;
     - bound the output it returns;
     - list every change it keeps in the workspace (``changed``, ``deleted``), and every change it
-      sees made there directly (``direct_changes``), or report ``changes_listed=False``.
+      sees made there directly (``direct_changes``), or report ``changes_listed=False``;
+    - return a :class:`CommandResult` whose fields have the declared types (each change list a
+      list or tuple of paths).
 
-    The package cannot ensure any of these. It clips the output, bounds how long it waits, and
-    checks every change reported in the workspace, kept or direct, against the mandate (see the
-    module docstring)."""
+    The package cannot ensure any of these. It checks the result's shape, clips the output,
+    bounds how long it waits, and checks every change reported in the workspace, kept or
+    direct, against the mandate (see the module docstring)."""
 
     def run(
         self,
@@ -322,15 +325,67 @@ def run_bounded(
     return result
 
 
+# The shape of a CommandResult, checked before anything in it is used.
+_TEXT_FIELDS: Final = ("output", "not_applied")
+_FLAG_FIELDS: Final = ("timed_out", "applied", "output_overflow", "changes_listed")
+_PATH_LIST_FIELDS: Final = ("changed", "deleted", "direct_changes")
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _shape_problem(result: object) -> str | None:
+    """What is wrong with the shape of what a runner returned (``None``: nothing). Only types
+    are named, never the values."""
+    if not isinstance(result, CommandResult):
+        return f"it returned {type(result).__name__}, not a CommandResult"
+    if result.exit_code is not None and not _is_int(result.exit_code):
+        return f"exit_code is {type(result.exit_code).__name__}, not an int or None"
+    if not _is_int(result.output_bytes):
+        return f"output_bytes is {type(result.output_bytes).__name__}, not an int"
+    for name in _TEXT_FIELDS:
+        value = getattr(result, name)
+        if not isinstance(value, str):
+            return f"{name} is {type(value).__name__}, not text"
+    for name in _FLAG_FIELDS:
+        value = getattr(result, name)
+        if not isinstance(value, bool):
+            return f"{name} is {type(value).__name__}, not a bool"
+    for name in _PATH_LIST_FIELDS:
+        value = getattr(result, name)
+        if not isinstance(value, (list, tuple)):
+            return f"{name} is {type(value).__name__}, not a list or tuple of paths"
+        wrong = [type(item).__name__ for item in value if not isinstance(item, str)]
+        if wrong:
+            return f"{name} holds a {wrong[0]}, not a path"
+    return None
+
+
 def checked_result(
     request: CommandRequest,
     result: CommandResult,
     writes_allowed: Callable[[Sequence[str]], str | None],
 ) -> CommandResult:
-    """``result`` with its output clipped to :data:`MAX_OUTPUT_CHARS`, after checking every
-    change the runner reports in the workspace: changes kept without ``apply``, or a kept or
-    direct change to a path the mandate's write verdict refuses, are a host fault
-    (:class:`RunnerContractViolation`)."""
+    """``result`` with its output clipped to :data:`MAX_OUTPUT_CHARS`, after checking it. First
+    its shape: a :class:`CommandResult` whose text fields are ``str``, whose change lists are
+    lists or tuples of ``str`` (never a ``str``), whose numbers are ``int`` (not ``bool``) and
+    whose flags are ``bool``. Then every change the runner reports in the workspace: changes
+    kept without ``apply``, or a kept or direct change to a path the mandate's write verdict
+    refuses. Anything wrong is a host fault (:class:`RunnerContractViolation`), never an unknown
+    outcome and never a partial check."""
+    problem = _shape_problem(result)
+    if problem is not None:
+        raise RunnerContractViolation(
+            f"{RUNNER_FAULT}: the runner returned a malformed result ({problem}); nothing it "
+            "reported is treated as applied. Inspect the workspace"
+        )
+    result = replace(
+        result,
+        changed=tuple(result.changed),
+        deleted=tuple(result.deleted),
+        direct_changes=tuple(result.direct_changes),
+    )
 
     def refused(paths: Sequence[str]) -> list[str]:
         return [

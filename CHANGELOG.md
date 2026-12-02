@@ -249,8 +249,12 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - **What the package holds a runner to.** The `CommandRunner` port states what a runner MUST do:
   ask `writes_allowed` before it keeps a change, run a command without `apply` so its changes
   are not kept (on a copy), stop a command at `wall_seconds`, bound its output, and list every
-  change (`changed`, `deleted`, `direct_changes`) or report `changes_listed=False`. The package
-  cannot ensure these; it clips the output a runner returns (`MAX_OUTPUT_CHARS`), waits for a
+  change (`changed`, `deleted`, `direct_changes`) or report `changes_listed=False`, and return a
+  `CommandResult` of the declared types. The package cannot ensure these; it checks the shape of
+  what a runner returns first (a `CommandResult` whose text fields are `str`, whose change lists
+  are lists or tuples of `str` and never a `str`, whose numbers are `int` and not `bool`, and
+  whose flags are `bool`; anything else is a host fault, never an unknown outcome and never a
+  partial check), clips the output a runner returns (`MAX_OUTPUT_CHARS`), waits for a
   runner no longer than the command's wall limit plus `RUNNER_GRACE_SECONDS` (or what remains
   of the wall budget), after which the outcome is unknown and the run pauses resumably (no
   other command goes through that runner in the process meanwhile), and checks every path a
@@ -264,8 +268,12 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   system would load from there, before any of it runs: the module is located without importing
   it, and each place is judged by the identity of its directories, never by spelling. The
   runner's reference is stored with the run (`run.json` `runner`, covered by the journaled
-  digest): a resume uses it and refuses a different `--runner`, naming `revise --runner`, which
-  records the change (`agent.mandate.revised`, `runner OLD -> NEW`). What the runner attests is
+  digest). `slimx-agent run --resume` of a run that has a runner must name it with `--runner`,
+  resolving to the same file or module as the stored reference (compared by identity, as the
+  workspace check is), so the code the CLI runs comes from what the person typed and never from
+  the stored reference alone; otherwise it is refused, naming the stored reference and
+  `revise --runner`, which records a change (`agent.mandate.revised`, `runner OLD -> NEW`). A
+  library host passes its runner object and is unaffected. What the runner attests is
   journaled on `agent.run.created` and every `agent.run.resumed` (`runner`,
   `runner_attests_isolation`); a runner that attested no isolation when the run started and
   claims isolation on a resume is refused unless a member revised the run's runner.
@@ -417,16 +425,19 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   with its digest as `state_digest`, on `agent.run.created` (now emitted when a standalone run
   is created), `agent.run.resumed`, `agent.mandate.revised` and `agent.budget.revised`, and
   writes `run.json` (atomically) only after; a change a resume records is journaled before the
-  resume itself. A resume, `revise` and `approve --allow-always` that find `run.json` other than
-  what the journal last recorded (a process stopped before writing it, or an edit outside
-  `slimx-agent`) restore it from the journal and say so; a mismatch the journal cannot explain
-  (a run journaled by an earlier version, which recorded only the digest) is refused, saying it
-  was changed outside `slimx-agent`. This makes an out-of-band edit of the stored mandate
-  evident and undone. It does not protect the state directory from a process running as the
-  same user, which can rewrite the journal too: with a runner that attests no isolation a
-  command can still forge its way to a wider mandate, and only a runner whose isolation keeps
-  commands away from the state directory closes that. A run whose journal records no digest yet
-  is accepted (without any runner its `run.json` names) and recorded from then on.
+  resume itself. A resume, `revise` and `approve --allow-always` that find the stored copy
+  (`run.json`) and the journal's last record different (a process stopped before writing the
+  copy, or either file was changed outside `slimx-agent`) rewrite the copy from the journal and
+  say so; a mismatch the journal cannot explain (a run journaled by an earlier version, which
+  recorded only the digest) is refused, saying it was changed outside `slimx-agent`. This makes
+  an edit of `run.json` alone evident and undone. It does not protect the state directory from
+  a process running as the same user (any command on a runner that attests no isolation
+  included), which can rewrite it: one appended journal line is enough to make the next resume
+  restore a wider mandate. The runner, at least, must match what the person names with
+  `--runner` at every resume (see the host runner, above); the mandate has no such protection,
+  and only a runner whose isolation keeps commands away from the state directory closes this. A
+  run whose journal records no digest yet is accepted (without any runner its `run.json` names)
+  and recorded from then on.
 - **Exact allowed commands.** An allowed-command entry starting with `=` (`exact_command`)
   admits exactly that invocation: those words, nothing appended, no added environment and the
   default working directory (`ResourceClaims.command_settings` carries `env NAME` and

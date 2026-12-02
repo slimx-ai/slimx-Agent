@@ -235,7 +235,7 @@ def test_a_stored_mandate_edited_outside_slimx_agent_is_restored_from_the_journa
     out, err = io.StringIO(), io.StringIO()
     argv = ["run", "--workspace", str(ws), "--state-dir", str(state), "--resume"]
     cli.main(argv, model_factory=lambda args: ScriptedModel([], CAPS), stdout=out, stderr=err)
-    assert "restored from the journal" in err.getvalue()
+    assert "the copy was rewritten from the journal" in err.getvalue()
     assert json.loads((state / "run.json").read_text())["mandate"]["scope"]["file_globs"] == [
         "src/**"
     ]
