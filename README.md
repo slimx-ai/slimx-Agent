@@ -248,11 +248,13 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   bound; it is taken before and after each command and once per decision): past the bound,
   recognition and the view are off for the run, and the stall rule compares outcomes alone.
   The host's finish check runs whenever a finish needs it: when no check has run on the
-  workspace as it is, and again for every finish after a check that did not pass (what it
-  checks may lie outside the workspace); a check that passed on the workspace as it is verifies
-  a later finish without running again. Its "unchanged workspace" test uses the same
-  fingerprint, without the bound. A reply may batch up to eight reads beside its four other
-  actions, and reads asked beside other actions are answered in the next request.
+  workspace as it is, and again for a later finish after a check that did not pass (what it
+  checks may lie outside the workspace), at most three times in a row on the same content,
+  after which a finish on that content is rejected on the last result without running it; a
+  check that passed on the workspace as it is verifies a later finish without running again.
+  Its "unchanged workspace" test uses the same fingerprint, without the bound. A reply may batch
+  up to eight reads beside its four other actions, and reads asked beside other actions are
+  answered in the next request.
 - **Requests that fit the model.** Every request the native strategy sends is assembled
   against one budget (the model's context less its output reserve), counting its system and
   user text and, with native action calls, its tool schemas, at three characters per token
@@ -329,7 +331,20 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   - Under `apply`, the example runner keeps only changes of content and of the executable bit:
     a command's own `touch` or other mode change in its copy is not kept. A change a command
     makes in the workspace itself (through an absolute path) is reported as a direct change,
-    modification times and permission bits included, and checked against the mandate.
+    modification times and permission bits included (a directory by its type and permission
+    bits only), and checked against the mandate.
+  - The example runner cannot tell who changed a file in the workspace while a command ran:
+    another process's change (an IDE's `git status` rewriting `.git/index`) is reported as the
+    command's direct change, and under a protected path it pauses the run as a runner fault. A
+    file another process creates and removes meanwhile (a lock file) leaves only its directory's
+    modification time, which is not reported.
+  - Results owed to the model at one stop beyond the strategy's log (60 entries by default, so
+    more than 60 results at one stop) are dropped and only counted.
+  - A command that changes the workspace with an identical report and output on every run
+    counts as no progress on its repeats.
+  - A finish check that passed is not run again when only something outside the workspace
+    changed; one that failed runs at most three times in a row on the same content, so a fix
+    outside the workspace after that is seen only once the workspace changes.
   - `identical` and `different` speak for the output as captured; when only part of either
     output was captured (a runner's or the package's cap), the comparison says it was not
     compared in full (`unknown`).

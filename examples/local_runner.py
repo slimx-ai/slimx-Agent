@@ -25,12 +25,12 @@ content and its executable bit; a change of other metadata in the copy is not ke
 the ones the mandate's file rule allows (``writes_allowed``). It reports every change it can
 see completely: the files the command changed in its copy, whether they were kept, and every
 entry in the workspace that differs after the command from before it in content, type,
-permission bits, modification time or link target, directories included (``direct_changes``:
-the command's, or another process's); when its bounded snapshot cannot cover the copy or the
-workspace, cannot read an entry, or keeping the changes stopped part way, it says it cannot
-list them (``changes_listed=False``). Ctrl-C while a command runs makes
-the package call ``interrupt()``, which ends the command's process group; the step settles as
-failed (``interrupted`` tells the host to stop).
+permission bits, modification time or link target, directories included by type and permission
+bits only (``direct_changes``: the command's, or another process's); when its bounded snapshot
+cannot cover the copy or the workspace, cannot read an entry, or keeping the changes stopped
+part way, it says it cannot list them (``changes_listed=False``). Ctrl-C while a command runs
+makes the package call ``interrupt()``, which ends the command's process group; the step
+settles as failed (``interrupted`` tells the host to stop).
 
 What it does not close: a command that starts its own session (``setsid``, a daemon) outlives
 the kill; a command can read any file this user can, the run's state directory and, unless the
@@ -121,8 +121,9 @@ def forbidden_variable(name: str) -> bool:
 
 
 # One entry of a snapshot: its kind, what a command's copy keeps of it under ``apply`` (a file's
-# content and executable bit, a link's target), and its metadata (permission bits and
-# modification time), which a change made directly in the workspace is judged by as well.
+# content and executable bit, a link's target), and its metadata (permission bits and, for
+# anything but a directory, modification time), which a change made directly in the workspace is
+# judged by as well.
 type _Entry = tuple[str, str, str]
 UNREADABLE: Final = "unreadable"
 
@@ -149,7 +150,10 @@ def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry
                 if stat.S_ISLNK(found.st_mode):
                     entries[relative] = ("link", os.readlink(path), meta)
                 elif stat.S_ISDIR(found.st_mode):
-                    entries[relative] = ("dir", "", meta)
+                    # Type and permission bits, never the modification time: what a directory
+                    # holds is compared entry by entry, and a file created and removed in it
+                    # meanwhile (a lock file another process takes) leaves only that time behind.
+                    entries[relative] = ("dir", "", f"{stat.S_IMODE(found.st_mode):o}")
                 elif stat.S_ISREG(found.st_mode):
                     files += 1
                     total += found.st_size
@@ -320,10 +324,10 @@ class UnisolatedLocalRunner:
             # What changed, compared with the snapshot taken before the command: in its copy
             # (its own changes: content and the executable bit, what it can keep) and in the
             # workspace itself (changes made directly: content, type, permission bits,
-            # modification times and link targets, directories included). A snapshot that
-            # cannot cover the copy or the workspace (past its bounds, or an entry it cannot
-            # read) lists nothing, and the report says so (``changes_listed=False``) instead of
-            # listing part of it.
+            # modification times and link targets; a directory by its type and permission bits).
+            # A snapshot that cannot cover the copy or the workspace (past its bounds, or an
+            # entry it cannot read) lists nothing, and the report says so
+            # (``changes_listed=False``) instead of listing part of it.
             limits = {"max_files": self.max_files * 2, "max_bytes": self.max_bytes * 2}
             after = _bounded_snapshot(copy, **limits)
             now = _bounded_snapshot(workspace.root, **limits)

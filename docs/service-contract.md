@@ -514,8 +514,10 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   through a runner its caller supplies. Its finish check is a deferred verdict: it queues the
   check command as its own `finish_check` action, run by that runner, and decides that finish
   from the action's exit code. A check that passed on the workspace as it is verifies a later
-  finish without running again; after a check that did not pass, every later finish runs it
-  again (what it checks may lie outside the workspace). Its journal is the record of
+  finish without running again; after a check that did not pass, a later finish runs it again
+  (what it checks may lie outside the workspace), at most three times in a row on the same
+  content (`MAX_CHECK_RUNS`), after which a finish on that content is rejected on the last
+  result without running it. Its journal is the record of
   the run's configuration: `agent.run.created`, `agent.run.resumed`, `agent.mandate.revised`
   and `agent.budget.revised` carry the whole configuration (`config`) and its digest
   (`state_digest`), and `run.json` is written after, as their copy; when the copy and the

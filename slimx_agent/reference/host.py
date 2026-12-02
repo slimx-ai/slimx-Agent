@@ -7,8 +7,10 @@ workspace as it is: the host queues its own ``finish_check`` action (so the mand
 the decider sees its output; the check is not an allowed command prefix, so nothing can be
 appended to it) and defers the verdict, which is then that check's result. A check that passed
 on the workspace as it is verifies a later finish without running again; after a check that did
-not pass, every later finish runs it again (what it checks may lie outside the workspace).
-Without a check, a finish is accepted on the decider's word, and the outcome says so.
+not pass, a later finish runs it again (what it checks may lie outside the workspace), at most
+:data:`MAX_CHECK_RUNS` times in a row on the same content, after which a finish on that content
+is rejected on the last result without running it. Without a check, a finish is accepted on the
+decider's word, and the outcome says so.
 
 :class:`StoreSink` is the proposal sink: proposals become new pending steps, in order.
 """
@@ -54,6 +56,9 @@ from slimx_agent.reference.store import InMemoryRunStore, RunRecord, StepRecord
 
 ORIGIN_CHECK: Final = "check"
 FINISH_CHECK: Final = "finish_check"
+# The most times in a row a failing finish check runs on the same workspace content (later
+# finishes on that content are rejected on its last result without running it).
+MAX_CHECK_RUNS: Final = 3
 # The grant every command-running action needs (the contract's run_command grant).
 COMMAND_GRANT: Final = "code_write"
 _SETTLED: Final = frozenset({"completed", "failed", "skipped"})
@@ -362,10 +367,18 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         passed = passed and exit_code == 0
         # A check that passed on the content as it is verifies any later finish. A check that
         # did not pass is the verdict only for the finish it was queued for: a later finish
-        # runs it again, since what it checks may lie outside the workspace (rejected finishes
-        # are bounded, so this cannot loop).
+        # runs it again, since what it checks may lie outside the workspace, but at most
+        # ``MAX_CHECK_RUNS`` times in a row on the same content (the unbounded digest); after
+        # that a finish on that content is rejected on the last result without running it, so a
+        # finish that alternates with other actions cannot re-run a failing check without end.
         own = on_this_content and last is not None and last.decision_id == decision.decision_id
-        if not (passed or own):
+        in_a_row = 0
+        for step in reversed(checks):
+            if step.meta.get("workspace") != digest:
+                break
+            in_a_row += 1
+        spent = in_a_row >= MAX_CHECK_RUNS
+        if not (passed or own or spent):
             self._store.add_step(
                 run.id,
                 FINISH_CHECK,
@@ -382,8 +395,14 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
             self.verified = True
             return FinishVerdict(True, f"the finish check passed: {check_line(self._check)}")
         assert last is not None
+        again = (
+            f"; it has failed {in_a_row} times in a row on this content and runs again only "
+            "after the workspace changes"
+            if spent and not own
+            else ""
+        )
         return FinishVerdict(
             False,
             f"the finish check failed on this workspace ({check_line(self._check)}: "
-            f"{last.status}, exit code {exit_code}); fix it before finishing",
+            f"{last.status}, exit code {exit_code}){again}; fix it before finishing",
         )

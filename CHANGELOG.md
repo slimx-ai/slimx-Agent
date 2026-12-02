@@ -409,8 +409,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   names), and keeps them all after a complete report that names no change. A listed change
   without `applied: false` counts as kept, and counts that disagree with their lists make the
   report incomplete. The example runner reports its direct changes (content, type, permission
-  bits, modification times and link targets of every entry, directories included, so a
-  metadata-only change is reported and checked against the mandate) and reports
+  bits, modification times and link targets of every entry, a directory by its type and
+  permission bits only, so a metadata-only change of a file is reported and checked against the
+  mandate, while a lock file another process creates and removes meanwhile is not) and reports
   `changes_listed=False` when its bounded snapshot cannot cover the workspace, cannot read an
   entry, or a change could not be kept. A strategy given a workspace probe (`NativeDecider(workspace=...)`,
   returning a `WorkspaceView`: the host's fingerprint and a digest per file; the reference host
@@ -464,8 +465,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   modification times (nanoseconds, of every file, directory and link: a `touch` that reaches
   the workspace and changes no byte moves it; the example runner keeps only content and
   executable-bit changes of its copy under `apply`, so a touch in the copy does not, while a
-  change a command makes in the workspace itself, metadata included, is reported as a direct
-  change and checked against the mandate), file content and
+  change a command makes in the workspace itself, metadata included but a directory's
+  modification time, is reported as a direct change and checked against the mandate), file
+  content and
   link targets (file and directory links, never followed), with size and modification time for
   content inside the metadata directories; it is bounded at 20,000 entries and 128 MiB of content
   (`FINGERPRINT_MAX_ENTRIES`, `FINGERPRINT_MAX_BYTES`; about 0.7 s per fingerprint at the bound,
@@ -477,9 +479,11 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   every run and the finish is never verified, which the runner contract forbids (a command run
   without `apply` keeps no change, modification times and permission bits included). The
   host's finish check runs whenever a finish needs it: when no check has run on the workspace
-  as it is, and again for every finish after a check that did not pass (what it checks may lie
-  outside the workspace; rejected finishes are bounded); a check that passed on the workspace
-  as it is verifies a later finish without running again. A reply may batch up to
+  as it is, and again for a later finish after a check that did not pass (what it checks may
+  lie outside the workspace), at most three times in a row on the same content
+  (`reference.host.MAX_CHECK_RUNS`), after which a finish on that content is rejected on the
+  last result without running it; a check that passed on the workspace as it is verifies a
+  later finish without running again. A reply may batch up to
   `max_reads_per_turn` (8) fixed-L0
   reads beside `max_actions_per_turn` (4) other actions, and the strategy's own reads asked
   beside other actions are answered in the next request instead of costing a turn of their own.
