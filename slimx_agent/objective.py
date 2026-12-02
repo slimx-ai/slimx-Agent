@@ -60,6 +60,9 @@ PAUSE_OPEN_ACTIONS: Final = "open_actions"
 PAUSE_FINISH_DEFERRED: Final = "finish_deferred"
 # A decision carried actions the host's proposal sink did not create as new pending steps.
 PAUSE_UNPERSISTED_ACTIONS: Final = "unpersisted_actions"
+# The person interrupted the drive (SIGINT): recorded by a host that stops on it (the reference
+# host does), with any action left in progress named.
+PAUSE_INTERRUPTED: Final = "interrupted"
 
 
 class DriveConfigurationError(RuntimeError):
@@ -244,6 +247,24 @@ MAX_OBSERVATION_TEXT: Final = 16_000
 # Such a reference is new on every run of an action, so the derived progress signature leaves
 # it out and digests the host's observation text instead.
 OBSERVATION_REF: Final = "observation"
+# The output-reference key under which a handler names an identical earlier action that ran on a
+# world it knows has not changed since (a command on an unchanged workspace): the action ran
+# again, and the engine leaves it out of the progress signature, so it counts as no progress
+# whatever it reported. Beside it, the earlier action's exit code and whether the output was
+# ``identical``, ``different`` or ``unknown`` (only part of either was captured): facts the
+# handler computed, for the decider.
+REPEAT_OF_REF: Final = "repeat_of"
+REPEAT_EXIT_REF: Final = "repeat_exit_code"
+REPEAT_OUTPUT_REF: Final = "repeat_output"
+# The output-reference key under which a host gives its own fingerprint of the world after an
+# action (the reference host's workspace fingerprint after a command). It tells a decider which
+# content a result belongs to; the derived progress signature leaves it out, so a fingerprint
+# that moves while the action reports the same outcome is not progress by itself.
+WORKSPACE_REF: Final = "workspace"
+# The reason code of an action the engine did not run because the decider proposed it again
+# with nothing changed since it ran (the decider is asked to reflect instead: see
+# ``DecisionContext.reflection``).
+REASON_NOT_RUN_REPEATED: Final = "repeated_action"
 
 
 @dataclass(frozen=True)
@@ -300,6 +321,12 @@ class DecisionContext:
     # The first decision of this drive: what a decider remembers from earlier drives may be
     # stale (the world may have changed between drives).
     first_of_drive: bool = False
+    # A reflection turn: the stall it answers (``no_progress``: nothing changed over the last
+    # decisions; ``repeated_action``: the decider proposed again what already ran, and the
+    # engine did not run it), empty otherwise. The decider should weigh what the run has shown
+    # and finish, take a different action, or say what blocks it: one reflection per stall, and
+    # a further stall pauses the run.
+    reflection: str = ""
 
 
 @dataclass(frozen=True)
@@ -367,7 +394,11 @@ class ObjectiveHost[RunT, StepT](Protocol):
     before anything is written.
 
     ``progress_signature`` may answer ``None``: the engine then derives one from the run's own
-    log (the distinct actions that settled, with their outcomes). Two optional seams:
+    log (the distinct actions that settled, with their outcomes). Optional seams:
+    ``world_fingerprint(run) -> str | None`` lets an in-process host invalidate stale stall
+    state when its world changes outside an action. It is sampled before a decision, after
+    the decider returns, and after settled actions; action-caused changes alone do not reset
+    progress. Missing or unavailable fingerprints keep the existing outcome-based rule.
     ``available_actions(run) -> Mapping[str, str | None]`` withholds actions from the decider
     (name to reason; ``None`` or an absent name means available), and
     ``observation_text(run, step) -> str | None`` is the transcript source: the host's bounded,

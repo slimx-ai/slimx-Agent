@@ -442,7 +442,8 @@ def test_identical_re_reads_are_no_progress_and_stop_the_run(greet):
     )
     outcome = run_objective(OBJECTIVE, workspace=greet, model=model)
     assert (outcome.status, outcome.reason_code) == ("paused", "repeated_action")
-    assert outcome.actions <= 3 and len(model.replies) >= 9
+    # One more model call than before: the reflection turn, whose repeat is not run either.
+    assert outcome.actions <= 3 and len(model.replies) >= 8
 
 
 def test_re_reading_a_file_that_changed_is_progress(greet):
@@ -865,11 +866,20 @@ def test_a_failed_check_on_an_unchanged_workspace_rejects_the_finish(greet):
     (check,) = store.get_steps(run.id)
     assert check.origin == "check" and check.meta["workspace"] == workspace_digest(root)
     store.set_step_state(check.id, "completed", output_refs={"exit_code": 1})
+    # The finish the check was queued for is rejected on its result.
+    again = host.verify_finish(run, Decision("finish", "d1", reason="done"))
+    assert not again.accepted and not again.deferred and "exit code 1" in again.reason
+    # A later finish runs a check that did not pass again, even on the same content.
     second = host.verify_finish(run, Decision("finish", "d2", reason="done"))
-    assert not second.accepted and not second.deferred and "exit code 1" in second.reason
-    (greet / "greet.py").write_text("changed")
+    assert second.deferred and len(store.get_steps(run.id)) == 2
+    *_, rerun = store.get_steps(run.id)
+    store.set_step_state(rerun.id, "completed", output_refs={"exit_code": 0})
+    # A check that passed on the content as it is verifies a later finish without running.
     third = host.verify_finish(run, Decision("finish", "d3", reason="done"))
-    assert third.deferred and len(store.get_steps(run.id)) == 2
+    assert third.accepted and len(store.get_steps(run.id)) == 2
+    (greet / "greet.py").write_text("changed")
+    fourth = host.verify_finish(run, Decision("finish", "d4", reason="done"))
+    assert fourth.deferred and len(store.get_steps(run.id)) == 3
 
 
 def test_the_workspace_digest_follows_content_and_links(greet):
@@ -879,10 +889,11 @@ def test_the_workspace_digest_follows_content_and_links(greet):
     linked = workspace_digest(root)
     assert linked != before
     (greet / ".git").mkdir()
-    (greet / ".git" / "x").write_text("ignored")
-    assert workspace_digest(root) == linked
+    (greet / ".git" / "x").write_text("by its size and time")
+    with_git = workspace_digest(root)
+    assert with_git != linked  # metadata directories count, by size and modification time
     os.mkfifo(greet / "pipe")  # named, never read
-    assert workspace_digest(root) != linked
+    assert workspace_digest(root) != with_git
 
 
 # --------------------------------------------------------------------------- the command line

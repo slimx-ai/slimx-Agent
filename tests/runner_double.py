@@ -4,8 +4,10 @@
 port. ``results`` maps a command line (as the mandate judged it: ``shlex.join(argv)``) to what
 the command "did": an exit code, its output, and the files it changed (``path: text``) or
 deleted (``path: None``), kept in the workspace only with ``apply: true`` and only when the
-mandate's ``writes_allowed`` allows every one of them, like a real runner. A value may also be a
-callable ``(workspace, request) -> spec``. An unscripted command exits 0 with no output.
+mandate's ``writes_allowed`` allows every one of them, like a real runner; ``direct`` lists
+changes made in the workspace directly, and ``listed: False`` reports that the changes could
+not all be listed. A value may also be a callable ``(workspace, request) -> spec``. An
+unscripted command exits 0 with no output.
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ class ScriptedRunner:
             applied,
             why,
             tuple(spec.get("direct", ())),
+            changes_listed=bool(spec.get("listed", True)),
         )
 
 

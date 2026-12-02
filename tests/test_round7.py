@@ -163,9 +163,12 @@ def test_a_forged_journal_line_cannot_choose_the_runner_a_resume_runs(ws, tmp_pa
     assert "the stored reference and the one given differ" in err
     assert f"{forged_runner}:make" in err and runner_double.SPEC in err
     assert "revise --runner" in err
+    # The reference printed is the run's record, not a fact: the refusal says to check it.
+    assert "the run's record names" in err and "check it" in err
     code, _, err = _cli([*base, "--resume"], [])
     assert code == cli.EXIT_USAGE and "name it with --runner" in err
     assert f"{forged_runner}:make" in err
+    assert "the run's record names" in err and "check it before you name it" in err
     assert not marker.exists()  # the forged runner never ran
 
 

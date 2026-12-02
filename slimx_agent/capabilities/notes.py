@@ -64,8 +64,9 @@ RECORD_NOTE = ActionDescriptor(
         "required": ["kind", "text"],
         "additionalProperties": False,
     },
-    description="Record an observation, finding, decision or open question for the people "
-    "following this run. Use it for conclusions worth keeping, not for your working notes.",
+    description="Keep an observation, finding, decision or open question in the run's record. "
+    "It does not deliver a result: the result goes in the finish summary. Use it for findings "
+    "worth keeping, not for your working notes.",
     returns="the note's reference",
     limits=f"up to {MAX_NOTE_CHARS} characters per note",
 )

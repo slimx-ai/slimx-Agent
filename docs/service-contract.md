@@ -215,16 +215,25 @@ effective mandate (`Mandate.effective(policy).digest()`).
 - `finish_verdict`: the host's reason for not accepting the last finish (rejected or queued),
   until the next decision that is not a finish; empty otherwise.
 - `first_of_drive`: `true` on the first decision of a drive. Files may have changed between
-  drives, so a decider drops anything it remembers of file contents then.
+  drives, so a decider keeps only what it can show is unchanged then (the native strategy
+  rechecks each file it remembers against the host's `WorkspaceView`, by content digest, and
+  drops everything without one).
+- `reflection`: `""`, or the stall a reflection turn answers (`no_progress` or
+  `repeated_action`; below). It is new in 0.22.0 and always sent: a remote decider that refuses
+  unknown fields must accept it (ignoring it is safe; the engine still pauses the stall).
 - The derived progress signature (when the host reports none) includes, for each read that ran
   (fixed L0, `read` capability), the epoch it was observed in. An epoch ends only when an action
   that may change the world (not skipped or refused, not fixed at L0, not a command whose
-  output references say `workspace_changed: "listed"` with `changed_count` and `deleted_count`
-  of 0) settles with an outcome the run had not seen before, and at a pause, an ask and the
-  start of a drive. So a read repeated after a real change is progress, while a write, an
-  edit, a command or a refused action repeated with the same outcome never is. This sees loops
-  that repeat an outcome; a loop whose outcome differs every time is new each time, and the
-  run's budgets bound it.
+  output references say `workspace_changed: "listed"` with `changed_count`, `deleted_count` and
+  `direct_count` of 0) settles with an outcome the run had not seen before, and at a pause, an
+  ask and the start of a drive. So a read repeated after a real change is progress, while a
+  write, an edit, a command or a refused action repeated with the same outcome never is. An
+  action the host names a repeat of an identical earlier one on a world that had not changed
+  since (output reference `repeat_of`, `objective.REPEAT_OF_REF`) ran, but adds no outcome of
+  its own: it is no progress whatever it reported. A step the engine did not run (skipped with
+  `reason_code: "repeated_action"`) is left out too. This sees loops that repeat an outcome or
+  a repeat; a loop whose outcome differs every time because it changes the world is new each
+  time, and the run's budgets bound it.
 - `mandate_summary`: the effective mandate in plain language, generated from the mandate by one
   function (`slimx_agent.mandate.describe_mandate`); it never comes from model output or
   observations. It says only what `evaluate` enforces: one line per available action with its
@@ -368,7 +377,29 @@ reason), `decider_failed`, `decider_error`, `decision_unobserved`, `unpersisted_
 `host_error` (with `callback` and the error's type: any objective callback above other than
 `/decide` failed after the drive started — a 5xx, a transport failure, an answer outside its
 shape), `outcome_unknown` (with `step_id` and `type`), `open_actions` (with `action_ids`: an
-accepted finish while proposed actions had not run). An action the mandate asks about parks at
+accepted finish while proposed actions had not run); and, recorded by a host that stops on it
+(the reference host does), `interrupted` (with `running_action_ids` when an action was left in
+progress: the person interrupted the process).
+
+**Stalls and the reflection turn.** Before a `no_progress` or `repeated_action` pause the
+decider gets one reflection turn: the next decision context carries `reflection` naming the
+stall, and the decision is recorded with it (`agent.decision.made` `reflection`). A decision
+whose actions all already ran under the same progress signature is not run unless fresh host
+fingerprints show an outside change: each action is skipped with `agent.step.skipped`
+(`reason_code: "repeated_action"`), before the reflection and at the pause alike, and the
+decision is recorded with `repeated: true`. If the reflection decision changes nothing (its
+signature is unchanged again, or it proposes only actions that already ran in this run, a
+revert included), the run pauses unless fresh host evidence shows an outside change. A stall
+gets one reflection, counted as a decision (and, for
+the native strategy, as model calls); progress, guidance or a detected outside workspace change
+resets it. A resumed drive restores
+it from the decision log, a reflection owed when the drive stopped included (it is given
+first). A resume of a stalled run gets no new allowance: a stall of writes, edits or commands
+that had its reflection pauses again (`no_progress`) before the decider is asked, unless
+guidance was given or the host detected an outside workspace change; a drive is a new epoch for
+reads only, so a read stall gets one new
+reflection per resume, as a new stall ended by the stall rule within a few decisions. An action
+the mandate asks about parks at
 `awaiting_approval` with `agent.mandate.asked`, which records the mandate and action digests; a
 member's approval binds to them, and an approval or admission whose digests no longer match —
 the mandate changed, the arguments changed, or an indirect write's resolved claims changed — is
@@ -401,6 +432,15 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   references except the fresh `observation` reference (`objective.OBSERVATION_REF`), plus a
   digest of each one's `observation_text`. New content counts as progress; an identical repeat,
   such as re-reading an unchanged file, does not.
+- **`world_fingerprint(run) -> str | None`** (optional, in process only) supplies fresh host
+  evidence before a decision, after its model reply and after settled actions. An outside
+  change resets repeat and reflection state; changes during actions only update the baseline,
+  so metadata-only command loops still stall. The engine persists the last fingerprint in
+  `agent.decision.made` and `agent.run.paused` as `world_fingerprint` (string or null), and
+  records a reset as `world_changed: true` on the decision or a pause before it, so a model
+  budget refusal cannot lose the reset on resume. Missing seams, old events or
+  unavailable fingerprints retain the existing outcome-based rule; in particular outside
+  edits cannot be detected beyond the reference host's 20,000-entry or 128-MiB bound.
 - **`available_actions(run)`** (optional) returns `{name: reason}` for registered actions the host
   withholds now; they reach the decider as `unavailable_actions` and stay refusable by policy.
 - **`observation_text(run, step)`** (optional) returns the bounded, redacted text of a settled
@@ -411,7 +451,7 @@ seams have no wire form; the HTTP host above keeps its callbacks.
 - **`LeaseLost`** may be subclassed by a host to carry its own lease details; the engine catches
   the base class.
 - **The model port** (`slimx_agent.model`): `ModelPort.complete(ModelRequest) -> ModelReply`, with
-  `ModelRequest.purpose` (`decide`, `repair`, `reflect`, `compress`), declared
+  `ModelRequest.purpose` (`decide`, `repair`, `reflect` for a reflection turn, `compress`), declared
   `ModelCapabilities` (native action calls, JSON mode, context size) and `ModelReply.usage`, whose
   `None` fields mean "not reported", never zero. A port that refuses a call (a per-run cost or
   decision cap, a policy) raises `ModelRefused(reason)`; the native strategy turns it into a
@@ -423,7 +463,13 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   for an unusable reply, then falls back to the next weaker format and remembers it. It answers
   `update_notes`, `read_observation` and `describe_action` itself (L0, never dispatched), keeps a
   rolling progress log and working notes in its checkpoint, and refers to oversized observations
-  by reference instead of inlining them. Every request is assembled against one budget (the
+  by reference instead of inlining them. Only observations and deferred reads carried by a
+  request that got a reply are acknowledged; omitted entries remain owed, and entries that
+  cannot fit even alone in their available section are named and released. A log entry may
+  retain `unshown_text` (at most twice `observation_chars`) when no readable store reference
+  exists; it is removed after acknowledgment and bounded by the rolling log. Older checkpoints
+  default to no fallback excerpt, with no format-version change. Every request is assembled
+  against one budget (the
   model's context less its output reserve) that counts the messages and the declared tool
   schemas, at `chars_per_token` characters per token with every character outside ASCII counted
   as a whole token: the mandatory parts (rules, reply format, the objective and mandate summary
@@ -435,14 +481,68 @@ seams have no wire form; the HTTP host above keeps its callbacks.
 - **Capability packs** (`slimx_agent.capabilities`) are descriptors plus handlers a host can
   register: `workspace` (list, read, search, write, edit; every path confined to one directory
   by walking directory descriptors without following links, exact spelling only, regular
-  files only, writes renamed into place), `command` (`run_command` through a `CommandRunner` port
-  the host supplies; the descriptor is the contract's own) and `notes` (`record_note`). A handler
-  stores what it observed, redacted, and names it under the `observation` output reference.
+  files only, writes renamed into place; a whole-file read reports its `sha256`), `command`
+  (`run_command` through a `CommandRunner` port the host supplies; the descriptor is the
+  contract's own) and `notes` (`record_note`). A handler stores what it observed, redacted, and
+  names it under the `observation` output reference. A command's output references are
+  `exit_code`, `timed_out`, `changed`, `deleted` and `direct` (the runner's lists, bounded),
+  `applied`, and `workspace_changed`: `"listed"` when the runner's report is complete, with
+  `changed_count` and `deleted_count` (the changes kept: 0 when they were discarded) and
+  `direct_count` (changes it saw made directly), or `"unknown"` when the runner says it could
+  not list them all or a list is cut. Every command that is dispatched runs, and no earlier
+  result is given in its place; a decision that only repeats actions already run on an
+  unchanged workspace may be closed by the stall rule without running them (above). With a
+  `CommandRepeats` (the host's own
+  workspace fingerprint), a run that repeats an earlier one is recognised for the stall rule:
+  the identical request (argv or line, `cwd`, `env`, `apply`, `wall_seconds`, the same
+  mandate's digest; never one declaring egress, as declared), started on the same fingerprint
+  as the earlier run, both runs leaving it as it was with a complete report naming no change and
+  running to their end. The report is the first authority and the fingerprint the second: a
+  command that reports a change or fails, and every handler not fixed at L0 that the host passes
+  through `CommandRepeats.guard` (the reference host's writes and edits), forget every earlier
+  run, so a run after a change is never a repeat. A repeat's output references add `repeat_of`
+  (the earlier step), `repeat_exit_code` (its exit code) and `repeat_output`: `identical` only
+  when neither output was cut and they are equal, `different` when what was captured differs,
+  `unknown` when either was cut and the captured parts are equal; the engine counts it as no
+  progress (above). When the fingerprint cannot be taken, recognition is off for the run.
+  `workspace` (`objective.WORKSPACE_REF`) carries the fingerprint after a command; the derived
+  progress signature leaves it out, so a fingerprint that moves while a command reports the same
+  outcome is not progress by itself.
+  The native strategy follows these reports: the files a complete report names leave its working
+  set (a listed change without `applied: false` counts as kept, and counts that disagree with
+  their lists make the report incomplete), an incomplete report retains explicitly reported
+  kept/direct paths in the evidence and keeps only other files the host's view shows unchanged,
+  and a complete report that names no change keeps it. A completed `write_file` or `edit_file`
+  with no path in its proposal checkpoint counts as a change of unknown extent: earlier
+  command/check evidence is stale, and only files the optional view shows unchanged stay
+  (none without a view); no changed path is inferred from its observation text. A failed or
+  skipped write/edit does not count as a content change. Any other settled action
+  not fixed at L0 counts as a change of unknown extent. It states the standing evidence near the
+  end of each request: the files the run changed and each command line as JSON strings, the last
+  result of each distinct command (exit code, step, whether the workspace has changed since),
+  for a repeat that it ran again, as which earlier step, both exit codes and whether the output
+  is identical, and, built only from the host's check line and its check record, a finish check
+  that passed on the current content; no command output appears there. A host may give it a
+  `WorkspaceView` probe (`slimx_agent.native.ports`: a fingerprint and a digest per file), taken
+  once per decision: a fingerprint that moved with no change the run knows of means the
+  workspace has changed since every earlier command result, and only the files whose content
+  is unchanged stay. The reference host's fingerprint covers every
+  path and its type (directories, empty ones included), permission bits and modification times
+  (nanoseconds, of every file, directory and link), file content and link targets (never
+  followed), with size and modification time standing for content inside
+  metadata directories; it is bounded (20,000 entries, 128 MiB of content), and its finish
+  check compares the same fingerprint, unbounded.
 - **The reference host** (`slimx_agent.reference`: `run_objective`, the `slimx-agent` command
   line) runs an objective on one directory without a host application; commands run only
   through a runner its caller supplies. Its finish check is a deferred verdict: it queues the
-  check command as its own `finish_check` action, run by that runner, and decides the next
-  finish on an unchanged workspace from that action's exit code. Its journal is the record of
+  check command as its own `finish_check` action, run by that runner, and decides that finish
+  from the action's exit code. A check that passed on the workspace as it is verifies a later
+  finish without running again; after a check that did not pass, a later finish runs it again
+  (what it checks may lie outside the workspace), at most three executed checks in a row on the same
+  content (`MAX_CHECK_RUNS`), after which a finish on that content is rejected on the last
+  result without running it. Skipped checks and refusals without a result settle their own
+  finish as rejected but neither spend the cap nor supply a reusable verdict. Its journal is the
+  record of
   the run's configuration: `agent.run.created`, `agent.run.resumed`, `agent.mandate.revised`
   and `agent.budget.revised` carry the whole configuration (`config`) and its digest
   (`state_digest`), and `run.json` is written after, as their copy; when the copy and the
@@ -488,14 +588,31 @@ A runner MUST:
 
 - ask `writes_allowed` for every file before it keeps a change in the workspace, and keep
   nothing it refuses;
-- run a command without `apply` so that its changes are not kept (on a copy, for example);
+- run a command without `apply` so that its changes are not kept (on a copy, for example); a
+  change here includes a modification time or permission bits moved without any byte changing
+  (a check that rewrites its cache with identical content changes the workspace);
 - stop a command at the request's `wall_seconds`;
 - bound the output it returns;
 - list every change it keeps in the workspace (`changed`, `deleted`) and every change it sees
   made there directly (`direct_changes`), or report `changes_listed=False`;
 - return a `CommandResult` whose fields have the declared types.
 
-The package cannot ensure any of these, and checks what it cheaply can. It checks the shape of
+A partial apply is not transactional: `changed` and `deleted` list only the paths successfully
+kept, `applied=True` applies to those lists, and `not_applied` names the failure and paths not
+kept; `changes_listed=False` keeps the report incomplete. With none kept, `applied=False`
+retains its existing meaning. No result fields are added: `checked_result` checks every kept
+path, `changed`/`deleted` references name the kept subset, and `workspace_change` reports
+`unknown` without complete counts. The example snapshot includes the root as `.` (type and
+permission bits, no modification time), counting it against the entry bound; `writes_allowed`
+refuses `.` as a noncanonical file path and `checked_result` reports a host fault. An unreadable
+or replaced root makes the report incomplete.
+
+The package cannot ensure any of these, and checks what it cheaply can. It cannot tell a runner
+that lists fewer changes than it made: the native strategy's working set then trusts that report
+unless the host's fingerprint shows the change (repeat recognition also requires the
+fingerprint unchanged). A runner that works in the workspace itself and lets a command touch a
+file breaks the first rule: the reference host's finish check then never sees an unchanged
+workspace, and a finish is never verified. It checks the shape of
 what a runner returns before anything else: a `CommandResult` whose text fields are `str`, whose
 change lists are lists or tuples of `str` (never a `str`), whose numbers are `int` (not
 `bool`) and whose flags are `bool`; anything else is a host fault (below), never an unknown
@@ -504,19 +621,37 @@ It waits for the runner no longer than the command's wall limit plus `RUNNER_GRA
 (30), or what remains of the run's wall budget when less;
 past that the outcome is unknown (`StepOutcomeUnknown`: the run pauses resumably), the call is
 not cancelled, and no other command goes through that runner in the process until it returns.
+To bound the wait it calls the runner on a thread of its own, which goes on unwatched once the
+wait ends. A host whose runner enforces its own deadline and must not be called from another
+thread (its `run` uses state bound to the calling thread, such as a database session) builds the
+pack with `command.pack(..., bounded=False)`: the runner is then called inline, on the drive's
+thread (`run_inline`), with no wait bound, no grace and no "runner busy" state. The host takes
+on what the bound did: a runner that never returns hangs the drive, so enforcing a deadline is
+the host's. The shape check, the clipping, the check of every reported change against the
+mandate and the interrupt below still apply; an interrupt then arrives inside the runner's
+`run`, so the step is left in progress (an unknown outcome) after the runner is asked to stop.
+The choice is made where the host builds its pack, never by a model, a mandate or the runner;
+the reference host always waits bounded. (The reference host's model deadline, `DeadlineModel`,
+is its own wrapper: the native strategy calls a model port on the drive's thread, and a host
+whose port enforces its own deadline does not wrap it.)
 It checks every path a runner reports changed in the workspace against the mandate's write
 verdict: a change the mandate refuses, kept or made directly, or changes kept without `apply`,
 is a host fault (`RunnerContractViolation`, an error starting `host runner fault`) that fails
 the step loudly and is never treated as applied; the reference host then pauses the run
 (`host_error`). When the person interrupts the process while a command runs, the package calls
-the runner's `interrupt()`, when it has one, and sets its `interrupted`.
+the runner's `interrupt()`, when it has one, and sets its `interrupted`. The reference host
+records any interrupt on the run (`agent.run.paused`, `reason_code: "interrupted"`, with
+`running_action_ids`); one outside a command reaches nothing else, so an action under way is
+left in progress (an unknown outcome) and a model call under way is abandoned, not cancelled.
 
 The reference host stores the runner's reference with the run (`run.json`, journaled with the
 rest of the configuration), and only a member's revision (`slimx-agent revise --runner`,
 recorded) changes it. The runner is code the command line runs in its own process, so a resume
 there must name it with `--runner`, resolving to the same file or module as the stored
-reference (compared by identity, not spelling): the code comes from what the person typed,
-never from the stored reference alone; anything else is refused, naming the stored reference.
+reference (compared by identity, not spelling: the file each resolves to now, not its content,
+which may have changed since): the code comes from what the person typed, never from the stored
+reference alone; anything else is refused, naming the stored reference as the run's record has
+it (the state directory: the person checks it before naming it).
 A library host passes its runner object to `run_objective`, which refuses a `runner_ref`
 different from the stored one. What the runner attests is journaled when the run is created
 and at every resume; a runner that attested no isolation when the run started may not claim

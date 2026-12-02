@@ -263,6 +263,13 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   (`RunnerContractViolation`, an error starting `host runner fault`) that fails the step, is
   never treated as applied, and pauses the reference host's run (`host_error`). When the person
   interrupts the process while a command runs, the package calls the runner's `interrupt()`.
+  The bounded wait calls the runner on a thread of the pack's own; a host whose runner enforces
+  its own deadline and must not be called from another thread (a database session in `run`)
+  builds the pack with `command.pack(..., bounded=False)`, and the runner is called inline on
+  the drive's thread (`run_inline`): no thread, no wait bound, no grace, no "runner busy" state,
+  and a runner that never returns hangs the drive (the host's deadline to enforce). The shape
+  check, the clipping, the change check against the mandate and `interrupt()` stay. Only the
+  host chooses it, where it builds the pack; the reference host always waits bounded.
 - **The host runner comes from outside the workspace and belongs to the run.** `--runner`
   refuses a file inside the workspace, or a module (or a package above it) that the import
   system would load from there, before any of it runs: the module is located without importing
@@ -270,9 +277,11 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   runner's reference is stored with the run (`run.json` `runner`, covered by the journaled
   digest). `slimx-agent run --resume` of a run that has a runner must name it with `--runner`,
   resolving to the same file or module as the stored reference (compared by identity, as the
-  workspace check is), so the code the CLI runs comes from what the person typed and never from
-  the stored reference alone; otherwise it is refused, naming the stored reference and
-  `revise --runner`, which records a change (`agent.mandate.revised`, `runner OLD -> NEW`). A
+  workspace check is: the file each resolves to now, not its content), so the code the CLI runs
+  comes from what the person typed and never from the stored reference alone; otherwise it is
+  refused, naming the stored reference (as the run's record has it, which the person checks
+  before naming it) and `revise --runner`, which records a change (`agent.mandate.revised`,
+  `runner OLD -> NEW`). A
   library host passes its runner object and is unaffected. What the runner attests is
   journaled on `agent.run.created` and every `agent.run.resumed` (`runner`,
   `runner_attests_isolation`); a runner that attested no isolation when the run started and
@@ -332,7 +341,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - **A reason with every action.** On the native path every action's input gains a required
   short `reason`, which the strategy records as the decision's rationale (with the reply's own
   text) and strips before proposing: it never reaches a handler, and an action whose own input
-  has a `reason` keeps it.
+  has a `reason` keeps it. A `reason` given to the strategy's own actions (`update_notes`,
+  `read_observation`, `describe_action`, `finish`, `ask_member`) is taken the same way, never
+  a reply to repair.
 - **Outcomes from evidence.** The reference host renders what happened from the run's records
   (files changed with their sizes now, the finish check and its result, actions refused, model
   calls and tokens used) and shows the model's summary separately, labelled as its own words.
@@ -386,24 +397,155 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   strategy-supplied text makes the engine's bookkeeping raise out of `execute_run` or leave a
   run `running` (tested with a lone surrogate in observation text, a step title, a rationale
   and a finish summary, over the in-memory and JSON-lines stores).
-- **A working set that drops what the run knows may be stale.** `DecisionContext.first_of_drive`
-  (also on the HTTP wire) tells the strategy a drive began; the strategy drops its working set
-  then, after any command on a runner without isolation, and whenever a command's change list
-  is unknown or cut: `run_command` and `finish_check` refs carry `workspace_changed: "listed"`
-  (with `changed_count` / `deleted_count`) or `"unknown"`. A file changed outside the run while
-  a drive is going on is not seen: the working set can then be stale until it is read again.
+- **A working set that follows what the run knows.** `DecisionContext.first_of_drive` (also on
+  the HTTP wire) tells the strategy a drive began. The working set follows a command's report,
+  never what its runner attests: `run_command` and `finish_check` refs carry `direct` (the
+  changes the runner saw made directly, bounded) and `workspace_changed: "listed"` (with
+  `changed_count` / `deleted_count`, the changes kept, 0 when discarded, and `direct_count`)
+  when the report is complete, or `"unknown"` when the runner reports `changes_listed=False` or
+  a list is cut. The strategy drops exactly the files a complete report names, keeps only what
+  the host's view shows unchanged after an incomplete one (or after any other settled action
+  not fixed at L0, judged as the engine judges a world-changing action, not by a list of
+  names), and keeps them all after a complete report that names no change. A listed change
+  without `applied: false` counts as kept, and counts that disagree with their lists make the
+  report incomplete. The example runner reports its direct changes (content, type, permission
+  bits, modification times and link targets of every entry, a directory by its type and
+  permission bits only, so a metadata-only change of a file is reported and checked against the
+  mandate, while a lock file another process creates and removes meanwhile is not) and reports
+  `changes_listed=False` when its bounded snapshot cannot cover the workspace, cannot read an
+  entry, or a change could not be kept. Every entry counts against that snapshot's bound
+  (the root as `.`, directories, links and special files as well as regular files), and the walk
+  stops there. The mandate refuses `.` as a noncanonical file path, so a direct root change
+  reaches `checked_result` and fails closed. A partial apply reports only the kept paths with
+  `applied=True`, names the failure and unkept paths in `not_applied`, and remains incomplete;
+  the strategy retains those known changes in its evidence.
+  A completed write/edit recovered without its proposal's checkpoint path is also a change of
+  unknown extent: earlier command/check evidence becomes stale, and only files the optional
+  workspace view shows unchanged stay (none without a view). The strategy invents no changed
+  path; a failed or skipped write/edit still does not count as a content change.
+  A strategy given a workspace probe (`NativeDecider(workspace=...)`,
+  returning a `WorkspaceView`: the host's fingerprint and a digest per file; the reference host
+  gives one) takes it once per decision: at the start of a drive, and whenever the fingerprint
+  moved with no change the run knows of (a person's edit), it keeps only the files whose
+  content is unchanged (`read_file` refs carry the whole file's `sha256`) and records that the
+  workspace has changed since every earlier command result. A runner that reports fewer
+  changes than the fingerprint can see is not seen: the working set can then be stale until the
+  file is read again.
+- **Finishing on evidence.** Every request states, near its end and from the run's own
+  records, the files the run changed, the last result of each distinct command and whether the
+  workspace has changed since it ran, and, when the host's finish check passed on the current
+  content, that the agent may finish. That section holds only what the host computed: step
+  numbers, exit codes, enumerated words, and every file name and command line as a JSON string;
+  no command output (it is in the fenced observations); the sentence that the check passed is
+  built only from the host's check line (`NativeDecider(check=...)`) and its check record. An
+  observation counts as shown only once a request carrying it got a reply: one omitted by a
+  stopped drive or a tight context stays owed under the same budget rules as a new observation;
+  so do reads asked beside actions, acknowledged individually. An entry that cannot fit even
+  alone in its available section is named and released. Without a readable store reference,
+  the log retains a bounded `unshown_text` excerpt until delivery; older checkpoints need no
+  migration. A checkpoint written before
+  this restores with nothing owed.
+- **Every dispatched command runs; a repeat is no progress.** Every command that is dispatched
+  runs, and no earlier result is given in its place; a decision that only repeats actions
+  already run on an unchanged workspace may be closed by the stall rule without running them
+  (below). The reference host keeps a
+  `CommandRepeats` (`capabilities.command`), keyed on its own bounded workspace fingerprint and
+  the mandate's digest, that only recognises repeats. A run is a repeat of an earlier run of the
+  identical request (argv or line, `cwd`, `env`, `apply`, `wall_seconds`, the same mandate;
+  never one declaring egress) when both started on the same fingerprint and both left it as it
+  was with a complete report naming no change and ran to their end. The report is the first
+  authority and the fingerprint the second: a command that reports a change or fails, and a
+  write or an edit (through `CommandRepeats.guard`), forget every earlier run, so a run after
+  a change is never a repeat. A repeat's output references carry `repeat_of` (the earlier step,
+  `objective.REPEAT_OF_REF`), `repeat_exit_code` and `repeat_output`: `identical` only when
+  neither output was cut and they are equal, `different` when what was captured differs, and
+  `unknown` when either was cut (by the runner's or the package's cap) and the captured parts
+  are equal. The engine leaves a repeat out of the progress signature, so it counts as no
+  progress whatever it printed, and the strategy states in the evidence that the command ran
+  again, as which earlier step, both exit codes and how the output compares. A command that
+  prints the time, or reads a file outside the workspace, therefore still stalls on an
+  unchanged workspace (after two runs and one reflection), while each of its runs really
+  executes. The host's fingerprint after an action (`workspace`, `objective.WORKSPACE_REF`)
+  is left out of the progress signature too, so a command that only moves a modification time
+  on every run (through an absolute path, outside its copy) stalls on its repeated outcome. Past the
+  fingerprint's bound nothing is recognised, and the outcome comparison of the progress
+  signature alone applies. *Not in this change:* reusing an earlier result instead of running a
+  command; a host whose runner guarantees that commands depend on the workspace alone could
+  add that later as an explicit opt-in. The fingerprint (`reference.host.workspace_view`)
+  covers every path and its type (directories, empty ones included), permission bits and
+  modification times (nanoseconds, of every file, directory and link: a `touch` that reaches
+  the workspace and changes no byte moves it; the example runner keeps only content and
+  executable-bit changes of its copy under `apply`, so a touch in the copy does not, while a
+  change a command makes in the workspace itself, metadata included but a directory's
+  modification time, is reported as a direct change and checked against the mandate), file
+  content and
+  link targets (file and directory links, never followed), with size and modification time for
+  content inside the metadata directories; it is bounded at 20,000 entries and 128 MiB of content
+  (`FINGERPRINT_MAX_ENTRIES`, `FINGERPRINT_MAX_BYTES`; about 0.7 s per fingerprint at the bound,
+  taken by command and strategy probes, plus engine probes before decisions, after model
+  replies and after settled actions), past which it raises
+  `WorkspaceTooLarge`, recognition is off for the run and the strategy goes on without a view.
+  The finish check's "unchanged workspace" test (`workspace_digest`) is the same fingerprint
+  without the bound, so a mode-only change makes the check run again; with a runner that runs
+  commands in the workspace itself, a check that rewrites a file (a test cache) moves it on
+  every run and the finish is never verified, which the runner contract forbids (a command run
+  without `apply` keeps no change, modification times and permission bits included). The
+  host's finish check runs whenever a finish needs it: when no check has run on the workspace
+  as it is, and again for a later finish after a check that did not pass (what it checks may
+  lie outside the workspace), at most three executed checks in a row on the same content
+  (`reference.host.MAX_CHECK_RUNS`), after which a finish on that content is rejected on the
+  last result without running it; a check that passed on the workspace as it is verifies a
+  later finish without running again. Skipped checks and refusals without a result neither
+  spend the cap nor supply a reusable verdict. A reply may batch up to
+  `max_reads_per_turn` (8) fixed-L0
+  reads beside `max_actions_per_turn` (4) other actions, and the strategy's own reads asked
+  beside other actions are answered in the next request with room instead of costing a turn of
+  their own.
+- **For hosts: what changed in the command references and the wire.** `workspace_change(result)`
+  lost its `runner` parameter. `changed_count` and `deleted_count` now count the changes kept
+  (0 when they were discarded), and `direct_count` is new. A runner that attests no isolation
+  may now report `workspace_changed: "listed"`: the report decides, not the attestation. A host
+  that emits its own command references keeps the earlier reading where it is safer: a listed
+  change without `applied` drops the file, and counts that disagree with the lists make the
+  report incomplete (only the files the host's view shows unchanged stay; without a view, the
+  whole working set goes). A command's output references may carry `workspace` (the host's
+  fingerprint after it, left out of the progress signature) and, for a repeat, `repeat_of`,
+  `repeat_exit_code` and `repeat_output` (`identical`, `different` or `unknown`).
+  `DecisionContext.reflection` is on the `/decide` wire and always sent: a remote
+  decider that refuses unknown context fields must accept it (ignoring it is safe; the engine
+  still pauses the stall).
 - **Stall detection that sees loops that repeat an outcome.** In the derived progress
   signature, only a read carries the epoch it was observed in. A new epoch opens only when a
   world-changing action settles with an outcome this run had not seen (type, arguments, status,
   references, content), and at a pause, an ask or a new drive; never for a skip or a refusal, a
-  fixed-L0 action, or a command that reports `workspace_changed: "listed"` with nothing changed
-  or deleted. A read repeated after a real change is progress; a write, edit, command, refused
-  action or note repeated with the same outcome never is, so such loops pause within four
-  actions (`repeated_action` or `no_progress`) and a resume of a stalled run is ended again by
-  the stall rule, not by the engine ceiling. A loop whose outcome differs every time (a write
-  with a counter, a command that prints the time) is new each time and is not a stall: the
-  run's budgets bound it. `record_note` keeps a note identical to an existing one only once and
-  answers with the existing note's reference.
+  fixed-L0 action, or a command that reports `workspace_changed: "listed"` with nothing changed,
+  deleted or changed directly. A read repeated after a real change is progress; a write, edit,
+  command, refused action or note repeated with the same outcome never is, so such loops pause
+  within four actions (`repeated_action` or `no_progress`) and a resume of a stalled run is
+  ended again by the stall rule, not by the engine ceiling. A loop whose outcome differs every
+  time because it changes the workspace (a write with a counter) is new each time and is not a
+  stall: the run's budgets bound it; a command that prints the time on an unchanged workspace
+  runs each time and is a repeat (above), so it stalls too. `record_note` keeps a note
+  identical to an existing one only once and answers with the existing note's reference.
+- **One reflection turn before a stall pauses.** Before a `no_progress` or `repeated_action`
+  pause, the decider gets one reflection turn: `DecisionContext.reflection` (also on the HTTP
+  wire) names the stall, the native strategy's request (purpose `reflect`) says what stalled and
+  asks it to finish if the objective is met, take a different action or ask a member, and the
+  decision is recorded with `reflection`. A decision whose actions all already ran under the
+  same progress signature is not run unless fresh host fingerprints show an outside change:
+  its actions are skipped (`agent.step.skipped`, `reason_code: "repeated_action"`, left out of
+  the progress signature; the decision records `repeated: true`), before the reflection and at
+  the pause alike, so a resume never runs them. If the reflection decision changes nothing (an
+  unchanged signature again, or only actions that already ran in the run, a revert included),
+  the run pauses unless fresh host evidence shows an outside change. One reflection per stall,
+  counted as a decision and a model call; the engine
+  restores it from the decision log on resume, including a reflection owed when the drive
+  stopped. A resume of a stalled run gets no new allowance: a stall of writes, edits or
+  commands that had its reflection pauses again (`no_progress`) before the decider is asked,
+  unless guidance was given or the host detected an outside workspace change; a drive is a new
+  epoch for reads only, so a read stall gets one new
+  reflection per resume, as a new stall. A stall now costs at most one more model call than
+  before.
 - **Unknown outcomes a member can settle.** `slimx-agent pending` lists an action left
   `running`; `slimx-agent resolve STEP --happened | --did-not-happen` settles it (completed or
   failed, with a step event), recorded as **`agent.outcome.resolved`** with who decided (the
@@ -413,7 +555,12 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   process while a command runs, the package calls the runner's `interrupt()` (when it has one)
   and sets its `interrupted`; a runner with `interrupted` set (the example runner ends the
   command's process group and settles its step as failed) makes the reference host stop the
-  drive once that step is recorded (the host's `check_lease`); the CLI exits 3 on Ctrl-C.
+  drive once that step is recorded (the host's `check_lease`); the CLI exits 3 on Ctrl-C. The
+  reference host records every interrupt on the run (`agent.run.paused`, `reason_code:
+  "interrupted"`, `objective.PAUSE_INTERRUPTED`, with `running_action_ids` for an action left
+  in progress), during a command or outside one. Outside a command nothing else is told: an
+  action under way is left in progress (an unknown outcome a member settles), and a model call
+  under way is abandoned, not cancelled, and not counted.
 - **One supported, recorded way to change a mandate.** `slimx-agent run --resume` refuses
   `--scope`, `--protect`, `--allow-command`, every budget flag and a different `--check`,
   naming `revise`; it keeps the stored grants (no command grant is added or dropped by
@@ -470,9 +617,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   of 1,000, 3,000 and 200 characters, the closing lines, and one action counted at the size of
   the largest offered); when they alone do not fit, no request is made and the run pauses
   (`DeciderBudgetExhausted("context")`, `budget_exhausted`). The rest is granted in priority
-  order from one remaining counter: guidance, new observations, the working set, more actions,
-  the index of the others, notes, the log, the rest of the objective and summary, the actions
-  not available now. The first request of a decision leaves an eighth of the budget for its
+  order from one remaining counter: guidance, the standing evidence, new observations, reads
+  asked beside the last actions, the working set, more actions, the index of the others, notes,
+  the log, the rest of the objective and summary, the actions not available now. The first request of a decision leaves an eighth of the budget for its
   later turns, and each later request is fitted to the whole budget (earlier turns dropped
   first; a cut of the newest one that leaves an observation block of the decision open closes
   it after the cut, and when not even that fits, no request is made). A property test checks

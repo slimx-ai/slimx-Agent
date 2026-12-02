@@ -8,6 +8,9 @@ owner for every strategy). Beside it:
 - :class:`ObservationReader` reads back more of what an action produced, by the reference a
   capability handler put in its output references under :data:`OBSERVATION_REF`. It is optional:
   without it the strategy works from the bounded observation text the host supplies.
+- A workspace probe (a callable returning a :class:`WorkspaceView`) lets the strategy check, at
+  the start of a drive, which files it read are still as it read them. It is optional: without
+  it the strategy forgets file contents between drives.
 
 Dependency rule: the standard library and this package only.
 """
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from slimx_agent.objective import OBSERVATION_REF
@@ -26,7 +30,19 @@ __all__ = [
     "MemoryCheckpoints",
     "MemoryObservations",
     "ObservationReader",
+    "WorkspaceView",
 ]
+
+
+@dataclass(frozen=True)
+class WorkspaceView:
+    """The workspace as the host sees it now: ``fingerprint``, a digest of the whole (the value
+    a command's ``workspace`` output reference carries), and ``files``, the content digest of
+    each file by path (``sha256:<hex>``, the value a ``read_file`` observation reports as
+    ``sha256``)."""
+
+    fingerprint: str
+    files: Mapping[str, str] = field(default_factory=dict)
 
 
 class CheckpointStore(Protocol):

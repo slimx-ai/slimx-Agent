@@ -20,10 +20,17 @@ What it does, as conveniences rather than guarantees: each command runs in a tem
 the workspace, with an explicit minimal environment (never this process's; credential, loader
 and interpreter variables refused), a wall-clock limit that kills its process group, and output
 read as it streams (head and tail kept in memory, never a file) with the process group killed
-past a hard cap. Only with ``apply: true`` are the changes in the copy written back, and only
-the ones the mandate's file rule allows (``writes_allowed``). Ctrl-C while a command runs makes
-the package call ``interrupt()``, which ends the command's process group; the step settles as
-failed (``interrupted`` tells the host to stop).
+past a hard cap. Only with ``apply: true`` are the changes in the copy written back (a file's
+content and its executable bit; a change of other metadata in the copy is not kept), and only
+the ones the mandate's file rule allows (``writes_allowed``). It reports every change it can
+see completely: the files the command changed in its copy, whether they were kept, and every
+entry in the workspace that differs after the command from before it in content, type,
+permission bits, modification time or link target, directories included by type and permission
+bits only (``direct_changes``: the command's, or another process's); when its bounded snapshot
+cannot cover the copy or the workspace, cannot read an entry, or keeping the changes stopped
+part way, it says it cannot list them (``changes_listed=False``). Ctrl-C while a command runs
+makes the package call ``interrupt()``, which ends the command's process group; the step
+settles as failed (``interrupted`` tells the host to stop).
 
 What it does not close: a command that starts its own session (``setsid``, a daemon) outlives
 the kill; a command can read any file this user can, the run's state directory and, unless the
@@ -39,6 +46,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -112,34 +120,91 @@ def forbidden_variable(name: str) -> bool:
     )
 
 
-type _Entry = tuple[str, str]
+# One entry of a snapshot: its kind, what a command's copy keeps of it under ``apply`` (a file's
+# content and executable bit, a link's target), and its metadata (permission bits and, for
+# anything but a directory, modification time), which a change made directly in the workspace is
+# judged by as well.
+type _Entry = tuple[str, str, str]
+UNREADABLE: Final = "unreadable"
 
 
 def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry]:
-    """Every file under ``root`` (relative path → kind and content digest), links not followed."""
+    """Every entry including ``root`` as ``.`` (relative path → kind, kept content, metadata), links not
+    followed: files, links, directories (empty ones included) and anything else. An entry that
+    cannot be read is kept as ``unreadable`` (a comparison involving it is not complete). Every
+    entry counts against ``max_files``, not only regular files: past it, or past ``max_bytes``
+    of file content, the walk stops and the workspace is refused."""
     entries: dict[str, _Entry] = {}
     total = 0
-    for current, directories, names in os.walk(root, followlinks=False):
+    too_large = CommandRefused(
+        f"the workspace is too large to copy for a command (more than {max_files} entries or "
+        f"{max_bytes} bytes)"
+    )
+    if max_files < 1:
+        raise too_large
+    try:
+        found = root.lstat()
+        if not stat.S_ISDIR(found.st_mode):
+            # A replaced root is not a workspace directory we can compare or walk safely.
+            return {".": (UNREADABLE, "", "")}
+        entries["."] = ("dir", "", f"{stat.S_IMODE(found.st_mode):o}")
+    except OSError:
+        entries["."] = (UNREADABLE, "", "")
+
+    def unreadable(error: OSError) -> None:
+        if error.filename:
+            entries[Path(error.filename).relative_to(root).as_posix()] = (UNREADABLE, "", "")
+
+    for current, directories, names in os.walk(root, onerror=unreadable, followlinks=False):
         here = Path(current)
-        for name in [*names, *(d for d in directories if (here / d).is_symlink())]:
+        # Counted before anything in this directory is read or kept: a workspace of empty
+        # directories, links or special files must not grow the snapshot, or the walk, past
+        # the bound that regular files are held to.
+        if len(entries) + len(names) + len(directories) > max_files:
+            raise too_large
+        for name in [*names, *directories]:
             path = here / name
             relative = path.relative_to(root).as_posix()
-            if path.is_symlink():
-                entries[relative] = ("link", os.readlink(path))
-            elif path.is_file():
-                size = path.stat().st_size
-                total += size
-                if len(entries) >= max_files or total > max_bytes:
-                    raise CommandRefused(
-                        f"the workspace is too large to copy for a command (more than "
-                        f"{max_files} files or {max_bytes} bytes)"
-                    )
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                executable = "x" if os.access(path, os.X_OK) else "-"
-                entries[relative] = ("file", f"{executable}{digest}")
-            else:
-                entries[relative] = ("other", "")
+            try:
+                found = path.lstat()
+                meta = f"{stat.S_IMODE(found.st_mode):o}:{found.st_mtime_ns}"
+                if stat.S_ISLNK(found.st_mode):
+                    entries[relative] = ("link", os.readlink(path), meta)
+                elif stat.S_ISDIR(found.st_mode):
+                    # Type and permission bits, never the modification time: what a directory
+                    # holds is compared entry by entry, and a file created and removed in it
+                    # meanwhile (a lock file another process takes) leaves only that time behind.
+                    entries[relative] = ("dir", "", f"{stat.S_IMODE(found.st_mode):o}")
+                elif stat.S_ISREG(found.st_mode):
+                    total += found.st_size
+                    if total > max_bytes:
+                        raise too_large
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    executable = "x" if found.st_mode & stat.S_IXUSR else "-"
+                    entries[relative] = ("file", f"{executable}{digest}", meta)
+                else:
+                    entries[relative] = ("other", "", meta)
+            except OSError:
+                entries[relative] = (UNREADABLE, "", "")
     return entries
+
+
+def _kept(entry: _Entry | None) -> tuple[str, str] | None:
+    """What a command's copy keeps of an entry under ``apply``: its kind and content (never a
+    directory, whose own changes are not kept)."""
+    if entry is None or entry[0] == "dir":
+        return None
+    return entry[0], entry[1]
+
+
+def _bounded_snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry] | None:
+    """:func:`_snapshot`, or ``None`` when it cannot cover ``root``: more than it can hold, or
+    an entry it cannot read."""
+    try:
+        entries = _snapshot(root, max_files=max_files, max_bytes=max_bytes)
+    except CommandRefused:
+        return None
+    return None if any(entry[0] == UNREADABLE for entry in entries.values()) else entries
 
 
 class _KeptOutput:
@@ -273,18 +338,52 @@ class UnisolatedLocalRunner:
                 raise CommandRefused(f"cwd {request.cwd!r} is not a directory in the workspace")
             env = self.environment(request, scratch)
             exit_code, timed_out, output, size, overflow = self._execute(request, cwd, env)
+            # What changed, compared with the snapshot taken before the command: in its copy
+            # (its own changes: content and the executable bit, what it can keep) and in the
+            # workspace itself (changes made directly: content, type, permission bits,
+            # modification times and link targets; a directory by its type and permission bits).
+            # A snapshot that cannot cover the copy or the workspace (past its bounds, or an
+            # entry it cannot read) lists nothing, and the report says so
+            # (``changes_listed=False``) instead of listing part of it.
             limits = {"max_files": self.max_files * 2, "max_bytes": self.max_bytes * 2}
-            after = _snapshot(copy, **limits)
-            changed = tuple(sorted(p for p, entry in after.items() if before.get(p) != entry))
-            deleted = tuple(sorted(p for p in before if p not in after))
-            now = _snapshot(workspace.root, **limits)
-            direct = tuple(sorted(p for p in {*before, *now} if before.get(p) != now.get(p)))
-            applied, why = False, ""
-            if request.apply and (changed or deleted):
-                why = self._apply(
-                    workspace, copy, after, changed, deleted, timed_out or overflow, writes_allowed
+            after = _bounded_snapshot(copy, **limits)
+            now = _bounded_snapshot(workspace.root, **limits)
+            listed = after is not None and now is not None
+            changed: tuple[str, ...] = ()
+            deleted: tuple[str, ...] = ()
+            direct: tuple[str, ...] = ()
+            if after is not None:
+                changed = tuple(
+                    sorted(
+                        p
+                        for p, entry in after.items()
+                        if _kept(entry) is not None and _kept(before.get(p)) != _kept(entry)
+                    )
                 )
-                applied = not why
+                deleted = tuple(
+                    sorted(p for p, entry in before.items() if _kept(entry) and p not in after)
+                )
+            if now is not None:
+                direct = tuple(sorted(p for p in {*before, *now} if before.get(p) != now.get(p)))
+            applied, why = False, ""
+            if request.apply and after is None:
+                why = "the command's changes could not all be listed, so none was kept"
+            elif request.apply and (changed or deleted):
+                why, kept_changed, kept_deleted, incomplete = self._apply(
+                    workspace,
+                    copy,
+                    after or {},
+                    changed,
+                    deleted,
+                    timed_out or overflow,
+                    writes_allowed,
+                )
+                applied = not why or bool(kept_changed or kept_deleted)
+                if why and applied:
+                    # The listed changes were kept; the reason names the rest. Applying is
+                    # not transactional, and the failed operation may itself be incomplete.
+                    changed, deleted = kept_changed, kept_deleted
+                listed = listed and not incomplete
             return CommandResult(
                 exit_code,
                 timed_out,
@@ -296,6 +395,7 @@ class UnisolatedLocalRunner:
                 why,
                 direct,
                 output_overflow=overflow,
+                changes_listed=listed,
             )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -364,21 +464,30 @@ class UnisolatedLocalRunner:
         deleted: Sequence[str],
         timed_out: bool,
         writes_allowed: Callable[[Sequence[str]], str | None],
-    ) -> str:
-        """Keep the command's changes when allowed; why not, otherwise ("" when kept)."""
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...], bool]:
+        """Why keeping stopped (empty on success), and the writes and removals that returned
+        successfully, plus whether an apply failed and left an incomplete report. A failure
+        does not roll back earlier changes."""
         if timed_out:
             return (
-                "the command was stopped (it timed out or its output passed the cap), so its "
-                "changes were discarded"
+                (
+                    "the command was stopped (it timed out or its output passed the cap), so its "
+                    "changes were discarded"
+                ),
+                (),
+                (),
+                False,
             )
         special = [p for p in changed if after[p][0] != "file"]
         if special:
-            return "the command created links or special files (" + ", ".join(special[:5]) + ")"
+            special_list = ", ".join(special[:5])
+            return f"the command created links or special files ({special_list})", (), (), False
         for relative in [*changed, *deleted]:
             reason = writes_allowed([relative])
             if reason is not None:
-                return f"{relative}: {reason_text(reason)} ({reason})"
-        done = 0
+                return f"{relative}: {reason_text(reason)} ({reason})", (), (), False
+        kept_changed: list[str] = []
+        kept_deleted: list[str] = []
         try:
             for relative in changed:
                 # Written as a new file renamed into place (never rewritten in place), so a
@@ -390,14 +499,24 @@ class UnisolatedLocalRunner:
                     limit=MAX_APPLIED_FILE_BYTES,
                     mode=source.stat().st_mode & 0o777,
                 )
-                done += 1
+                kept_changed.append(relative)
             for relative in deleted:
                 workspace.delete(relative)
-                done += 1
+                kept_deleted.append(relative)
         except (OSError, StepExecutionError) as exc:
             total = len(changed) + len(deleted)
-            return f"keeping the changes stopped after {done} of {total} files: {exc}"
-        return ""
+            done = len(kept_changed) + len(kept_deleted)
+            remaining = [*changed[len(kept_changed) :], *deleted[len(kept_deleted) :]]
+            return (
+                (
+                    f"keeping the changes stopped after {done} of {total} files at {relative}: "
+                    f"{exc}; not kept: {', '.join(remaining)}"
+                ),
+                tuple(kept_changed),
+                tuple(kept_deleted),
+                True,
+            )
+        return "", tuple(kept_changed), tuple(kept_deleted), False
 
 
 def make_runner(workspace_root: Path) -> UnisolatedLocalRunner:
