@@ -286,3 +286,58 @@ def test_an_edit_on_resume_clears_stale_repeat_and_reflection_state(tmp_path, pa
     assert len(runner.requests) == ran_before + 1
     assert outcome.status == "completed"
     assert _steps(state)[-1].status == "completed"
+
+
+def test_outside_edit_reset_survives_model_budget_pause(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    changed = workspace / "a.txt"
+    changed.write_text("before")
+    state = tmp_path / "state"
+    runner = ScriptedRunner({"make test": {"output": "constant"}})
+    command = say("actions", ("run_command", {"argv": ["make", "test"]}))
+    first = ScriptedModel([command] * 10, MODES["actions"])
+    stalled = run_objective(
+        OBJECTIVE,
+        workspace=workspace,
+        state_dir=state,
+        runner=runner,
+        model=first,
+        mandate=reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=["make"]),
+        max_model_calls=20,
+    )
+    assert stalled.reason_code == "repeated_action"
+    assert len(first.requests) == 4
+    before = len(runner.requests)
+
+    changed.write_text("after")
+    blocked_model = ScriptedModel([command], MODES["actions"])
+    blocked = run_objective(
+        OBJECTIVE,
+        workspace=workspace,
+        state_dir=state,
+        runner=runner,
+        model=blocked_model,
+        resume=True,
+        max_model_calls=4,
+    )
+    assert blocked.reason_code == "budget_exhausted"
+    assert blocked_model.requests == []
+
+    resumed_model = ScriptedModel([command, finish("actions")], MODES["actions"])
+    resumed = run_objective(
+        OBJECTIVE,
+        workspace=workspace,
+        state_dir=state,
+        runner=runner,
+        model=resumed_model,
+        resume=True,
+        max_model_calls=20,
+    )
+    assert len(runner.requests) == before + 1, (
+        "the outside edit was already observed, but its stall reset was lost",
+        resumed.reason_code,
+        len(resumed_model.requests),
+        len(runner.requests),
+    )
+    assert resumed.status == "completed"

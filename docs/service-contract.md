@@ -437,7 +437,8 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   change resets repeat and reflection state; changes during actions only update the baseline,
   so metadata-only command loops still stall. The engine persists the last fingerprint in
   `agent.decision.made` and `agent.run.paused` as `world_fingerprint` (string or null), and
-  records a reset as `world_changed: true` on the decision. Missing seams, old events or
+  records a reset as `world_changed: true` on the decision or a pause before it, so a model
+  budget refusal cannot lose the reset on resume. Missing seams, old events or
   unavailable fingerprints retain the existing outcome-based rule; in particular outside
   edits cannot be detected beyond the reference host's 20,000-entry or 128-MiB bound.
 - **`available_actions(run)`** (optional) returns `{name: reason}` for registered actions the host

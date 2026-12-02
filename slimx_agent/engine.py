@@ -678,6 +678,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # Optional host evidence of changes outside actions, separate from progress: a
         # command's own metadata-only changes must not keep a stalled run alive.
         self.world: str | None = None
+        # A reset must survive a pause before the next decision is journaled.
+        self.world_changed = False
         self.unchanged = 0
         self.rejected_finishes = 0
         self.deferred_finishes = 0
@@ -745,6 +747,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             ):
                 world = payload["world_fingerprint"]
                 self.world = world if isinstance(world, str) else None
+                if kind == contracts.RUN_PAUSED and payload.get("world_changed") is True:
+                    self._reset_stall()
             step_id = event.get("agent_step_id")
             if kind == contracts.DECISION_MADE:
                 self._restore_decision(payload, status)
@@ -945,10 +949,16 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.world = current
         if changed:
             self._reset_stall()
+            self.world_changed = True
         return changed
 
     def _world_payload(self) -> dict[str, object]:
-        return {"world_fingerprint": self.world} if hasattr(self.host, "world_fingerprint") else {}
+        payload: dict[str, object] = {}
+        if hasattr(self.host, "world_fingerprint"):
+            payload["world_fingerprint"] = self.world
+        if self.world_changed:
+            payload["world_changed"] = True
+        return payload
 
     def _derived_signature(self, run: RunT, steps: Sequence[StepT]) -> str:
         """The set of distinct settled actions: type, arguments, outcome, output references
@@ -1233,7 +1243,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             # its verdict on the same finish now, without asking the decider to finish again.
             return self._reverify(run, *self.pending_finish)
         self.pending_finish = None
-        world_changed = self._refresh_world(run)
+        self._refresh_world(run)
         # A reflection turn owed (the decider proposed again what already ran, and it was not
         # run) comes first; it is the stall's one reflection.
         reflection, self.reflect_next = self.reflect_next, ""
@@ -1333,7 +1343,6 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # The workspace can also change while the decider is waiting for its model. Check
         # again before closing any newly proposed action as a repeat of an earlier world.
         if self._refresh_world(run):
-            world_changed = True
             unchanged, reflection = 0, ""
         digests = [action_digest(a.type, policies.step_arguments(a)) for a in decision.actions]
         keys = {f"{signature}|{digest}" for digest in digests}
@@ -1356,8 +1365,6 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             "guidance_applied": bool(guidance),
             **self._world_payload(),
         }
-        if world_changed:
-            payload["world_changed"] = True
         if reflection:
             payload["reflection"] = reflection
         if decision.kind == ACT and repeated:
@@ -1385,6 +1392,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         else:
             self.finish_verdict = ""
         self.store.append_event(run.id, contracts.DECISION_MADE, payload=payload)
+        self.world_changed = False
         self.decided_through = self.reader.next_sequence(run.id) - 1
         if guidance:
             ids = [item.id for item in guidance]
