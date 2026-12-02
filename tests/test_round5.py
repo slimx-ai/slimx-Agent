@@ -203,7 +203,7 @@ def _text(chooser: random.Random, low: int, high: int) -> str:
     return (sample * (high // len(sample) + 1))[: chooser.randint(low, high)]
 
 
-@pytest.mark.parametrize("seed", range(40))
+@pytest.mark.parametrize("seed", range(60))
 def test_every_request_fits_the_budget_tool_schemas_included(seed):
     chooser = random.Random(seed)
     native, json_mode = chooser.random() < 0.5, chooser.random() < 0.5
@@ -238,6 +238,25 @@ def test_every_request_fits_the_budget_tool_schemas_included(seed):
         for n in range(chooser.randint(0, 12))
     }
     mode = "actions" if native else ("json" if json_mode else "fenced")
+    # The standing evidence at its largest (every command record, every changed file, a passed
+    # check) and the reads asked beside the last actions (each a large observation).
+    commands = {
+        f"{_text(chooser, 1, 300)}{n}": {
+            "n": n,
+            "line": _text(chooser, 1, 400),
+            "status": "completed",
+            "exit": chooser.choice([0, 1, None]),
+            "timed_out": False,
+            "content": chooser.choice([1, 2]),
+        }
+        for n in range(20)
+    }
+    commands["check"] = {"n": 99, "line": "x", "status": "completed", "exit": 0, "content": 2}
+    changed = {f"src/{_text(chooser, 1, 300)}{n}": n for n in range(50)}
+    reads = [
+        {"name": "read_observation", "ref": observations.put(_text(chooser, 0, 60_000))}
+        for _ in range(chooser.randint(0, 8))
+    ]
     checkpoints.save(
         "r",
         {
@@ -248,6 +267,11 @@ def test_every_request_fits_the_budget_tool_schemas_included(seed):
             "guidance": [_text(chooser, 0, 2_000) for _ in range(chooser.randint(0, 8))],
             "counter": len(log) + 1,
             "files": files,
+            "content": 2,
+            "commands": commands,
+            "changed": changed,
+            "fingerprint": [],
+            "reads": reads,
         },
     )
     new = tuple(
@@ -267,13 +291,18 @@ def test_every_request_fits_the_budget_tool_schemas_included(seed):
         call = {"name": "describe_action", "arguments": {"name": descriptors[-1].name}}
         read = ModelReply(json.dumps({"actions": [call]}))
     model = Recorder([read, finish], capabilities)
-    decider = _decider(model, descriptors, observations=observations, checkpoints=checkpoints)
+    check = _text(chooser, 1, 400).split() or ["check"]
+    decider = _decider(
+        model, descriptors, observations=observations, checkpoints=checkpoints, check=check
+    )
+    reflection = chooser.choice(["", "no_progress", "repeated_action"])
     context = _context(
         [d.name for d in descriptors],
         observations=new,
         mandate_summary=_text(chooser, 0, 20_000),
         unavailable_actions=tuple((f"gone_{n}", _text(chooser, 0, 200)) for n in range(5)),
         finish_verdict=_text(chooser, 0, 800),
+        reflection=reflection,
     )
     budget = decider._budget()
     try:
@@ -287,6 +316,10 @@ def test_every_request_fits_the_budget_tool_schemas_included(seed):
     assert _request_size(first) <= budget - budget // 8, (seed, _request_size(first), budget)
     for request in later:
         assert _request_size(request) <= budget, (seed, _request_size(request), budget)
+    assert first.purpose == ("reflect" if reflection else "decide")
+    if capabilities.context_tokens >= 16_000:  # the new parts are there, not just allowed
+        assert "## Where the work stands" in first.messages[1].text
+        assert "passed on the current content" in first.messages[1].text
 
 
 def test_later_turns_are_trimmed_oldest_first_and_parts_never_overflow():

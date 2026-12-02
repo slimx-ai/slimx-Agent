@@ -665,11 +665,13 @@ def test_unchanged_progress_signatures_pause_with_no_progress():
     host.frozen_signature = True
     _drive(store, host, decider)
     assert store.run.status == "paused"
-    # The default limit is three unchanged signatures in a row.
+    # The default limit is three unchanged signatures in a row; at the limit the decider gets
+    # one reflection turn, and the next unchanged signature pauses.
     assert Budgets().no_progress_limit == 3
-    assert store.payloads(contracts.NO_PROGRESS) == [{"reason_code": "no_progress", "unchanged": 3}]
+    assert store.payloads(contracts.NO_PROGRESS) == [{"reason_code": "no_progress", "unchanged": 4}]
     assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "no_progress"
-    assert len(decider.contexts) == 3
+    assert [context.reflection for context in decider.contexts] == ["", "", "", "no_progress"]
+    assert store.payloads(contracts.DECISION_MADE)[-1]["reflection"] == "no_progress"
 
 
 def test_guidance_clears_a_no_progress_pause():
@@ -684,7 +686,8 @@ def test_guidance_clears_a_no_progress_pause():
     store.run.status = "planned"
     _drive(store, host, decider)
     assert decider.contexts[-1].guidance == (Guidance("g1", "try a different approach"),)
-    assert host.applied == [(["g1"], "d3")]
+    assert decider.contexts[-1].reflection == ""  # guidance resets the stall state
+    assert host.applied == [(["g1"], "d4")]
     assert store.payloads(contracts.DECISION_MADE)[-1]["unchanged"] == 0
 
 
@@ -729,11 +732,14 @@ def test_loop_state_survives_a_resume_through_the_decision_log():
     store.run.status = "planned"
     decider.script = [("act", [("model_call", {"n": 2})])]
     _drive(store, host, decider)
+    # The resumed drive reaches the limit at once: its first decision is the reflection turn,
+    # and the next unchanged signature pauses.
     assert store.payloads(contracts.NO_PROGRESS)[-1] == {
         "reason_code": "no_progress",
-        "unchanged": 2,
+        "unchanged": 3,
     }
-    assert decider.contexts[-1].iteration == 2
+    assert decider.contexts[-1].iteration == 3
+    assert decider.contexts[-1].reflection == "no_progress"
 
 
 def test_guidance_reaches_the_decision_and_is_recorded_as_applied():

@@ -32,6 +32,7 @@ them.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import stat
 import unicodedata
@@ -548,6 +549,9 @@ def _list(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]
 def _read(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     relative = str(arguments["path"])
     data, size = workspace.read(relative, MAX_READ_BYTES)
+    # The content digest of the whole file, when the whole file was read: a strategy compares
+    # it with the host's view of the workspace to know whether what it read is still current.
+    whole = {"sha256": "sha256:" + hashlib.sha256(data).hexdigest()} if size == len(data) else {}
     text = _text(data)
     if text is None:
         return f"{relative} is a binary file ({size} bytes); not shown.", {"bytes": size}
@@ -559,11 +563,12 @@ def _read(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict
     if size > MAX_READ_BYTES:
         header += f"; only the first {MAX_READ_BYTES} bytes were read"
     header += ")"
+    refs = {"bytes": size, "lines": len(lines), **whole}
     if not chosen:
-        return f"{header}\n(no lines from line {start})", {"bytes": size, "lines": len(lines)}
+        return f"{header}\n(no lines from line {start})", refs
     end = start + len(chosen) - 1
     footer = f"\n(lines {start}-{end} of {len(lines)})" if end < len(lines) or start > 1 else ""
-    return f"{header}\n{_numbered(chosen, start)}{footer}", {"bytes": size, "lines": len(lines)}
+    return f"{header}\n{_numbered(chosen, start)}{footer}", refs
 
 
 def _search(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]:

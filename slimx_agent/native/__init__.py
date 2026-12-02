@@ -3,7 +3,8 @@
 :class:`NativeDecider` implements :class:`~slimx_agent.objective.Decider` over a
 :class:`~slimx_agent.model.ModelPort`. A host supplies the model binding, a
 :class:`~slimx_agent.objective.ProposalSink` that persists proposals as steps, a
-:class:`CheckpointStore` and, optionally, an :class:`ObservationReader`.
+:class:`CheckpointStore` and, optionally, an :class:`ObservationReader` and a probe returning a
+:class:`WorkspaceView`.
 
 Dependency rule: the standard library and this package only.
 """
@@ -18,6 +19,7 @@ from slimx_agent.native.ports import (
     MemoryCheckpoints,
     MemoryObservations,
     ObservationReader,
+    WorkspaceView,
 )
 from slimx_agent.native.render import (
     ASK_MEMBER,
@@ -46,4 +48,5 @@ __all__ = [
     "NativeDecider",
     "ObservationReader",
     "StrategySettings",
+    "WorkspaceView",
 ]

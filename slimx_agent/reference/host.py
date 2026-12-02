@@ -5,8 +5,11 @@ transcript (each settled action's stored observation text) and the **finish chec
 check command configured, a finish is verified by running exactly that command on the
 workspace as it is: the host queues its own ``finish_check`` action (so the mandate judges it and
 the decider sees its output; the check is not an allowed command prefix, so nothing can be
-appended to it) and defers the verdict; the next finish on an unchanged workspace is accepted
-when the check passed and rejected when it failed. Without a check, a finish is accepted on the
+appended to it) and defers the verdict, which is then that check's result. A check that passed
+on the workspace as it is verifies a later finish without running again; after a check that did
+not pass, a later finish runs it again (what it checks may lie outside the workspace), at most
+:data:`MAX_CHECK_RUNS` times in a row on the same content, after which a finish on that content
+is rejected on the last result without running it. Without a check, a finish is accepted on the
 decider's word, and the outcome says so.
 
 :class:`StoreSink` is the proposal sink: proposals become new pending steps, in order.
@@ -17,27 +20,26 @@ from __future__ import annotations
 import hashlib
 import os
 import shlex
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
 from slimx_agent import contracts
 from slimx_agent.actions import WRITE, ActionDescriptor, EffectLevel, Idempotency
-from slimx_agent.capabilities.base import ObservationSink, Pack, observe
+from slimx_agent.capabilities.base import ObservationSink, Pack
 from slimx_agent.capabilities.command import (
     DEFAULT_WALL_SECONDS,
     RUNNER_FAULT,
+    CommandRepeats,
     CommandRequest,
     CommandRunner,
-    checked_result,
-    describe,
-    run_bounded,
+    run_observed,
     runs_isolated,
-    workspace_change,
 )
 from slimx_agent.capabilities.workspace import SKIPPED_DIRECTORIES, Workspace
 from slimx_agent.mandate import Mandate
-from slimx_agent.native.ports import OBSERVATION_REF, ObservationReader
+from slimx_agent.native.ports import OBSERVATION_REF, ObservationReader, WorkspaceView
 from slimx_agent.objective import (
     MAX_OBSERVATION_TEXT,
     BaseObjectiveHost,
@@ -54,29 +56,106 @@ from slimx_agent.reference.store import InMemoryRunStore, RunRecord, StepRecord
 
 ORIGIN_CHECK: Final = "check"
 FINISH_CHECK: Final = "finish_check"
+# The most times in a row a failing finish check runs on the same workspace content (later
+# finishes on that content are rejected on its last result without running it).
+MAX_CHECK_RUNS: Final = 3
 # The grant every command-running action needs (the contract's run_command grant).
 COMMAND_GRANT: Final = "code_write"
 _SETTLED: Final = frozenset({"completed", "failed", "skipped"})
 
 
-def workspace_digest(workspace: Workspace) -> str:
-    """A digest of every file's path and content (metadata directories excluded), so the host can
-    tell whether a check ran on the workspace as it is now."""
+# The most a bounded fingerprint covers (repeat recognition's and the strategy's view): entries
+# walked (files, directories and links, metadata directories included) and file content read.
+# Past either, no bounded fingerprint is taken (:class:`WorkspaceTooLarge`).
+FINGERPRINT_MAX_ENTRIES: Final = 20_000
+FINGERPRINT_MAX_BYTES: Final = 128 * 1024 * 1024
+
+
+class WorkspaceTooLarge(RuntimeError):
+    """The workspace holds more than a bounded fingerprint covers."""
+
+
+def workspace_view(
+    workspace: Workspace,
+    *,
+    max_entries: int | None = FINGERPRINT_MAX_ENTRIES,
+    max_bytes: int | None = FINGERPRINT_MAX_BYTES,
+) -> WorkspaceView:
+    """The workspace as it is now: ``files``, the content digest of every regular file outside
+    the metadata directories (``sha256:<hex>``, as ``read_file`` reports it), and
+    ``fingerprint``, a digest of what can change a command's result inside the workspace.
+
+    The fingerprint covers every entry's path and type (directories, empty ones included,
+    regular files, links and anything else), every entry's permission bits (``mode & 0o7777``)
+    and modification time (nanoseconds, the link's own for a link: a ``touch`` that changes no
+    byte still moves it, as it can change what ``make`` does), each regular file's content, and
+    each link's target, read and never followed (a link to a directory is a link, never
+    walked). Inside the metadata directories (``.git``, ``node_modules`` and the like) each
+    file's size and modification time stand for its content. An entry that cannot be read
+    counts as unreadable. Past ``max_entries`` entries or ``max_bytes`` bytes of content it
+    raises :class:`WorkspaceTooLarge` instead of answering for part of the workspace (``None``:
+    no bound)."""
+    files: dict[str, str] = {}
     digest = hashlib.sha256()
-    for current, directories, names in os.walk(workspace.root, followlinks=False):
-        directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
-        for name in sorted(names):
-            path = Path(current) / name
-            relative = path.relative_to(workspace.root).as_posix()
+    root = workspace.root
+    entries = hashed = 0
+
+    def unreadable(error: OSError) -> None:
+        digest.update(b"unreadable-directory:" + os.fsencode(error.filename or "") + b"\x00")
+
+    def mode(found: os.stat_result) -> bytes:
+        kind, bits = stat.S_IFMT(found.st_mode), stat.S_IMODE(found.st_mode)
+        return f"{kind:o}:{bits:o}:{found.st_mtime_ns}:".encode()
+
+    try:
+        digest.update(b"root:" + mode(os.lstat(root)) + b"\x00")
+    except OSError:
+        digest.update(b"root:unreadable\x00")
+    for current, directories, names in os.walk(root, onerror=unreadable, followlinks=False):
+        here = Path(current)
+        skipped = any(part in SKIPPED_DIRECTORIES for part in here.relative_to(root).parts)
+        # A link to a directory is an entry of its own (its target), never walked into.
+        links = {name for name in directories if (here / name).is_symlink()}
+        directories[:] = sorted(name for name in directories if name not in links)
+        for name in sorted([*names, *links, *directories]):
+            entries += 1
+            if max_entries is not None and entries > max_entries:
+                raise WorkspaceTooLarge(f"more than {max_entries} entries")
+            path = here / name
+            relative = path.relative_to(root).as_posix()
             # The name's bytes: the same as UTF-8 for every valid name, and defined for one
             # that is not (an undecodable name never makes the digest raise).
             digest.update(os.fsencode(relative) + b"\x00")
-            if path.is_symlink():
-                digest.update(b"link:" + os.fsencode(os.readlink(path)))
-            elif path.is_file():
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
+            try:
+                found = path.lstat()
+                digest.update(mode(found))
+                if stat.S_ISLNK(found.st_mode):
+                    digest.update(b"link:" + os.fsencode(os.readlink(path)))
+                elif stat.S_ISREG(found.st_mode) and skipped:
+                    digest.update(f"stat:{found.st_size}:{found.st_mtime_ns}".encode())
+                elif stat.S_ISREG(found.st_mode):
+                    hashed += found.st_size
+                    if max_bytes is not None and hashed > max_bytes:
+                        raise WorkspaceTooLarge(f"more than {max_bytes} bytes of content")
+                    content = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+                    files[relative] = content
+                    digest.update(content.encode())
+            except OSError:
+                digest.update(b"unreadable")
             digest.update(b"\x00")
-    return "sha256:" + digest.hexdigest()
+    return WorkspaceView("sha256:" + digest.hexdigest(), files)
+
+
+def workspace_fingerprint(workspace: Workspace) -> str:
+    """The bounded fingerprint of :func:`workspace_view` (it raises
+    :class:`WorkspaceTooLarge` past the bound)."""
+    return workspace_view(workspace).fingerprint
+
+
+def workspace_digest(workspace: Workspace) -> str:
+    """The same fingerprint without a bound, for the finish check: the host can tell whether a
+    check ran on the workspace as it is now (content, modes, links and directories alike)."""
+    return workspace_view(workspace, max_entries=None, max_bytes=None).fingerprint
 
 
 def check_line(check: Sequence[str]) -> str:
@@ -92,11 +171,16 @@ def finish_check_pack(
     *,
     wall_seconds: int = DEFAULT_WALL_SECONDS,
     remaining: Callable[[], float | None] = lambda: None,
+    repeats: CommandRepeats | None = None,
+    mandate_for: Callable[[Any], Mandate] | None = None,
 ) -> Pack:
     """The host's own ``finish_check`` action: the runner runs exactly the configured command
     (no arguments, so nothing can be appended to it) and keeps no file change. Only the host
     proposes it; the decider is told it is not available. The wait for the runner is bounded
-    and its report checked as for ``run_command``."""
+    and its report checked as for ``run_command``. When the host queues it, it runs; with
+    ``repeats`` its run is recorded under the run's mandate (``mandate_for``), so a run of the same command
+    line on the same workspace under the same mandate is recognised as a repeat of it
+    (:class:`~slimx_agent.capabilities.command.CommandRepeats`)."""
     argv = tuple(check)
     descriptor = ActionDescriptor(
         name=FINISH_CHECK,
@@ -119,14 +203,16 @@ def finish_check_pack(
         def keeps_nothing(paths: Sequence[str]) -> str:
             return "the finish check keeps no change"
 
-        result = run_bounded(runner, workspace, request, keeps_nothing, remaining=remaining)
-        result = checked_result(request, result, keeps_nothing)
-        return observe(
+        return run_observed(
+            runner,
+            workspace,
+            request,
+            keeps_nothing,
             observations,
-            describe(request, result),
-            exit_code=result.exit_code,
-            timed_out=result.timed_out,
-            **workspace_change(runner, result),
+            step,
+            remaining=remaining,
+            repeats=repeats,
+            scope=mandate_for(run).digest() if mandate_for is not None else "",
         )
 
     return Pack((descriptor,), {FINISH_CHECK: handle})
@@ -189,6 +275,14 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
 
     def mandate(self, run: RunRecord, /) -> Mandate:
         return self._mandate
+
+    def world_fingerprint(self, run: RunRecord, /) -> str | None:
+        """Fresh bounded evidence for the engine's repeat check, independent of its progress
+        signature. Past the bound, only the existing outcome-based stall rule applies."""
+        try:
+            return workspace_fingerprint(self._workspace)
+        except WorkspaceTooLarge:
+            return None
 
     def observe(self, run: RunRecord, step: StepRecord, observation: Observation, /) -> None:
         """A step that failed because the host's runner broke its contract (a change the mandate
@@ -275,7 +369,38 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
             if step.origin == ORIGIN_CHECK and step.status in _SETTLED
         ]
         last = checks[-1] if checks else None
-        if last is None or last.meta.get("workspace") != digest:
+        if (
+            last is not None
+            and last.status != "completed"
+            and last.decision_id == decision.decision_id
+            and last.meta.get("workspace") == digest
+        ):
+            # Settle this finish without re-queuing the same refusal forever. It supplies no
+            # executed check result for a later finish and spends none of the execution cap.
+            return FinishVerdict(
+                False,
+                f"the finish check did not return a result ({last.status}); resolve the refusal before finishing",
+            )
+        checks = [step for step in checks if step.status == "completed"]
+        last = checks[-1] if checks else None
+        exit_code = (last.output_refs or {}).get("exit_code") if last is not None else None
+        on_this_content = last is not None and last.meta.get("workspace") == digest
+        passed = on_this_content and last is not None and last.status == "completed"
+        passed = passed and exit_code == 0
+        # A check that passed on the content as it is verifies any later finish. A check that
+        # did not pass is the verdict only for the finish it was queued for: a later finish
+        # runs it again, since what it checks may lie outside the workspace, but at most
+        # ``MAX_CHECK_RUNS`` times in a row on the same content (the unbounded digest); after
+        # that a finish on that content is rejected on the last result without running it, so a
+        # finish that alternates with other actions cannot re-run a failing check without end.
+        own = on_this_content and last is not None and last.decision_id == decision.decision_id
+        in_a_row = 0
+        for step in reversed(checks):
+            if step.meta.get("workspace") != digest:
+                break
+            in_a_row += 1
+        spent = in_a_row >= MAX_CHECK_RUNS
+        if not (passed or own or spent):
             self._store.add_step(
                 run.id,
                 FINISH_CHECK,
@@ -288,12 +413,18 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
             return FinishVerdict(
                 False, "verification queued: the finish check runs first", deferred=True
             )
-        exit_code = (last.output_refs or {}).get("exit_code")
-        if last.status == "completed" and exit_code == 0:
+        if passed:
             self.verified = True
             return FinishVerdict(True, f"the finish check passed: {check_line(self._check)}")
+        assert last is not None
+        again = (
+            f"; it has failed {in_a_row} times in a row on this content and runs again only "
+            "after the workspace changes"
+            if spent and not own
+            else ""
+        )
         return FinishVerdict(
             False,
             f"the finish check failed on this workspace ({check_line(self._check)}: "
-            f"{last.status}, exit code {exit_code}); fix it before finishing",
+            f"{last.status}, exit code {exit_code}){again}; fix it before finishing",
         )

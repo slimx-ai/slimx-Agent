@@ -262,8 +262,10 @@ def test_a_failure_while_keeping_changes_is_reported_not_hidden(ws, monkeypatch)
         _python("open('a.txt', 'w').write('a'); open('b.txt', 'w').write('b')", apply=True),
         writes_allowed=_allow_all,
     )
-    assert not result.applied
-    assert "stopped after 1 of 2 files: disk full" in result.not_applied
+    assert result.applied and result.changed == ("a.txt",)
+    assert "stopped after 1 of 2 files at b.txt: disk full" in result.not_applied
+    # The successful write is known; the failed operation may be incomplete.
+    assert not result.changes_listed
 
 
 def test_writes_that_bypass_the_copy_are_reported(ws):
@@ -273,7 +275,51 @@ def test_writes_that_bypass_the_copy_are_reported(ws):
         writes_allowed=_allow_all,
     )
     assert result.direct_changes == ("direct.txt",)
+    assert result.changes_listed  # the report is complete: one direct change
     assert "outside its copy: direct.txt" in describe(_python("x"), result)
+
+
+def test_a_command_that_kept_nothing_reports_a_complete_empty_change_list(ws):
+    result = runner().run(Workspace(ws), _python("print('hi')"), writes_allowed=_allow_all)
+    assert result.changes_listed and not result.applied
+    assert (result.changed, result.deleted, result.direct_changes) == ((), (), ())
+
+
+def test_changes_its_bounded_snapshot_cannot_cover_are_reported_as_not_listed(ws):
+    many = "for n in range(40):\n    open(f'f{n}.txt', 'w').write('x')\n"
+    local = runner(max_files=10)
+    result = local.run(Workspace(ws), _python(many, apply=True), writes_allowed=_allow_all)
+    assert not result.changes_listed and not result.applied
+    assert "could not all be listed" in result.not_applied
+    assert not (ws / "f0.txt").exists()  # nothing was kept
+
+
+def test_every_entry_counts_against_the_snapshot_bound_not_only_regular_files(ws):
+    # The fixture holds three files and two directories. Twelve empty directories more take a
+    # bound of ten entries past its limit although the regular files alone would fit.
+    for n in range(12):
+        (ws / f"empty{n}").mkdir()
+    with pytest.raises(CommandRefused, match="too large"):
+        runner(max_files=10).run(Workspace(ws), _python("1"), writes_allowed=_allow_all)
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        "import os\nfor n in range(40):\n    os.symlink('README.md', f'link{n}')\n",
+        "import os\nfor n in range(40):\n    os.mkdir(f'dir{n}')\n",
+    ],
+    ids=["links", "directories"],
+)
+def test_entries_that_are_not_files_past_the_bound_leave_the_report_incomplete(ws, made):
+    # Forty links or forty empty directories made in the copy: more entries than the snapshot
+    # after the command may hold (twice the bound), so nothing is listed and nothing is kept.
+    result = runner(max_files=10).run(
+        Workspace(ws), _python(made, apply=True), writes_allowed=_allow_all
+    )
+    assert not result.changes_listed and not result.applied
+    assert (result.changed, result.deleted) == ((), ())
+    assert not (ws / "link0").exists() and not (ws / "dir0").exists()
 
 
 def test_special_files_are_never_copied_or_kept(ws):

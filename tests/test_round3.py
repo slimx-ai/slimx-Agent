@@ -29,7 +29,7 @@ from slimx_agent.model import ModelRefused, ModelReply, ModelUsage
 from slimx_agent.native import MemoryObservations
 from slimx_agent.objective import ACT, FINISH, Decision, FinishVerdict
 from slimx_agent.reference import JsonlRunStore, cli, member, reference_mandate, run_objective
-from slimx_agent.reference.host import workspace_digest
+from slimx_agent.reference.host import workspace_digest, workspace_view
 
 BAD = os.fsdecode(b"\xff.txt")  # a file name that is not valid UTF-8
 
@@ -71,8 +71,12 @@ def test_the_workspace_digest_handles_undecodable_names_and_keeps_valid_digests(
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "a.txt").write_text("one")
-    expected = hashlib.sha256(b"a.txt\x00" + hashlib.sha256(b"one").digest() + b"\x00")
-    assert workspace_digest(Workspace(plain)) == "sha256:" + expected.hexdigest()
+    first = workspace_digest(Workspace(plain))
+    assert workspace_digest(Workspace(plain)) == first  # stable
+    (plain / "a.txt").write_text("two")
+    assert workspace_digest(Workspace(plain)) != first
+    view = workspace_view(Workspace(plain))
+    assert view.files == {"a.txt": "sha256:" + hashlib.sha256(b"two").hexdigest()}
 
 
 def test_a_finish_check_works_beside_an_undecodable_name(ws, tmp_path):
@@ -181,18 +185,40 @@ def test_a_change_list_that_was_cut_drops_the_whole_working_set(ws, tmp_path):
     assert "one" not in seen["files"]  # f59 was changed but not listed: nothing stale shown
 
 
-def test_any_command_on_a_runner_without_isolation_drops_the_working_set(ws):
-    seen: dict[str, str] = {}
+def test_the_working_set_follows_a_command_s_report_not_what_its_runner_attests(ws):
+    # Round 8: a runner without isolation whose report is complete and names no change keeps
+    # the working set (the command ran on a copy and kept nothing); one that names a direct
+    # change drops exactly that file; one whose report is not complete drops what the host's
+    # view shows changed (here, everything it cannot vouch for: the double changes a.txt).
+    def changes_a(workspace: Any, request: Any) -> dict[str, Any]:
+        (Path(workspace.root) / "a.txt").write_text("version two\n")
+        return {"direct": ["a.txt"]}
 
-    def after(request: Any) -> Any:
-        seen["files"] = _files_section(request)
-        return finish("actions")
+    def silent(workspace: Any, request: Any) -> dict[str, Any]:
+        (Path(workspace.root) / "a.txt").write_text("version three\n")
+        return {"listed": False}
+
+    results = {"python -V": {}, "python direct.py": changes_a, "python silent.py": silent}
+    seen: list[str] = []
+
+    def look(request: Any) -> None:
+        seen.append(_files_section(request))
+
+    def then(reply: Any) -> Any:
+        def answer(request: Any) -> Any:
+            look(request)
+            return reply
+
+        return answer
 
     model = ScriptedModel(
         [
             say("actions", _read("a.txt")),
-            say("actions", ("run_command", {"argv": ["python", "-V"]})),
-            after,
+            then(say("actions", ("run_command", {"argv": ["python", "-V"]}))),
+            then(say("actions", ("run_command", {"argv": ["python", "direct.py"]}))),
+            then(say("actions", _read("a.txt"))),
+            then(say("actions", ("run_command", {"argv": ["python", "silent.py"]}))),
+            then(finish("actions")),
         ],
         MODES["actions"],
     )
@@ -201,9 +227,13 @@ def test_any_command_on_a_runner_without_isolation_drops_the_working_set(ws):
         workspace=ws,
         model=model,
         mandate=reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("python",)),
-        runner=ScriptedRunner(),
+        runner=ScriptedRunner(results),
     )
-    assert "version one" not in seen["files"]
+    after_read, after_plain, after_direct, after_reread, after_silent = seen
+    assert "version one" in after_read and "version one" in after_plain  # kept: nothing changed
+    assert "a.txt" not in after_direct  # named as changed directly: dropped
+    assert "version two" in after_reread
+    assert "version two" not in after_silent  # not vouched for any more: dropped
 
 
 def test_a_new_drive_shows_nothing_stale_and_re_reads_are_progress(ws, tmp_path):
@@ -218,7 +248,11 @@ def test_a_new_drive_shows_nothing_stale_and_re_reads_are_progress(ws, tmp_path)
     (ws / "a.txt").write_text("version two\n")  # edited outside the run
 
     def fresh(request: Any) -> Any:
-        assert "version one" not in _user(request) and _files_section(request) == ""
+        # The host's view of the workspace shows a.txt changed: it is gone from the working
+        # set; b.txt and c.txt are as they were read, so they stay (round 8).
+        files = _files_section(request)
+        assert "version one" not in _user(request) and "a.txt" not in files
+        assert "b.txt stays" in files and "c.txt stays" in files
         return say("actions", _read("a.txt"))
 
     resumed = ScriptedModel(

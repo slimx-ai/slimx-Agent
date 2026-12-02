@@ -513,16 +513,19 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
             # must resolve to the run's own runner; a revision is the way to change it.
             if given is None:
                 raise UsageError(
-                    f"this run uses the host runner {stored_runner}: name it with --runner to "
-                    "resume (a resume runs only the runner you name); to use another, change it "
-                    "with `slimx-agent revise --runner` (recorded), then resume"
+                    f"the run's record names the host runner {stored_runner} (it comes from the "
+                    "state directory, which a process running as you could have changed: check "
+                    "it before you name it): name it with --runner to resume (a resume runs only "
+                    "the runner you name); to use another, change it with `slimx-agent revise "
+                    "--runner` (recorded), then resume"
                 )
             if not _same_runner(given, str(stored_runner)):
                 raise UsageError(
-                    f"the stored reference and the one given differ: this run's host runner is "
-                    f"{stored_runner}, and --runner names {given}, which is not the same file or "
-                    "module; name the stored one, or change it with `slimx-agent revise --runner` "
-                    "(recorded), then resume"
+                    f"the stored reference and the one given differ: the run's record names the "
+                    f"host runner {stored_runner} (it comes from the state directory: check it), "
+                    f"and --runner names {given}, which is not the file or module that reference "
+                    "resolves to now; name the one the run uses, or change it with `slimx-agent "
+                    "revise --runner` (recorded), then resume"
                 )
             reference = str(stored_runner)  # the run's own reference; what loads is `given`
         if stored.get("check") and not reference:
