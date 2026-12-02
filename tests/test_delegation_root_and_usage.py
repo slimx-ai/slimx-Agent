@@ -253,8 +253,8 @@ def test_a_root_that_changes_while_the_baseline_is_taken_refuses_the_start(layou
     workspace, _ = layout
     real = delegation.inspect_workspace
 
-    def elsewhere(path, limits=None):
-        snapshot = real(path, limits)
+    def elsewhere(path, limits=None, **kwargs):
+        snapshot = real(path, limits, **kwargs)
         return delegation.WorkspaceSnapshot(snapshot.states, snapshot.incomplete, (0, 0))
 
     monkeypatch.setattr(delegation, "inspect_workspace", elsewhere)
@@ -271,8 +271,8 @@ def test_a_root_swapped_during_the_post_run_walk_is_caught_after_it(layout, monk
     )
     real = delegation.inspect_workspace
 
-    def walk_then_swap(path, limits=None):
-        snapshot = real(path, limits)
+    def walk_then_swap(path, limits=None, **kwargs):
+        snapshot = real(path, limits, **kwargs)
         swapped_for_a_link_to_another_tree(other)(workspace)
         return snapshot
 

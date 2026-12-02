@@ -91,7 +91,7 @@ def test_the_walk_holds_each_ancestor_once_within_the_depth_cap(tmp_path, monkey
     snapshot = inspect_workspace(str(workspace))
     monkeypatch.undo()
     assert most[0] <= SnapshotLimits().max_depth + 2
-    assert len(directory_opens) == SnapshotLimits().max_depth + 1
+    assert len(directory_opens) == SnapshotLimits().max_depth + len(workspace.parts)
     assert len(os.listdir("/proc/self/fd")) == baseline
     assert snapshot.states["/".join(["d"] * 129)].digest == "too_deep"
     assert "/".join(["d"] * 60) + "/g.txt" in snapshot.states

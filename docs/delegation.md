@@ -73,7 +73,9 @@ adapter's:
   result earlier. The host must give handlers their own cancellation and deadlines: the runner
   cannot terminate arbitrary Python callbacks, and settlement waits if one does not return.
   Calling `wait()` from a handler itself raises `DelegationError`; event callbacks produced on
-  that handler's thread are deferred until the handler returns, so they may call `wait()`.
+  that handler's thread are deferred until the handler returns. A synchronous event callback
+  cannot call `wait()` before settlement either (`DelegationError`), because the adapter may
+  still be waiting for that callback's stack to return. It can read an already settled outcome.
 - Arguments and claims are compared by a digest of a canonical form. It equates only what a JSON
   round trip may change: the order of keys, an integer key and its text (JSON keys are
   strings), a list and a tuple, and an integral float and its integer (`1.0` and `1`; a
@@ -116,8 +118,8 @@ adapter's:
   check only when its decision is committed as allowed.
 - The host's `on_event` gets every recorded event once, in the log's order, from one thread at
   a time and outside every lock of the run; the events recorded while the outcome settles reach
-  it after settlement. A callback may therefore call `wait()` (it gets the outcome),
-  `send_guidance()` or `interrupt()`, from any thread, the settling one included. `wait()`
+  it after settlement. A callback may call `send_guidance()` or `interrupt()` from any thread;
+  `wait()` is allowed only after settlement, when it returns the outcome immediately. `wait()`
   never blocks on delivery: when another thread is still delivering a slow callback as the
   outcome settles, `wait()` returns and the last settlement events reach `on_event` afterwards,
   on that thread. Nothing is lost and the outcome's own event log is complete, so a host that
@@ -224,7 +226,11 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    would look unchanged afterwards. The refusal names the entries (workspace-relative, each as a
    JSON string so a file name cannot add text of its own, the first five and then how many
    more), and so does the post-run `inspection_incomplete` error below. The workspace's own
-   identity is pinned here: the directory itself, not a link to one, by device and inode. Every
+   identity is pinned here: the directory itself, not a link to one, by device and inode. The
+   raw root is opened component by component without following links and its opened identity
+   checked before listing or hashing any descendant. Enumeration stops at the remaining entry
+   allowance plus one overflow sentinel before sorting; hashing counts actual opened-file reads,
+   including growth after listing, with at most one extra byte to detect overflow. Every
    walk is relative to descriptors all the way down: the workspace is opened once, and every
    other directory is opened once, relative to its
    parent's descriptor without following a link and checked to be the directory its parent's

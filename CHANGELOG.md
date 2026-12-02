@@ -931,8 +931,13 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     its descriptor bound is now `max_depth + 2`, with no claim to an atomic snapshot.
   - An adapter's early result cannot settle an admitted host handler. Admission closes before
     draining handlers; final inspection and wall-time accounting include their completion.
-    Handler callbacks are delivered after they return and direct self-wait is refused. The
-    host owns callback cancellation/deadlines; the runner cannot terminate a stuck callback.
+    Handler callbacks are delivered after they return. Direct handler self-wait and synchronous
+    event-callback waits before settlement are refused; settled-outcome reentry remains valid.
+    The host owns callback cancellation/deadlines; the runner cannot terminate a stuck callback.
+  - Final inspection checks the opened root identity before reading descendants, opens raw
+    path components without following links, bounds directory enumeration before sorting and
+    counts actual file bytes rather than a stale listed size. Overflow reads at most one extra
+    entry or byte and makes the inspection incomplete.
 
 ### Changed
 

@@ -140,7 +140,10 @@ def test_handler_event_callback_may_wait_after_handler_returns(tmp_path):
 
     def on_event(record):
         if isinstance(record.event, d.ProgressEvent):
-            observed.append(holder["run"].wait())
+            try:
+                observed.append(holder["run"].wait())
+            except d.DelegationError:
+                observed.append("not settled")
 
     run, _workspace = start(tmp_path, agent, handler, on_event=on_event)
     holder["run"] = run
@@ -148,7 +151,9 @@ def test_handler_event_callback_may_wait_after_handler_returns(tmp_path):
     outcome = run.wait()
     agent.worker.join(5)
     assert not agent.worker.is_alive()
-    assert observed == [outcome]
+    # A callback delivered by the settling thread sees the outcome; on the handler's
+    # thread before settlement it is explicitly refused instead of waiting on its producer.
+    assert observed in (["not settled"], [outcome])
     assert outcome.delta.created == ("kept.txt",)
 
 

@@ -1537,7 +1537,7 @@ def directory_identity(path: str | os.PathLike[str]) -> tuple[int, int] | None:
     return _identity(info) if stat.S_ISDIR(info.st_mode) else None
 
 
-def _file_digest(name: str, expected: os.stat_result, directory: int) -> str:
+def _file_digest(name: str, expected: os.stat_result, directory: int, budget: list[int]) -> str:
     """The digest of the regular file the walk saw as ``name`` in the open ``directory``
     (``expected``, its ``lstat``): opened there without following a link and checked to be that
     same file, so an entry swapped for a link, a FIFO or another file after it was seen is an
@@ -1547,7 +1547,10 @@ def _file_digest(name: str, expected: os.stat_result, directory: int) -> str:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or _identity(info) != _identity(expected):
             raise OSError("the entry changed while it was inspected")
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
+        while chunk := handle.read(min(1 << 20, budget[0] + 1)):
+            budget[0] -= len(chunk)
+            if budget[0] < 0:
+                return "unhashed:grew_past_budget"
             digest.update(chunk)
     return "sha256:" + digest.hexdigest()
 
@@ -1555,7 +1558,8 @@ def _file_digest(name: str, expected: os.stat_result, directory: int) -> str:
 @dataclass(frozen=True)
 class SnapshotLimits:
     """Caps on one workspace inspection: directory depth, entries listed (files and directories)
-    and bytes hashed. Past a cap the inspection stops early and says so; it never raises."""
+    and actual bytes read. One extra entry or byte may be read to detect overflow; it is never
+    hashed or retained as a complete state. Past a cap the inspection stops early and says so."""
 
     max_depth: int = 128
     max_entries: int = 200_000
@@ -1604,9 +1608,8 @@ def _state(
     executable = bool(info.st_mode & 0o111)
     if info.st_size > budget[0]:
         return FileState("file", f"unhashed:{info.st_size}:{info.st_mtime_ns}", executable)
-    budget[0] -= info.st_size
     try:
-        digest = _file_digest(entry.name, info, directory)
+        digest = _file_digest(entry.name, info, directory, budget)
     except OSError as exc:
         # Not a state the delta can compare: a file rewritten while unreadable and given back
         # its size, time and mode would look unchanged. An inspection error, like an
@@ -1615,8 +1618,26 @@ def _state(
     return FileState("file", digest, executable)
 
 
+def _open_workspace(path: str) -> int:
+    """Open the raw absolute root one component at a time, never resolving away a link."""
+    current = os.open(os.sep, _DIRECTORY_READ)
+    try:
+        for component in path.split(os.sep):
+            if component:
+                child = os.open(component, _DIRECTORY_READ, dir_fd=current)
+                os.close(current)
+                current = child
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
 def inspect_workspace(
-    workspace: str | os.PathLike[str], limits: SnapshotLimits | None = None
+    workspace: str | os.PathLike[str],
+    limits: SnapshotLimits | None = None,
+    *,
+    expected_root: tuple[int, int] | None = None,
 ) -> WorkspaceSnapshot:
     """Every path under ``workspace`` that is not a directory (relative, ``/``-separated), with
     its state, walked depth first without following symbolic links; ``.git`` and everything
@@ -1625,7 +1646,9 @@ def inspect_workspace(
     Empty directories are not tracked.
 
     The walk is relative to descriptors all the way down, and never reads through a link. The
-    workspace is opened once; every other directory is opened once, relative to its parent's
+    raw root is opened from the filesystem root by no-follow components. When supplied,
+    ``expected_root`` must match its opened device/inode before anything below it is read.
+    Every other directory is opened once, relative to its parent's
     descriptor (which stays open while anything below it is walked) without following a link,
     and checked to be the directory its parent's listing showed (device and inode); files and
     links are read through their directory's descriptor, and a file must be the one the listing
@@ -1638,14 +1661,16 @@ def inspect_workspace(
     and each directory is opened once, whatever the depth. The snapshot's ``root`` is the
     directory it listed."""
     caps = limits or SnapshotLimits()
-    root = os.path.realpath(os.fspath(workspace))
+    root = os.path.abspath(os.fspath(workspace))
     try:
-        workspace_fd = os.open(root, _DIRECTORY_READ)
+        workspace_fd = _open_workspace(root)
     except OSError as exc:
         return WorkspaceSnapshot({"": FileState("error", f"unlistable:{type(exc).__name__}")})
     walk = _Walk(caps)
     try:
         listed_root = _identity(os.fstat(workspace_fd))
+        if expected_root is not None and listed_root != expected_root:
+            return WorkspaceSnapshot({}, "the workspace identity changed", listed_root)
         walk.run(workspace_fd, listed_root)
     finally:
         os.close(workspace_fd)
@@ -1758,7 +1783,8 @@ class _Walk:
         caps = self.caps
         try:
             with os.scandir(directory) as listing:
-                entries = sorted(listing, key=lambda entry: entry.name)
+                remaining = max(caps.max_entries - self.entries, 0)
+                entries = sorted(islice(listing, remaining + 1), key=lambda entry: entry.name)
         except OSError as exc:
             self.record(prefix, FileState("error", f"unlistable:{type(exc).__name__}"))
             return []
@@ -2429,7 +2455,7 @@ class DelegationRun:
         # The workspace's identity is pinned here (the directory, not a link to one: device and
         # inode) and must still hold before and after the post-run walk (:meth:`_inspect`).
         self._root_identity = directory_identity(policy.root)
-        before = inspect_workspace(policy.root, snapshot_limits)
+        before = inspect_workspace(policy.root, snapshot_limits, expected_root=self._root_identity)
         if (
             self._root_identity is None
             or before.root != self._root_identity
@@ -2598,7 +2624,9 @@ class DelegationRun:
         """Hand the recorded events to the host's ``on_event``, in their order, outside every
         lock of this run. One thread delivers at a time; another that finds it busy leaves its
         records to it. The thread settling the outcome delivers only after settlement, so a
-        callback on it may call :meth:`wait` (which would otherwise wait for itself). Nobody
+        callback on it may call :meth:`wait` (which would otherwise wait for itself). A callback
+        before settlement cannot wait for this run: it may be on the adapter's own call stack,
+        so :meth:`wait` refuses instead of blocking its producer. Nobody
         waits for delivery: while another thread is still in a slow callback, :meth:`wait`
         returns and that thread delivers the last settlement events afterwards. Nothing is lost,
         and the outcome's own event log is complete: a host that needs every event reads
@@ -3025,7 +3053,8 @@ class DelegationRun:
         """Wait for the session, enforcing the wall-clock, token, cost and action budgets; then
         compute the delta from the workspace, check it against the policy, and return the
         outcome. Safe to call from several threads (one computes the outcome, the others get
-        it) and from the host's ``on_event``: the events recorded while the outcome settles
+        it). From the host's ``on_event`` it returns an already settled outcome; before settlement
+        it raises :class:`DelegationError` to avoid waiting on the event's producer. Events while it settles
         reach ``on_event`` only after settlement (:meth:`_deliver`). It never waits for
         delivery, so when another thread is still delivering a slow callback, the last
         settlement events may reach ``on_event`` after this returns; the outcome's ``events``
@@ -3042,7 +3071,8 @@ class DelegationRun:
         must return before final inspection; their completion counts as work, even after an
         adapter's terminal event. The host owns their cancellation/deadlines: this runner cannot
         terminate arbitrary Python callbacks, and settlement waits if one does not return.
-        A handler cannot wait for its own delegation; its event callbacks run after it returns.
+        A handler cannot wait for its own delegation. Its event callbacks run after it returns,
+        but still cannot wait before the outcome has settled.
         A session that stopped
         when the runner asked keeps ``interrupted`` (``budget_exhausted``), and names the limit
         in ``over_budget`` too. Either way what was consumed is reported, and the workspace is
@@ -3051,6 +3081,8 @@ class DelegationRun:
         with self._lock:
             if me in self._handler_threads:
                 raise DelegationError("a host capability cannot wait for its own delegation")
+            if self._delivering == me and self._outcome is None:
+                raise DelegationError("an event callback cannot wait before delegation settlement")
         with self._waiting:
             if self._outcome is None:
                 with self._lock:
@@ -3214,7 +3246,7 @@ class DelegationRun:
         if directory_identity(root) != self._root_identity:
             return WorkspaceDelta(), "", True
         try:
-            after = inspect_workspace(root, self._limits)
+            after = inspect_workspace(root, self._limits, expected_root=self._root_identity)
         except Exception as exc:  # noqa: BLE001 - the outcome is still returned
             return WorkspaceDelta(), f"the inspection failed ({_exception_name(exc)})", False
         if after.root != self._root_identity or directory_identity(root) != self._root_identity:
