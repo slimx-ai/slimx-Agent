@@ -301,6 +301,13 @@ class CodexSession:
         self._interrupting = threading.Event()
         self._commands: queue.Queue[tuple[str, str]] = queue.Queue()
         self._lock = threading.Lock()
+        self._state_changed = threading.Condition()
+        self._finishing = False
+        self._guidance: dict[str, tuple[str, bool]] = {}
+        self._guidance_emitters = 0
+        self._close_lock = threading.Lock()
+        self._closer: threading.Thread | None = None
+        self._unfinished: set[str] = set()
         self._items: dict[str, dict[str, Any]] = {}
         self._reported: set[str] = set()
         self._calls: set[str] = set()
@@ -336,9 +343,14 @@ class CodexSession:
         return self._result
 
     def send_guidance(self, text: str) -> None:
-        if self._done.is_set() or self._closing.is_set():
-            raise d.GuidanceRefused("the Codex session has ended")
-        self._commands.put(("guidance", text))
+        with self._state_changed:
+            if self._finishing or self._done.is_set() or self._closing.is_set():
+                raise d.GuidanceRefused("the Codex session has ended")
+            if len(self._guidance) >= MAX_ITEMS:
+                raise d.GuidanceRefused("too much Codex guidance is awaiting acknowledgement")
+            ident = uuid.uuid4().hex
+            self._guidance[ident] = (text, False)
+            self._commands.put(("guidance", ident))
 
     def interrupt(self) -> None:
         self._interrupting.set()
@@ -346,38 +358,96 @@ class CodexSession:
 
     def close(self) -> None:
         self._closing.set()
-        self._commands.put(("close", ""))
+        with self._state_changed:
+            if self._closer is not None:
+                return
+            self._closer = threading.Thread(
+                target=self._shutdown, name="slimx-codex-shutdown", daemon=True
+            )
+            closer = self._closer
+        # Never put shutdown behind a request that needs the SDK reader to answer it.
+        closer.start()
+
+    def _close_sdk(self) -> None:
+        with self._close_lock:
+            if self._client is not None:
+                self._client.close()
+
+    def _shutdown(self) -> None:
+        try:
+            self._close_sdk()
+        except Exception as exc:  # noqa: BLE001 - shutdown failure becomes bounded evidence
+            self._emit(d.ProgressEvent(f"Codex close failed ({type(exc).__name__})"))
+
+    def _guidance_result(self, ident: str, delivered: bool, reason: str) -> None:
+        with self._state_changed:
+            pending = self._guidance.pop(ident, None)
+            if pending is None:
+                return  # terminal settlement already accounted for this request
+            self._guidance_emitters += 1
+        try:
+            self._emit(d.GuidanceEvent(pending[0], delivered, reason))
+        finally:
+            with self._state_changed:
+                self._guidance_emitters -= 1
+                self._state_changed.notify_all()
+
+    def _finish_guidance(self) -> None:
+        with self._state_changed:
+            self._finishing = True  # admission and terminal settlement share this lock
+            pending = tuple(self._guidance.items())
+        for ident, (_, submitted) in pending:
+            reason = (
+                "Codex ended before guidance acknowledgement; delivery is unknown"
+                if submitted
+                else "Codex ended before taking queued guidance"
+            )
+            self._guidance_result(ident, False, reason)
+        with self._state_changed:
+            # Callbacks run outside the state lock. No SDK RPC is awaited here, only event
+            # publication already in progress, so every accepted guidance is in the result.
+            self._state_changed.wait_for(lambda: self._guidance_emitters == 0)
 
     def _control(self) -> None:
-        while not self._done.is_set():
-            try:
-                kind, text = self._commands.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            client = self._client
-            if client is None:
+        try:
+            while not self._done.is_set():
+                try:
+                    kind, ident = self._commands.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                client = self._client
                 if kind == "guidance":
-                    self._emit(d.GuidanceEvent(text, False, "Codex has not started"))
-                continue
-            try:
-                if kind == "close":
-                    client.close()
-                elif not self._ready.is_set():
+                    with self._state_changed:
+                        pending = self._guidance.get(ident)
+                        if pending is None or self._finishing:
+                            continue
+                        text = pending[0]
+                        ready = client is not None and self._ready.is_set()
+                        if ready:
+                            self._guidance[ident] = (text, True)
+                    if not ready:
+                        self._guidance_result(ident, False, "Codex has not started its turn")
+                        continue
+                elif client is None or not self._ready.is_set():
+                    continue
+                assert client is not None
+                try:
+                    if kind == "interrupt":
+                        client.turn_interrupt(self._thread_id, self._turn_id)
+                    else:
+                        client.turn_steer(self._thread_id, self._turn_id, text)
+                        self._guidance_result(ident, True, "Codex acknowledged guidance")
+                except Exception as exc:  # noqa: BLE001 - SDK failure becomes bounded evidence
                     if kind == "guidance":
-                        self._emit(d.GuidanceEvent(text, False, "Codex has not started its turn"))
-                elif kind == "interrupt":
-                    client.turn_interrupt(self._thread_id, self._turn_id)
-                else:
-                    client.turn_steer(self._thread_id, self._turn_id, text)
-            except Exception as exc:  # noqa: BLE001 - SDK failure becomes bounded evidence
-                if kind == "guidance":
-                    self._emit(
-                        d.GuidanceEvent(
-                            text, False, f"Codex did not take the guidance ({type(exc).__name__})"
+                        self._guidance_result(
+                            ident,
+                            False,
+                            f"Codex did not acknowledge guidance ({type(exc).__name__})",
                         )
-                    )
-                else:
-                    self._emit(d.ProgressEvent(f"Codex {kind} failed ({type(exc).__name__})"))
+                    else:
+                        self._emit(d.ProgressEvent(f"Codex {kind} failed ({type(exc).__name__})"))
+        finally:
+            self._finish_guidance()
 
     def _approval(self, method: str, params: Any) -> Any:
         data = d._json_object(params)
@@ -388,6 +458,7 @@ class CodexSession:
             data.get("threadId") != self._thread_id
             or data.get("turnId") != self._turn_id
             or self._closing.is_set()
+            or self._finishing
         ):
             raise d.DelegationError("Codex requested an action outside the active delegation")
         if method == "item/tool/call":
@@ -473,6 +544,8 @@ class CodexSession:
                 )
             )
             self._reported.add(ident)
+            with self._lock:
+                self._unfinished.discard(ident)
         else:
             reply = d.CapabilityResult(decision.reason or "the host refused this capability", True)
         return {
@@ -485,13 +558,14 @@ class CodexSession:
         if data.get("threadId") != self._thread_id:
             raise d.DelegationError("Codex emitted evidence from another thread")
         method = notification.method
-        if method == "turn/completed":
+        if method in ("turn/started", "turn/completed"):
             turn = d._json_object(data.get("turn", {}))
             if turn.get("id") != self._turn_id:
-                raise d.DelegationError("Codex completed another turn")
+                raise d.DelegationError("Codex emitted a lifecycle event for another turn")
+            completed = method == "turn/completed"
             for item in turn.get("items", []):
-                self._item(item, completed=True)
-            return turn
+                self._item(item, completed=completed)
+            return turn if completed else None
         if data.get("turnId") != self._turn_id:
             raise d.DelegationError("Codex emitted evidence from another turn")
         if method in ("item/started", "item/completed"):
@@ -544,7 +618,20 @@ class CodexSession:
             if ident not in self._items and len(self._items) >= MAX_ITEMS:
                 raise d.DelegationError("Codex item evidence exceeds its bound")
             self._items[ident] = item if kind == "fileChange" else {}
-        if not completed or ident in self._reported or ident in self._calls:
+            if completed:
+                self._unfinished.discard(ident)
+            elif (
+                kind
+                not in ("agentMessage", "userMessage", "reasoning", "plan", "contextCompaction")
+                and ident not in self._reported
+            ):
+                self._unfinished.add(ident)
+        if not completed:
+            if ident in self._unfinished:
+                summary = item.get("command") if kind == "commandExecution" else kind
+                self._emit(d.ProgressEvent(f"Codex started {kind}: {summary or kind}"))
+            return
+        if ident in self._reported or ident in self._calls:
             return
         self._reported.add(ident)
         if kind == "agentMessage":
@@ -587,6 +674,19 @@ class CodexSession:
                 ident in self._allowed,
             )
         )
+
+    def _finish_items(self) -> None:
+        with self._lock:
+            unfinished = len(self._unfinished)
+            self._unfinished.clear()
+        if unfinished:
+            self._observation = d.OBSERVATION_FINAL_ONLY
+            self._emit(
+                d.ProgressEvent(
+                    f"Codex reported {unfinished} started action(s) without completion evidence; "
+                    "action consumption is unknown"
+                )
+            )
 
     def _thread_params(self) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -643,8 +743,10 @@ class CodexSession:
                     result = self._drive(self._client)
                 finally:
                     self._ready.set()
-                    self._client.close()
+                    self._close_sdk()
         except Exception as exc:  # noqa: BLE001 - SDK failure becomes bounded evidence
+            self._finish_guidance()
+            self._finish_items()
             self._observation = d.OBSERVATION_FINAL_ONLY
             error = d.DelegateError(
                 "codex_session_error", f"Codex session failed ({type(exc).__name__})"
@@ -656,6 +758,8 @@ class CodexSession:
                 summary=self._summary or error.message,
                 usage=d.lower_bound(self._usage),
             )
+        self._finish_guidance()
+        self._finish_items()
         result = replace(
             result,
             session=self._thread_id or None,
@@ -753,6 +857,8 @@ class CodexSession:
             turn = self._notice(client.next_turn_notification(self._turn_id))
             if turn is not None:
                 break
+        self._finish_guidance()
+        self._finish_items()
         status = turn.get("status")
         structured = None
         if status == "completed":

@@ -748,17 +748,23 @@ Capabilities and evidence:
   `decide` and the runner's one-use `invoke` admission before the host handler runs. A repeated
   call ID is refused. No MCP bridge or second provider path is introduced in the host.
 - Command, file-change and other action items produce bounded contract events, including command
-  exit codes. Unknown action items/events and broken transport downgrade observation to
-  `final_only`. Final text, structured JSON (checked against the requested schema), usage, model,
+  exit codes. Unknown action items/events, started actions without completion evidence, and broken
+  transport downgrade observation to `final_only`; action consumption then remains unknown.
+  Started action summaries remain in the progress evidence. Final text, structured JSON (checked against the requested schema), usage, model,
   thread identity and runner-computed workspace delta remain inspectable through the normal
   result and event records. At most 4,096 observed item identities and 4,096 host-call identities are tracked; oversized
   evidence fails the session. The official SDK's raw frames and queues have their own buffering;
   the bounded exported contract is not a process memory limit.
 - Guidance uses `turn/steer`; interruption uses `turn/interrupt`, and close uses SDK shutdown.
   A control thread prevents a synchronous SDK approval callback from waiting for the same SDK
-  reader to answer its own RPC. Guidance accepted into that queue can later produce an explicit
-  undelivered event if the turn is not ready or the RPC fails. Cancellation before generation
-  does not start a turn. Already admitted host handlers still drain under the runner's contract.
+  reader to answer its own RPC. A separate shutdown thread reaches SDK `close()` even while
+  steering/interruption is waiting for an RPC response. Guidance admission closes atomically
+  with terminal settlement: every accepted request gets acknowledgement or explicit refusal
+  evidence before the result settles. An already submitted request without acknowledgement has
+  **unknown delivery**, stated in its refusal reason. At most 4,096 guidance requests can await
+  acknowledgement. Cancellation before generation does not start a turn. SDK close does not
+  terminate trusted host callbacks; the host owns asker/handler deadlines, and already admitted
+  host handlers still drain under the runner's contract.
 - Resume uses an opaque token referring to a bounded private record, not a raw thread ID. The
   record binds the thread to the workspace path, device/inode, host workspace identity, mandate,
   offered capability schemas/levels and selected Codex home. Changed scope refuses resume. The

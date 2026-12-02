@@ -10,6 +10,8 @@ import pytest
 
 pytest.importorskip("openai_codex")
 
+from openai_codex.client import CodexClient
+from openai_codex.errors import TransportClosedError
 from openai_codex.generated.notification_registry import NOTIFICATION_MODELS
 from openai_codex.generated.v2_all import (
     GetAccountResponse,
@@ -102,6 +104,9 @@ class FakeClient:
 
         def play():
             try:
+                self.emit(
+                    "turn/started", {"turn": {"id": "turn-1", "status": "inProgress", "items": []}}
+                )
                 for step in self.script:
                     step(self)
                 self.emit(
@@ -794,7 +799,7 @@ def test_control_errors_are_evidence_not_unhandled_threads(setup):
             emitted.set()
 
     session._emit = emit
-    session._commands.put(("guidance", "before client"))
+    session.send_guidance("before client")
     session._commands.put(("interrupt", ""))
     session._controller.start()
     # First two requests run before a client exists, acknowledged by an explicit false event.
@@ -812,8 +817,9 @@ def test_control_errors_are_evidence_not_unhandled_threads(setup):
 
     session._client = Broken()
     session._ready.set()
-    for kind in ("guidance", "interrupt", "close"):
-        session._commands.put((kind, "message"))
+    session.send_guidance("message")
+    session.interrupt()
+    session.close()
     assert emitted.wait(1)
     session._controller.join(1)
     assert sum(isinstance(event, d.GuidanceEvent) for event in events) == 2
@@ -974,3 +980,331 @@ def test_approval_callback_guidance_does_not_wait_on_sdk_reader(setup):
     assert outcome.result.status == d.COMPLETED and steered.is_set(), getattr(
         setup[3][0], "error", outcome.result
     )
+
+
+class MemorySdkTransport:
+    """Use actual SDK requests, parser and reader/router; replace only process I/O.
+
+    No Popen, CLI, authentication or network. Startup events intentionally precede the
+    turn/start response, exercising the real SDK's pending-turn buffering.
+    """
+
+    def __init__(self, config, handler, *, complete=True):
+        self.client = CodexClient(config, approval_handler=handler)
+        self.messages = queue.Queue()
+        self.writes = []
+        self.rpc_waiting = threading.Event()
+        self.terminated = threading.Event()
+        fake = FakeClient(config, handler)
+        transport = self
+
+        class Process:
+            stdin = None
+
+            def terminate(self):
+                transport.terminated.set()
+                transport.messages.put(TransportClosedError("memory transport EOF"))
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.terminate()
+
+        def start():
+            self.client._proc = Process()
+            self.client._reader_thread = threading.Thread(
+                target=self.client._reader_loop, daemon=True
+            )
+            self.client._reader_thread.start()
+
+        def read():
+            message = self.messages.get(timeout=3)
+            if isinstance(message, Exception):
+                raise message
+            return message
+
+        def write(message):
+            self.writes.append(message)
+            method = message["method"]
+            if method == "initialized":
+                return
+            if method in ("turn/steer", "turn/interrupt"):
+                self.rpc_waiting.set()
+                return  # deliberately unanswered until real SDK close produces transport EOF
+            if method == "initialize":
+                result = c._wire(fake.initialize())
+            elif method == "account/read":
+                result = c._wire(fake.account_read())
+            elif method == "thread/start":
+                result = c._wire(fake.thread_start(message["params"]))
+            elif method == "turn/start":
+                self.messages.put(
+                    {
+                        "method": "turn/started",
+                        "params": {
+                            "threadId": "thread-1",
+                            "turn": {"id": "turn-1", "status": "inProgress", "items": []},
+                        },
+                    }
+                )
+                result = {"turn": {"id": "turn-1", "status": "inProgress", "items": []}}
+            else:
+                raise AssertionError(method)
+            self.messages.put({"id": message["id"], "result": result})
+            if method == "turn/start":
+                self.messages.put(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thread-1",
+                            "turnId": "turn-1",
+                            "completedAtMs": 1,
+                            "item": {"id": "answer-1", "type": "agentMessage", "text": "partial"},
+                        },
+                    }
+                )
+                self.messages.put(
+                    {
+                        "method": "item/agentMessage/delta",
+                        "params": {
+                            "threadId": "thread-1",
+                            "turnId": "turn-1",
+                            "itemId": "progress-1",
+                            "delta": "ready",
+                        },
+                    }
+                )
+                if complete:
+                    self.messages.put(
+                        {
+                            "method": "turn/completed",
+                            "params": {
+                                "threadId": "thread-1",
+                                "turn": {"id": "turn-1", "status": "completed", "items": []},
+                            },
+                        }
+                    )
+
+        self.client.start = start
+        self.client._read_message = read
+        self.client._write_message = write
+
+
+def test_real_sdk_buffered_turn_started_and_complete_sequence(setup):
+    transports = []
+    agent = setup[-1]()
+
+    def factory(config, handler):
+        transport = MemorySdkTransport(config, handler)
+        transports.append(transport)
+        return transport.client
+
+    agent._factory = factory
+    outcome = run(setup, agent)
+    assert outcome.result.status == d.COMPLETED and outcome.result.summary == "partial"
+    assert transports[0].terminated.is_set()
+    assert [message["method"] for message in transports[0].writes] == [
+        "initialize",
+        "initialized",
+        "account/read",
+        "thread/start",
+        "turn/start",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["guidance", "interrupt"])
+def test_close_cancels_unanswered_real_sdk_rpc_and_releases_session(setup, kind):
+    transports = []
+    ready = threading.Event()
+    agent = setup[-1]()
+
+    def factory(config, handler):
+        transport = MemorySdkTransport(config, handler, complete=False)
+        transports.append(transport)
+        return transport.client
+
+    agent._factory = factory
+
+    def event(record):
+        if isinstance(record.event, d.ProgressEvent) and record.event.text == "ready":
+            ready.set()
+
+    handle = d.start_delegation(
+        agent, d.DelegationRequest("Do", str(setup[0])), mandate(), on_event=event
+    )
+    assert ready.wait(1)
+    if kind == "guidance":
+        handle.send_guidance("Focus on tests")
+    else:
+        handle.interrupt()
+    assert transports[0].rpc_waiting.wait(1)
+    try:
+        handle.close()
+        assert transports[0].terminated.wait(1)
+        outcome = handle.wait()
+        assert outcome.result.status != d.COMPLETED and outcome.result.summary == "partial"
+        assert not outcome.result.resume_token
+        if kind == "guidance":
+            assert any(
+                isinstance(record.event, d.GuidanceEvent) and not record.event.delivered
+                for record in outcome.events
+            )
+        # Driver and actual SDK reader/request waiters have finished; the home lease is released.
+        transports[0].client._reader_thread.join(1)
+        assert not transports[0].client._reader_thread.is_alive()
+        assert run(setup, setup[-1]()).result.status == d.COMPLETED
+    finally:
+        transports[0].client._router.fail_all(TransportClosedError("test cleanup"))
+        transports[0].client.close()
+
+
+@pytest.mark.parametrize("status", ["completed", "interrupted", "failed"])
+def test_started_action_without_completion_has_unknown_consumption(setup, status):
+    def step(client):
+        client.emit(
+            "item/started",
+            {
+                "item": {
+                    "id": "running",
+                    "type": "commandExecution",
+                    "command": "long-running command",
+                    "cwd": str(setup[0]),
+                    "status": "inProgress",
+                    "commandActions": [],
+                    "processId": "123",
+                }
+            },
+        )
+
+    outcome = run(setup, setup[-1](script=[step], status=status))
+    assert outcome.result.observation == d.OBSERVATION_FINAL_ONLY
+    assert outcome.result.consumed.actions is None
+    assert any(
+        isinstance(record.event, d.ProgressEvent) and "long-running command" in record.event.text
+        for record in outcome.events
+    )
+
+
+def test_started_then_completed_action_retains_known_consumption(setup):
+    def step(client):
+        item = {
+            "id": "running",
+            "type": "commandExecution",
+            "command": "command",
+            "cwd": str(setup[0]),
+            "status": "inProgress",
+            "commandActions": [],
+            "processId": "123",
+        }
+        client.emit("item/started", {"item": item})
+        client.emit("item/completed", {"item": {**item, "status": "completed", "exitCode": 0}})
+
+    outcome = run(setup, setup[-1](script=[step]))
+    assert outcome.result.observation == d.OBSERVATION_PER_ACTION
+    assert outcome.result.consumed.actions == 1
+
+
+def test_queued_guidance_is_refused_before_terminal_settlement(setup, monkeypatch):
+    entered, finish = threading.Event(), threading.Event()
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name != "slimx-codex-control":
+            real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+
+    def step(client):
+        entered.set()
+        assert finish.wait(1)
+
+    agent = setup[-1](script=[step])
+    handle = d.start_delegation(agent, d.DelegationRequest("Do", str(setup[0])), mandate())
+    assert entered.wait(1)
+    handle.send_guidance("queued until completion")
+    finish.set()
+    outcome = handle.wait()
+    guidance = [
+        record.event for record in outcome.events if isinstance(record.event, d.GuidanceEvent)
+    ]
+    assert [event.delivered for event in guidance] == [True, False]
+    assert "queued" in guidance[-1].reason
+    refused = next(
+        record.sequence
+        for record in outcome.events
+        if isinstance(record.event, d.GuidanceEvent) and not record.event.delivered
+    )
+    terminal = next(
+        record.sequence for record in outcome.events if isinstance(record.event, d.FinishedEvent)
+    )
+    assert refused < terminal
+    assert setup[3][0].actions == []
+
+
+def test_guidance_admission_closes_before_done_and_waits_for_its_evidence(setup):
+    session, _ = bare_session(setup)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def emit(event):
+        entered.set()
+        assert release.wait(1)
+
+    session._emit = emit
+    session.send_guidance("in publication")
+    _, ident = session._commands.get_nowait()
+    publisher = threading.Thread(
+        target=session._guidance_result, args=(ident, True, "acknowledged")
+    )
+    publisher.start()
+    assert entered.wait(1)
+
+    def finish():
+        session._finish_guidance()
+        finished.set()
+
+    finisher = threading.Thread(target=finish)
+    finisher.start()
+    try:
+        assert not finished.wait(0.05)
+        assert not session._done.is_set()
+        with pytest.raises(d.GuidanceRefused):
+            session.send_guidance("too late")
+    finally:
+        release.set()
+        publisher.join(1)
+        finisher.join(1)
+    assert finished.is_set()
+
+
+@pytest.mark.parametrize("method", ["turn/started", "turn/completed"])
+@pytest.mark.parametrize("thread_id, turn_id", [("foreign", "turn-1"), ("thread-1", "foreign")])
+def test_real_sdk_turn_lifecycle_keeps_foreign_identity_refusal(setup, method, thread_id, turn_id):
+    session, _ = bare_session(setup)
+    client = CodexClient(approval_handler=session._approval)
+    notification = client._coerce_notification(
+        method,
+        {
+            "threadId": thread_id,
+            "turn": {
+                "id": turn_id,
+                "status": "inProgress" if method == "turn/started" else "completed",
+                "items": [],
+            },
+        },
+    )
+    with pytest.raises(d.DelegationError):
+        session._notice(notification)
+
+
+def test_pending_guidance_has_an_admission_bound_and_close_is_idempotent(setup, monkeypatch):
+    session, events = bare_session(setup)
+    monkeypatch.setattr(c, "MAX_ITEMS", 1)
+    session.send_guidance("accepted")
+    with pytest.raises(d.GuidanceRefused, match="too much"):
+        session.send_guidance("refused")
+    session.close()
+    session.close()
+    session._closer.join(1)
+    session._finish_guidance()
+    assert len(events) == 1 and not events[0].delivered
