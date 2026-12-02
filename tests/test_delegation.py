@@ -551,12 +551,12 @@ def test_reported_usage_over_budget_interrupts(workspace, usage, limit):
 def test_the_budget_is_capped_by_the_mandate(workspace):
     mandate = make_mandate(budgets=Budgets(max_wall_seconds=60, max_tokens=100, max_cost=0.5))
     capped = effective_budget(DelegationBudget(max_turns=3, max_wall_seconds=600), mandate)
-    assert capped == DelegationBudget(
-        max_turns=3, max_wall_seconds=60.0, max_tokens=100, max_cost=0.5
+    assert capped == DelegationBudget(  # the mandate's default max_actions (60) caps it too
+        max_turns=3, max_wall_seconds=60.0, max_tokens=100, max_cost=0.5, max_actions=60
     )
     own = effective_budget(
         DelegationBudget(max_wall_seconds=5, max_tokens=10, max_cost=0.1),
-        make_mandate(budgets=Budgets(max_wall_seconds=None)),
+        make_mandate(budgets=Budgets(max_wall_seconds=None, max_actions=None)),
     )
     assert own == DelegationBudget(max_wall_seconds=5, max_tokens=10, max_cost=0.1)
     agent = FakeExternalAgent([Finish()])
@@ -592,7 +592,9 @@ def test_the_budget_is_capped_by_the_mandate(workspace):
             DelegationBudget(max_turns=4),
             Budgets(max_wall_seconds=60, max_tokens=50, max_cost=0.0),
             None,
-            DelegationBudget(max_turns=4, max_wall_seconds=60.0, max_tokens=50, max_cost=0.0),
+            DelegationBudget(
+                max_turns=4, max_wall_seconds=60.0, max_tokens=50, max_cost=0.0, max_actions=60
+            ),
         ),
     ],
 )

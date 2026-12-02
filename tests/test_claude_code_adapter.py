@@ -8,6 +8,7 @@ fails here rather than in a live run. (``tests/test_claude_code_live.py`` is the
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, get_type_hints
 
 import pytest
@@ -43,6 +45,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
+from slimx_agent import delegation as core
 from slimx_agent.actions import EffectLevel
 from slimx_agent.adapters import claude_code
 from slimx_agent.adapters.claude_code import (
@@ -1051,16 +1054,17 @@ def test_an_interrupt_that_cannot_be_delivered_is_reported(workspace, fake_cli):
 
 
 def test_resume_passes_the_session_reference(workspace, fake_cli, tmp_path):
-    earlier = Harness(
-        fake_cli,
-        [lambda client: init_message(workspace, session="sess-earlier"), result_message],
-        state_dir=tmp_path / "s",
-    )
-    run_delegation(earlier.agent, request_for(workspace), make_mandate())
+    def earlier_session(client):
+        client.session = "sess-earlier"
+        return init_message(workspace, session="sess-earlier")
+
+    earlier = Harness(fake_cli, [earlier_session, result_message], state_dir=tmp_path / "s")
+    token = run_delegation(
+        earlier.agent, request_for(workspace), make_mandate()
+    ).result.resume_token
+    assert token is not None and token.startswith("sess-earlier:")
     harness = Harness(fake_cli, [lambda client: result_message(client)], state_dir=tmp_path / "s")
-    outcome = run_delegation(
-        harness.agent, request_for(workspace, resume="sess-earlier"), make_mandate()
-    )
+    outcome = run_delegation(harness.agent, request_for(workspace, resume=token), make_mandate())
     assert harness.client.options.resume == "sess-earlier"
     assert outcome.result.session == "sess-1"  # the result names the session that ran
     stateless = Harness(fake_cli, [])
@@ -1570,12 +1574,24 @@ def test_review_b_guidance_taken_in_is_not_reported_undelivered(workspace, fake_
 def test_review_b_remaining_processes_are_reaped_before_the_result(
     workspace, fake_cli, monkeypatch
 ):
-    reaped: list[str] = []
-    monkeypatch.setattr(claude_code, "reap_session_processes", lambda marker: reaped.append(marker))
-    harness = Harness(fake_cli, [lambda client: result_message(client)])
+    reaped: list[tuple[str, int | None]] = []
+
+    def reap(marker, launcher):
+        reaped.append((marker, launcher))
+        return 0
+
+    def started(client):
+        # The launcher records its process id before it execs the CLI; the double writes it.
+        with open(os.path.join(os.path.dirname(client.options.cli_path), "launcher.pid"), "w") as f:
+            f.write("4242\n")
+        return init_message(workspace)
+
+    monkeypatch.setattr(claude_code, "reap_session_processes", reap)
+    harness = Harness(fake_cli, [started, result_message])
     run_delegation(harness.agent, request_for(workspace), make_mandate())
     marker = harness.client.options.env[claude_code.SESSION_MARKER]
-    assert reaped == [marker] and len(marker) >= 32
+    assert reaped == [(marker, 4242)] and len(marker) >= 32
+    assert "launcher.pid" in harness.client.launcher_text
 
 
 def _live_in_session(sid: int) -> list[int]:
@@ -1593,33 +1609,139 @@ def _live_in_session(sid: int) -> list[int]:
     return found
 
 
+def _wait_for(condition, seconds: float = 5.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return bool(condition())
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def _marked(pid: int) -> bool:
+    with open(f"/proc/{pid}/environ", "rb") as handle:
+        return claude_code.SESSION_MARKER.encode() in handle.read()
+
+
+def _kill_session(sid: int) -> None:
+    for pid in _live_in_session(sid):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, 9)
+
+
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
-def test_review_b_the_reaper_kills_marked_processes_and_their_session(tmp_path):
+def test_review_d_the_reaper_kills_only_marked_descendants_of_the_launcher(tmp_path):
     marker = "m" * 32
-    env = {"PATH": "/usr/bin:/bin", claude_code.SESSION_MARKER: marker}
-    # A marked shell starts an unmarked child (env -i) in the same new session.
-    process = subprocess.Popen(
-        ["/bin/sh", "-c", "/usr/bin/env -i /bin/sleep 30 & exec /bin/sleep 31"],
-        env=env,
+    marked = {"PATH": "/usr/bin:/bin", claude_code.SESSION_MARKER: marker}
+    # The launcher (a session of its own, like setsid): a marked child, a marked orphan whose
+    # parent shell exits (it keeps the launcher's session), and an unmarked child.
+    launcher = subprocess.Popen(
+        [
+            "/bin/sh",
+            "-c",
+            "/bin/sleep 31 & (/bin/sleep 32 &) ; /usr/bin/env -i /bin/sleep 33 & exec /bin/sleep 34",
+        ],
+        env=marked,
         start_new_session=True,
     )
-    other = subprocess.Popen(["/bin/sleep", "30"], env={"PATH": "/usr/bin:/bin"})
+    # An unrelated session holding one marked process: none of it is the launcher's.
+    unrelated = subprocess.Popen(
+        [
+            "/bin/sh",
+            "-c",
+            (
+                f"/bin/sleep 35 & /usr/bin/env {claude_code.SESSION_MARKER}={marker} "
+                "/bin/sleep 36 & exec /bin/sleep 37"
+            ),
+        ],
+        env={"PATH": "/usr/bin:/bin"},
+        start_new_session=True,
+    )
     try:
-        deadline = time.monotonic() + 5
-        while len(_live_in_session(process.pid)) < 2 and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert len(_live_in_session(process.pid)) == 2
-        assert claude_code.reap_session_processes(marker) == 2
-        process.wait(timeout=5)
-        deadline = time.monotonic() + 5
-        while _live_in_session(process.pid) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert _live_in_session(process.pid) == []
-        assert other.poll() is None  # an unmarked process outside the session is left alone
-        assert claude_code.reap_session_processes("n" * 32) == 0
+        assert _wait_for(lambda: len(_live_in_session(launcher.pid)) == 4)
+        assert _wait_for(lambda: len(_live_in_session(unrelated.pid)) == 3)
+        unmarked = [pid for pid in _live_in_session(launcher.pid) if not _marked(pid)]
+        assert len(unmarked) == 1
+        assert claude_code.reap_session_processes(marker, None) == 0  # no launcher: nothing
+        assert claude_code.reap_session_processes(marker, launcher.pid) == 3
+        launcher.wait(timeout=5)
+        assert _wait_for(lambda: _live_in_session(launcher.pid) == unmarked)
+        assert len(_live_in_session(unrelated.pid)) == 3  # an unrelated session is left alone
+        assert claude_code.reap_session_processes("n" * 32, launcher.pid) == 0
     finally:
-        other.kill()
-        other.wait()
+        _kill_session(launcher.pid)
+        _kill_session(unrelated.pid)
+        for process in (launcher, unrelated):
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
+def test_review_d_the_reaper_checks_each_process_again_and_reaps_what_pid_1_adopts(
+    monkeypatch,
+):
+    marker = "p" * 32
+    child = subprocess.Popen(
+        ["/bin/sleep", "38"],
+        env={"PATH": "/usr/bin:/bin", claude_code.SESSION_MARKER: marker},
+        start_new_session=True,
+    )
+    try:
+        assert _wait_for(lambda: _alive(child.pid))
+        checked: list[int] = []
+        original = claude_code._qualifies
+
+        def qualifies(proc, pid, needle, launcher):
+            checked.append(pid)
+            return original(proc, pid, needle, launcher)
+
+        waited: list[int] = []
+        monkeypatch.setattr(claude_code, "_qualifies", qualifies)
+        monkeypatch.setattr(claude_code.os, "getpid", lambda: 1)  # the host is a container's init
+        monkeypatch.setattr(claude_code.os, "waitpid", lambda pid, flags: waited.append(pid))
+        assert claude_code.reap_session_processes(marker, child.pid) == 1
+        assert checked.count(child.pid) >= 2  # found by the scan, checked again before the kill
+        assert waited == [child.pid]
+        monkeypatch.undo()
+        assert _wait_for(lambda: child.poll() is not None)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
+def test_review_d_the_launcher_records_the_process_the_reaper_starts_from(tmp_path):
+    cli = tmp_path / "cli"
+    cli.write_text("#!/bin/sh\nexec /bin/sleep 39\n")
+    cli.chmod(0o755)
+    pidfile = tmp_path / "launcher.pid"
+    launcher = tmp_path / "launch.sh"
+    launcher.write_text(
+        claude_code.launcher_script(
+            "/usr/bin/env", str(cli), [claude_code.SESSION_MARKER], pidfile=str(pidfile)
+        )
+    )
+    launcher.chmod(0o700)
+    marker = "q" * 32
+    process = subprocess.Popen(
+        [str(launcher)], env={"PATH": "/usr/bin:/bin", claude_code.SESSION_MARKER: marker}
+    )
+    try:
+        assert _wait_for(lambda: pidfile.exists() and pidfile.read_text().strip() != "")
+        assert int(pidfile.read_text()) == process.pid  # the launcher execs into the CLI
+        assert claude_code.read_launcher_pid(str(pidfile)) == process.pid
+        assert claude_code.read_launcher_pid(str(tmp_path / "missing")) is None
+        assert claude_code.reap_session_processes(marker, process.pid) == 1
+        assert process.wait(timeout=5) == -9
+    finally:
         if process.poll() is None:
             process.kill()
             process.wait()
@@ -1770,31 +1892,33 @@ def test_review_c_a_temporary_state_directory_is_removed_when_it_cannot_be_used(
 def test_review_c_resume_is_bound_to_the_workspace_and_the_mandate(workspace, fake_cli, tmp_path):
     state = tmp_path / "state"
     first = Harness(fake_cli, [lambda c: init_message(workspace), result_message], state_dir=state)
-    assert run_delegation(first.agent, request_for(workspace), make_mandate()).result.session
+    token = run_delegation(first.agent, request_for(workspace), make_mandate()).result.resume_token
+    assert token is not None
+    unknown = "sess-2:" + token.rsplit(":", 1)[1]
     again = Harness(fake_cli, [result_message], state_dir=state)
-    outcome = run_delegation(again.agent, request_for(workspace, resume="sess-1"), make_mandate())
+    outcome = run_delegation(again.agent, request_for(workspace, resume=token), make_mandate())
     assert outcome.result.status == COMPLETED and again.client.options.resume == "sess-1"
     refused = Harness(fake_cli, [result_message], state_dir=state)
     agent = refused.agent
-    assert "no record" in _refused(agent, workspace, make_mandate(), resume="sess-2")
+    assert "no record" in _refused(agent, workspace, make_mandate(), resume=unknown)
     other_mandate = make_mandate(allowed_commands=("make",))
-    assert "another mandate" in _refused(agent, workspace, other_mandate, resume="sess-1")
+    assert "another mandate" in _refused(agent, workspace, other_mandate, resume=token)
     other = tmp_path / "other"
     other.mkdir()
     elsewhere = str(other.resolve())
-    assert "another workspace" in _refused(agent, elsewhere, make_mandate(), resume="sess-1")
+    assert "another workspace" in _refused(agent, elsewhere, make_mandate(), resume=token)
     os.rename(workspace, workspace + ".old")
-    os.mkdir(workspace)  # the same path, another directory
-    assert "another workspace" in _refused(agent, workspace, make_mandate(), resume="sess-1")
+    os.mkdir(workspace)  # the same path, another directory (here also another inode)
+    assert "another workspace" in _refused(agent, workspace, make_mandate(), resume=token)
     assert refused.clients == []  # nothing started
     for record in (state / "sessions").iterdir():
         record.write_text("{not json")
     os.rmdir(workspace)
     os.rename(workspace + ".old", workspace)
-    assert "cannot be read" in _refused(agent, workspace, make_mandate(), resume="sess-1")
+    assert "cannot be read" in _refused(agent, workspace, make_mandate(), resume=token)
     with pytest.raises(DelegationError, match="no record"):  # the adapter's own refusal
         agent.start(
-            request_for(workspace, resume="sess-2"),
+            request_for(workspace, resume=unknown),
             lambda a: ActionDecision.allow(),
             lambda e: None,
             environment={},
@@ -1875,3 +1999,162 @@ def test_review_c_scrubbing_needs_bubblewrap_on_linux(workspace, fake_cli, tmp_p
     )
     assert session.wait(10).status == COMPLETED
     assert plain.client.options.env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "0"
+
+
+# --------------------------------------------------------------------------- review fixes: D
+
+
+def test_review_d_resume_takes_the_results_token_and_the_hosts_workspace_identity(
+    workspace, fake_cli, tmp_path
+):
+    state = tmp_path / "state"
+    first = Harness(fake_cli, [lambda c: init_message(workspace), result_message], state_dir=state)
+    request = request_for(workspace, workspace_identity="sha256:snapshot-1")
+    token = run_delegation(first.agent, request, make_mandate()).result.resume_token
+    session, _, nonce = (token or "").rpartition(":")
+    assert session == "sess-1" and len(nonce) == 32
+    (record,) = (state / "sessions").iterdir()  # the nonce lives in the state directory only
+    assert json.loads(record.read_text())["nonce"] == nonce
+    assert not any(
+        nonce in path.read_text() for path in Path(workspace).rglob("*") if path.is_file()
+    )
+    again = Harness(fake_cli, [result_message], state_dir=state)
+    resumed = run_delegation(
+        again.agent,
+        request_for(workspace, resume=token, workspace_identity="sha256:snapshot-1"),
+        make_mandate(),
+    )
+    assert resumed.result.status == COMPLETED and again.client.options.resume == "sess-1"
+    assert resumed.result.resume_token == token
+    refused = Harness(fake_cli, [result_message], state_dir=state)
+    agent = refused.agent
+
+    def why(resume, identity="sha256:snapshot-1"):
+        return _refused(
+            agent, workspace, make_mandate(), resume=resume, workspace_identity=identity
+        )
+
+    assert "resume_token" in why("sess-1")  # a bare session id is not enough
+    forged = "sess-1:" + ("1" * 32 if nonce == "0" * 32 else "0" * 32)
+    assert "does not match" in why(forged)
+    assert "another workspace" in why(token, "sha256:snapshot-2")
+    assert "another workspace" in why(token, None)
+    # The adapter cannot tell a directory recreated at the same path from the original (on ext4
+    # often the same device and inode); the host's identity does.
+    shutil.rmtree(workspace)
+    os.mkdir(workspace)
+    assert "another workspace" in why(token, "sha256:snapshot-2")
+    assert refused.clients == []
+    temporary = Harness(fake_cli, [result_message])  # no state directory: nothing to resume
+    outcome = run_delegation(temporary.agent, request_for(workspace), make_mandate())
+    assert outcome.result.resume_token is None
+
+
+def test_review_d_a_session_closed_mid_turn_reports_a_lower_bound(workspace, fake_cli):
+    message = AssistantMessage(
+        content=[TextBlock(text="working")],
+        model="m",
+        message_id="msg-1",
+        usage={"input_tokens": 10, "output_tokens": 5},
+    )
+    harness = Harness(fake_cli, [lambda c: init_message(workspace), message, WAIT_INTERRUPT])
+    seen = threading.Event()
+
+    def watch(record):
+        if isinstance(record.event, UsageEvent):
+            seen.set()
+
+    remaining = core.RemainingBudget(tokens=1000)
+    run = start_delegation(
+        harness.agent, request_for(workspace), make_mandate(), on_event=watch, remaining=remaining
+    )
+    assert seen.wait(10)
+    run.close()
+    outcome = run.wait()
+    usage = outcome.result.usage
+    assert outcome.result.status == INTERRUPTED
+    assert (usage.tokens, usage.tokens_basis) == (15, core.LOWER_BOUND)
+    (partial,) = events_of(outcome, UsageEvent)
+    assert partial.usage.tokens_basis == core.LOWER_BOUND
+    after = core.remaining_after(remaining, outcome.result.consumed)
+    assert after.tokens is None and "tokens" in after.unknown  # the parent must settle it
+
+
+def test_review_d_release_never_follows_a_swapped_directory(workspace, tmp_path):
+    root = tmp_path / "state"
+    state = prepare_state(root, workspace)
+    elsewhere = tmp_path / "elsewhere"
+    victim = elsewhere / os.path.basename(state.run)
+    victim.mkdir(parents=True)
+    (victim / "keep.txt").write_text("keep")
+    shutil.rmtree(root / "runs")
+    (root / "runs").symlink_to(elsewhere)  # the delegate swaps an intermediate directory
+    claude_code.release_state(state)
+    assert (victim / "keep.txt").read_text() == "keep"
+    (root / "runs").unlink()
+    fine = prepare_state(root, workspace)
+    claude_code.release_state(fine)
+    assert not os.path.exists(fine.run) and os.path.isdir(root / "config")
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input"),
+    [
+        ("Glob", {"pattern": "{/etc,src}/*", "path": "/ws"}),
+        ("Glob", {"pattern": "src/{a,/etc/passwd}", "path": "/ws"}),
+        ("Glob", {"pattern": "{~,src}/x", "path": "/ws"}),
+        ("Glob", {"pattern": "{a,{b,/etc}}/*", "path": "/ws"}),
+        ("Glob", {"pattern": "{/etc,src}/*"}),
+        ("Grep", {"pattern": "x", "path": "/ws", "glob": "{/etc,src}/*"}),
+        ("Grep", {"pattern": "x", "glob": "{~/x,*.py}"}),
+    ],
+)
+def test_review_d_a_brace_alternative_that_is_absolute_is_refused(name, tool_input):
+    assert classify(name, tool_input, workspace="/ws").kind == OTHER
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input"),
+    [
+        ("Glob", {"pattern": "src/{a,b}.py", "path": "/ws"}),
+        ("Glob", {"pattern": "**/*.{py,txt}", "path": "/ws"}),
+        ("Grep", {"pattern": "a{1,2}", "path": "/ws", "glob": "*.{py,md}"}),
+    ],
+)
+def test_review_d_relative_brace_alternatives_still_classify(name, tool_input):
+    assert classify(name, tool_input, workspace="/ws").kind == READ
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input"),
+    [
+        ("Bash", {"command": "ls", "dangerouslyDisableSandbox": 0}),
+        ("Bash", {"command": "ls", "dangerouslyDisableSandbox": 0.0}),
+        ("Bash", {"command": "ls", "dangerouslyDisableSandbox": ""}),
+        ("Bash", {"command": "ls", "dangerouslyDisableSandbox": "false"}),
+        ("Bash", {"command": "ls", "run_in_background": 1}),
+        ("Read", {"file_path": "/ws/a", "allow_large": 1}),
+        ("Edit", {"file_path": "/ws/a", "old_string": "a", "new_string": "b", "replace_all": "1"}),
+        ("Grep", {"pattern": "x", "path": "/ws", "multiline": 1}),
+        ("Grep", {"pattern": "x", "path": "/ws", "-i": "yes"}),
+        ("Agent", {"description": "d", "prompt": "p", "run_in_background": 0}),
+    ],
+)
+def test_review_d_boolean_arguments_must_be_real_booleans(name, tool_input):
+    assert classify(name, tool_input, workspace="/ws").kind == OTHER
+
+
+def test_review_d_real_booleans_still_classify():
+    assert (
+        classify("Bash", {"command": "ls", "dangerouslyDisableSandbox": False}, workspace="/w").kind
+        == COMMAND
+    )
+    assert (
+        classify("Bash", {"command": "ls", "run_in_background": True}, workspace="/w").kind
+        == COMMAND
+    )
+    assert classify("Read", {"file_path": "/w/a", "allow_large": True}, workspace="/w").kind == READ
+    assert (
+        classify("Bash", {"command": "ls", "dangerouslyDisableSandbox": True}, workspace="/w").kind
+        == OTHER
+    )

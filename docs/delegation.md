@@ -12,16 +12,18 @@ not claim control or observation the harness does not give it. What crosses the 
 
 | Contract | Carries |
 | --- | --- |
-| `DelegationRequest` | objective, deliverables, workspace (absolute path, the delegate's working directory), `ContextReference`s, offered `HostCapability`s (name, description, schema in the engine's subset, effect level), the authority rendered from the mandate and its digest, `DelegationBudget` (turns, wall seconds, tokens, cost, actions), an optional session to resume, an optional model or agent variant, an optional output schema |
+| `DelegationRequest` | objective, deliverables, workspace (absolute path, the delegate's working directory), `ContextReference`s, offered `HostCapability`s (name, description, schema in the engine's subset, effect level), the authority rendered from the mandate and its digest, `DelegationBudget` (turns, wall seconds, tokens, cost, actions), an optional `resume` (the `resume_token` of an earlier result), an optional `workspace_identity` (the host's name for this prepared workspace; ControlRoom passes the source snapshot's digest), an optional model or agent variant, an optional output schema |
 | events | `started` (session, agent, version, model), `progress`, `action` (kind, bounded redacted summary, outcome, exit code where known), `approval_requested`, `usage`, `finished` (text, structured output), `failed` (typed error), `interrupted`; and the runner's own `decision`, `guidance`, `budget_exhausted` records |
-| `DelegationResult` | status (`completed`, `failed`, `interrupted`), summary, session reference, usage, counts of observed actions by kind, `control`, `observation`, what the host refused, violations, typed error, structured output, what it consumed (`Consumption`) |
+| `DelegationResult` | status (`completed`, `failed`, `interrupted`), summary, session reference, `resume_token` (what a later request passes as `resume`; the host keeps it with the workspace it belongs to), usage, counts of observed actions by kind, `control`, `observation`, what the host refused, violations, typed error, structured output, what it consumed (`Consumption`) |
 
 Action kinds: `read`, `file_change`, `command`, `web`, `tool_call` (an offered host capability),
 `subagent`, `internal` (the harness's own bookkeeping: its task list, the output of its own
 background command) and `other` (anything an adapter cannot classify).
 
-Usage is `tokens` and `cost`, each marked `reported`, `estimated` or `unknown`. An unknown figure
-is `None` and stays `None`: the runner never invents one.
+Usage is `tokens` and `cost`, each marked `reported`, `estimated`, `lower_bound` or `unknown`. An
+unknown figure is `None` and stays `None`: the runner never invents one. A `lower_bound` is what
+was counted before a session ended without a final figure (closed mid-turn, or given up as
+`did_not_stop`): the cut-off turn's usage is missing, so the real figure is at least this.
 
 ## The adapter seam
 
@@ -62,6 +64,12 @@ port, and a numeric last label only as a canonical dotted-quad IPv4 address that
 exactly. Anything else (`https://evil.example\@docs.python.org/`, `http://2130706433/`,
 `HTTPS://…`, `//host`, `file:`, `data:`) has no destination and is refused.
 
+The rule judges the URL a call names, and only that one. Where a fetch goes after a redirect is
+the harness's: Claude Code (2.1.332) follows a redirect itself only when the new host is the
+same apart from a leading `www.`, and hands any other redirect back to the model, whose next
+fetch is a new call that passes the hook and this rule again. A same-host redirect to another
+path or port is not judged by the host.
+
 A command the scope allows is not thereby safe: an allowed prefix such as `pytest` runs code from
 the workspace, and an allowed `git` can write outside it (`git diff --output=/elsewhere`). The
 allowed-command list says which programs may start, not what they do; the delta check and the
@@ -93,9 +101,10 @@ environment bound the rest.
    against the capability's schema again;
 5. enforces `max_wall_seconds` itself and interrupts once a reported `max_tokens` or `max_cost`
    is passed (an agent that cannot be interrupted is closed; one that does not stop within the
-   grace period is closed, then given up as `did_not_stop`); `max_actions` refuses further
-   actions where the agent asks before each one, and otherwise interrupts once more actions are
-   observed (actions in flight may overshoot, and are reported);
+   grace period is closed, then given up as `did_not_stop`, and the usage it had reported
+   becomes a `lower_bound`); `max_actions` refuses further actions where the agent asks before
+   each one, and otherwise interrupts once more actions are observed (actions in flight may
+   overshoot, and are reported);
 6. computes the delta from the directory (created, modified, deleted, with digests), never from
    the harness's report, and checks every change again: a non-canonical path, something that is
    neither a file nor a symbolic link, an entry it could not inspect (a file that vanished while
@@ -106,11 +115,11 @@ environment bound the rest.
    `failed` (`inspection_incomplete`, "the workspace could not be fully inspected"), and the
    delta and violations cover what was inspected (an incomplete inspection reports no deletions,
    since a path it did not reach cannot be told from a deleted one);
-7. checks the final usage against `max_tokens` and `max_cost`: a figure over its limit is
-   recorded (`over_budget`, a `budget_exhausted` event naming whether it was reported or
-   estimated), and a session that otherwise completed is `failed` (`over_budget`). For a harness
-   that reports cost only at the end (Claude Code), the cost budget is checked after the fact
-   here; the harness's own `max_budget_usd` is the mid-run stop, and it is an estimate;
+7. checks the final usage against `max_tokens` and `max_cost`: a figure over its limit (a lower
+   bound over it included) is recorded (`over_budget`, a `budget_exhausted` event, the error
+   naming its basis), and a session that otherwise completed is `failed` (`over_budget`). For a
+   harness that reports cost only at the end (Claude Code), the cost budget is checked after the
+   fact here; the harness's own `max_budget_usd` is the mid-run stop, and it is an estimate;
 8. completes the result from its own records and lowers each label: `control` never above the
    agent's static ceiling, and `per_action` only when every observed action matches a decision
    the runner made (an adapter's own claim is not proof); `observation` never above the agent's
@@ -134,16 +143,23 @@ remaining = remaining_after(remaining, outcome.result.consumed)
 
 - `RemainingBudget(tokens, cost, wall_seconds, actions, unknown)`: `None` means the parent sets
   no limit on that figure; a figure in `unknown` is limited but its remainder cannot be told.
-  Whether a delegate's own actions count against the parent's `actions` is the parent's choice.
+- **Actions.** Each tool call the delegate makes (its bookkeeping included) is one action, in
+  the same unit as the engine's own: the mandate's `max_actions` (default 60) and the parent's
+  remaining `actions` both cap `DelegationBudget.max_actions`. While the session runs, an agent
+  that asks before each action has its allowed actions counted (one past the cap is refused,
+  `action_budget`); for any other agent the observed actions are counted (past the cap it is
+  interrupted). The result's `consumed.actions`, the actions observed, is what the parent
+  subtracts.
 - `effective_budget` never gives the delegate more than the mandate allows or the parent has
   left, and refuses (`DelegationError`) when a remaining figure is unknown or used up: an
   unknown remainder cannot bound anything.
 - `DelegationResult.consumed` (`Consumption`) is in the same units: `usage` (tokens and cost, each
-  `reported`, `estimated` or `unknown`), `wall_seconds` measured by the runner, and `actions`
-  observed (`None` when the agent does not observe each action).
+  `reported`, `estimated`, `lower_bound` or `unknown`), `wall_seconds` measured by the runner,
+  and `actions` observed (`None` when the agent does not observe each action).
 - `remaining_after` subtracts it, never below zero (an estimated cost is subtracted as it
-  stands). A limited figure whose consumption is unknown becomes **unknown**, not untouched, so
-  the next delegation against it is refused until the parent settles it.
+  stands). A limited figure whose consumption is unknown, or only a lower bound, becomes
+  **unknown**, not untouched or under-charged, so the next delegation against it is refused
+  until the parent settles it (the lower bound stays in the result for display).
 
 ## Claude Code (`slimx_agent.adapters.claude_code`, extra `claude`)
 
@@ -164,7 +180,7 @@ each executed call (outcome; an exit code only when the harness reported one).
 | Claude Code tool | Contract action |
 | --- | --- |
 | `Read`, `NotebookRead`, `LS` | `read` of its path (absolute, or refused) |
-| `Glob`, `Grep` | `read` of its base `path`; a `Glob` pattern is joined to the base and checked too. Without a `path` the call is asked about, and runs, with `path` set to the workspace (changed input). A pattern, or a `Grep` `glob` filter, holding `..` (also inside braces) is refused |
+| `Glob`, `Grep` | `read` of its base `path`; a `Glob` pattern is joined to the base and checked too. Without a `path` the call is asked about, and runs, with `path` set to the workspace (changed input). A pattern, or a `Grep` `glob` filter, holding `..` (also inside braces) or a brace alternative that is absolute or starts with `~` (`{/etc,src}/*`) is refused |
 | `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `file_change` of its path (absolute, or refused) |
 | `Bash` (background or not, any timeout) | `command` with its command line; `dangerouslyDisableSandbox: true` is refused |
 | `WebFetch` / `WebSearch` | `web` to `url_destination(url)` (none: refused) / to `web_search` |
@@ -179,13 +195,20 @@ the call, because a newer argument may widen what the tool does (several tools g
 run on an attached remote machine). The sets for `Read`, `Write`, `Edit`, `NotebookEdit`, `Bash`,
 `Glob`, `Grep`, `WebFetch`, `WebSearch`, `Agent`, `TaskStop`, `TaskUpdate`, `TodoWrite` and
 `ToolSearch` were read from the input schemas in the bundled Claude Code 2.1.332; the others follow
-their documented shapes, and a mismatch refuses rather than allows.
+their documented shapes, and a mismatch refuses rather than allows. A boolean argument
+(`dangerouslyDisableSandbox`, `run_in_background`, `allow_large`, `replace_all`, `multiline`, ...)
+must be exactly `true` or `false`: `0`, `""` or `"false"` are refused, since Python reads
+`0 == False` while the harness may read them otherwise. So a newer Claude Code's new tools and
+new arguments are refused; what cannot be detected is a changed meaning of an argument these
+sets already accept.
 
 The adapter requires Claude Code 2.1.248 or later (`MINIMUM_CLI_VERSION`, the first version that
-honours `verbatim_prompts`): the bundled CLI's recorded version is checked before anything starts,
-and every CLI's reported version is checked when its session starts; below it the session ends at
-once as `start_failed`. An older custom CLI may already have expanded an `@path` in the first
-prompt by then; the prompt is the host's own text.
+honours `verbatim_prompts`). The bundled CLI's recorded version is checked before anything starts,
+so with it an `@path` in the objective or in guidance is never expanded. A custom `cli_path`
+without a recorded version (`claude.version` beside it) is checked only when its session reports
+its version, after the first prompt was sent: if it is older, the session ends at once as
+`start_failed`, but that CLI may already have expanded an `@path` in the first prompt (the
+host's own objective text).
 
 **What it cannot see or stop.** A file a `Bash` command writes is seen only as that command line;
 the runner's delta check judges it afterwards. The adapter itself confines no command: with the
@@ -216,7 +239,8 @@ mandate must authorize its destination. The adapter sets:
   `~/.claude.json` and session state never land in the delegated source and the operator's own
   Claude configuration and stored logins are never read;
 - `setting_sources=[]` (no user, project or local settings, `CLAUDE.md` or skills),
-  `strict_mcp_config`, `verbatim_prompts` (an `@path` in the objective is never expanded);
+  `strict_mcp_config`, `verbatim_prompts` (Claude Code 2.1.248 or later does not expand an
+  `@path` in the objective or in guidance; see the version check above for an older custom CLI);
 - `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
   `DISABLE_AUTOUPDATER=1`;
 - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` (default; `scrub_tool_credentials=False` turns it off).
@@ -253,15 +277,22 @@ exact copy of the authorized source and nothing else of the host's filesystem, n
 to the model endpoint (and the host's MCP endpoint, if any), CPU, memory and time limits, and no
 managed Claude Code policy it did not choose.
 
-**After the session.** The launcher starts the CLI in a new session (`setsid`) with a random
-`SLIMX_DELEGATION_SESSION` marker in its environment, which what it spawns inherits. Before the
-adapter hands back its result, and so before the runner's final inspection, it kills every
-process of this user that carries the marker or belongs to a session such a process belongs to
-(never the caller's own session), then waits for them to go (Linux: it reads `/proc`). What can
-remain: a process that both cleared its environment and left the session, a process of another
-user, and anything on a system without `/proc`. Commands the scrub's bubblewrap starts are in a
-session of their own; they are found by the marker unless the sandbox drops it, and
-`--die-with-parent` ends them with the CLI (a live run shows which). Guidance is tracked by
+**After the session.** The launcher records its process id, then `exec`s the CLI (so that id is
+the CLI's) in a new session (`setsid`) with a random `SLIMX_DELEGATION_SESSION` marker in its
+environment, which what it spawns inherits. The adapter reads the id when the session starts,
+before any tool of the delegate has run. Before it hands back its result, and so before the
+runner's final inspection, it kills each process of this user that carries the marker itself
+**and** descends from that launcher process (its parents lead to it, or it is still in the
+session the launcher leads, as an orphan of an exited shell is), checking each one again just
+before the signal; where Python has pidfds (`os.pidfd_open`) the process is pinned first, so a
+reused pid is never signalled, and elsewhere a reuse between that check and the signal remains
+possible. When the host process is PID 1 (a container's init) it also reaps the processes it
+killed and adopted. With the same uid a delegate can copy the marker into an unrelated process,
+which is why descent is required too; and it can clear the marker or leave the launcher's
+session after its parents exit, which escapes the reaping, as does a process of another user or
+anything on a system without `/proc`. Commands the scrub's bubblewrap starts are in a session of
+their own but still descend from the CLI while it runs, and `--die-with-parent` ends them with
+the CLI (a live run shows which applies; the example's `--probe` reports it). Guidance is tracked by
 message id: a turn's result must name the guidance (`user_message_uuids`) to count it as taken
 in; a result that names nothing proves nothing, and guidance still outstanding when the session
 ends is reported undelivered.
@@ -271,13 +302,22 @@ the session ends and the agent offers no resume. With `state_dir=` (this user's 
 never a symbolic link, outside every workspace) they are kept in its `config`, and:
 
 - one session at a time uses it (a lock; a second session fails to start with "in use");
-- each session gets a fresh `home` and `tmp` in a directory of its own, removed when it ends, and
-  a launcher written exclusively (`O_EXCL | O_NOFOLLOW`) under a random name there, so no session
-  starts from a home, a temporary directory or a launcher an earlier one could have changed;
-- each session is recorded with its workspace (path, device and inode) and the mandate's digest,
-  and `resume=<session id>` continues only a recorded session, in the same workspace (a directory
-  recreated at the same path is another one), under the same mandate; it continues that
-  conversation, not its files.
+- each session gets a fresh `home` and `tmp` in a directory of its own, removed when it ends
+  (relative to directory descriptors opened without following a link, so a directory swapped
+  for a link on the way is never followed), and a launcher written exclusively
+  (`O_EXCL | O_NOFOLLOW`) under a random name there, so no session starts from a home, a
+  temporary directory or a launcher an earlier one could have changed;
+- each session is recorded in the state directory (never the workspace) with a random nonce
+  minted when it first started, the request's `workspace_identity`, the mandate's digest, and the
+  workspace's path, device and inode. Its result carries `resume_token` (`<session>:<nonce>`),
+  and `resume=` takes only that token: the nonce must match, the request must name the same
+  `workspace_identity` (or none, if the first did not), under the same mandate, and the path,
+  device and inode must still match. Those last three are only a sanity check: a directory
+  removed and recreated at the same path often gets the same device and inode (ext4 does), so
+  the adapter cannot tell it from the original. What tells them apart is the host's
+  `workspace_identity` and the token the host keeps with the workspace it belongs to; a host that
+  recreates a workspace and wants a fresh conversation does not pass the old token. A resume
+  continues that conversation, not its files.
 
 The delegate runs as the same user as the adapter, so no directory of that user is out of its
 reach: a command can still change the shared `config`, the session records or the state

@@ -13,10 +13,11 @@ the workspace; ``Write``/``Edit``/``MultiEdit``/``NotebookEdit`` file changes; `
 :func:`~slimx_agent.delegation.url_destination` names and ``WebSearch`` ``web_search``;
 ``Agent``/``Task`` subagents; ``mcp__slimx_host__<name>`` the offered host capabilities; the
 harness's bookkeeping (task list, its own background output, tool search, plan mode, structured
-output) internal. Each mapped tool accepts only its known arguments (:data:`KNOWN_ARGUMENTS`).
-Everything else (``AskUserQuestion``, ``Skill``, ``Config``, ``Monitor``, scheduling, worktrees,
-other MCP servers, an unknown argument, Agent's ``isolation`` or ``cwd``, Bash's
-``dangerouslyDisableSandbox: true``, a path starting with ``~``, a climbing glob) is refused. A
+output) internal. Each mapped tool accepts only its known arguments (:data:`KNOWN_ARGUMENTS`),
+its boolean ones only as real booleans. Everything else (``AskUserQuestion``, ``Skill``,
+``Config``, ``Monitor``, scheduling, worktrees, other MCP servers, an unknown argument, Agent's
+``isolation`` or ``cwd``, Bash's ``dangerouslyDisableSandbox: true``, a path starting with ``~``,
+a glob that climbs or has an absolute brace alternative) is refused. A
 hook that raises or cannot evaluate fails closed (deny). ``can_use_tool`` is the second line where
 the CLI routes a call there, with the same decision. ``PostToolUse`` and ``PostToolUseFailure``
 report each executed call as an action.
@@ -62,11 +63,13 @@ mandate must authorize.
 of its own that is removed when it ends. Transcripts live in the shared ``config``. With the
 default temporary directory they are deleted when the session ends and the agent does not offer
 resume. Give ``state_dir`` (this user's own directory outside every workspace) to keep them: each
-session is recorded with its workspace (path, device and inode) and mandate digest, and a later
-request with ``resume=<session id>`` continues that conversation (not its files) only in the same
-workspace under the same mandate (:func:`resume_problem`). The delegate runs as the same user, so
-no directory of that user is out of its reach; these rules stop reuse, not a delegate that
-rewrites the state directory.
+session is recorded with a nonce minted at its first start, the host's ``workspace_identity`` and
+the mandate digest; its result carries ``resume_token`` (``<session>:<nonce>``), and a later
+request with ``resume=<that token>`` continues that conversation (not its files) only with the
+same workspace identity under the same mandate (:func:`resume_problem`; path, device and inode
+are a sanity check, since a directory recreated at the same path often gets the same ones). The
+delegate runs as the same user, so no directory of that user is out of its reach; these rules
+stop reuse, not a delegate that rewrites the state directory.
 
 **Authentication** stays with the SDK and the CLI: this module reads no credential. The CLI reads
 ``ANTHROPIC_API_KEY`` or ``CLAUDE_CODE_OAUTH_TOKEN`` (from ``claude setup-token``), or
@@ -83,10 +86,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import queue
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -102,7 +107,6 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
-    Iterator,
     Mapping,
     Sequence,
 )
@@ -169,6 +173,7 @@ from slimx_agent.delegation import (
     FILE_CHANGE,
     INTERNAL,
     INTERRUPTED,
+    LOWER_BOUND,
     MAX_ERROR_TEXT,
     OBSERVATION_FINAL_ONLY,
     OBSERVATION_PER_ACTION,
@@ -334,6 +339,17 @@ KNOWN_ARGUMENTS: Mapping[str, frozenset[str]] = {
     "EnterPlanMode": frozenset(),
     "ExitPlanMode": frozenset({"plan"}),
 }
+# The boolean arguments among those: a value present must be exactly True or False (the CLI may
+# coerce 0, "" or "false" differently from Python's equality, so they are refused).
+_BOOLEAN_ARGUMENTS: Mapping[str, frozenset[str]] = {
+    "Read": frozenset({"allow_large"}),
+    "Edit": frozenset({"replace_all"}),
+    "Grep": frozenset({"-n", "-i", "multiline"}),
+    "Bash": frozenset({"run_in_background", "dangerouslyDisableSandbox"}),
+    "Agent": frozenset({"run_in_background"}),
+    "Task": frozenset({"run_in_background"}),
+    "TaskOutput": frozenset({"block"}),
+}
 # The harness's own bookkeeping: its task list, its own background command's output and stop,
 # tool search, plan mode. (``StructuredOutput`` is bookkeeping too, keyed by the output schema.)
 _INTERNAL_TOOLS: frozenset[str] = frozenset(
@@ -411,6 +427,22 @@ def _unknown_arguments(name: str, data: Mapping[str, Any]) -> list[str]:
     return sorted(str(key) for key in data if key not in known)
 
 
+def _not_boolean(name: str, data: Mapping[str, Any]) -> list[str]:
+    """The boolean arguments of ``name`` whose value is present but not exactly ``True`` or
+    ``False`` (``0 == False`` in Python, so values are compared by type, never by equality)."""
+    return sorted(
+        key
+        for key in _BOOLEAN_ARGUMENTS.get(name, ())
+        if data.get(key) is not None and type(data.get(key)) is not bool
+    )
+
+
+def _escaping_alternative(pattern: str) -> bool:
+    """Whether a glob can reach outside its base: ``..`` anywhere (also inside braces), or a brace
+    alternative that is absolute or starts at a home directory (``{/etc,src}/*``)."""
+    return ".." in pattern or ("{" in pattern and re.search(r"[{,]\s*[/~]", pattern) is not None)
+
+
 def _structured_output_fits(data: Mapping[str, Any], schema: Mapping[str, Any] | None) -> bool:
     """A ``StructuredOutput`` call carries the requested answer: only when an output schema was
     requested, and only its properties when that schema closes them."""
@@ -448,6 +480,10 @@ def classify(
     if unknown:
         listed = redact(", ".join(unknown), 200)
         return DelegateAction(OTHER, name, action_id, summary=f"{name} with unknown {listed}")
+    loose = _not_boolean(name, data)
+    if loose:
+        listed = redact(", ".join(loose), 200)
+        return DelegateAction(OTHER, name, action_id, summary=f"{name} with non-boolean {listed}")
     if _home_relative(name, data):
         # The harness may expand "~" to its own home, outside the workspace, while the engine's
         # path rule reads it literally: such a path is never taken as inside the workspace.
@@ -459,7 +495,7 @@ def classify(
         base = _text(data, "path")
         pattern = _text(data, "pattern")
         climbing = (pattern if name == "Glob" else _text(data, "glob")) or ""
-        if ".." in climbing:  # also inside braces: "{..,src}/*"
+        if _escaping_alternative(climbing):
             return DelegateAction(OTHER, name, action_id, summary=f"{name} that can climb")
         if base is None or (name == "Glob" and pattern is None):
             return DelegateAction(READ, name, action_id)
@@ -473,7 +509,7 @@ def classify(
         return DelegateAction(FILE_CHANGE, name, action_id, writes=(path,) if path else ())
     if name == "Bash":
         command = _text(data, "command")
-        if command is None or data.get("dangerouslyDisableSandbox") not in (None, False):
+        if command is None or data.get("dangerouslyDisableSandbox") is True:
             return DelegateAction(OTHER, name, action_id, summary=f"{name} outside its sandbox")
         background = " (background)" if data.get("run_in_background") is True else ""
         summary = f"run{background}: {command}"
@@ -539,7 +575,8 @@ def cli_version_problem(version: object) -> str | None:
 class HarnessState:
     """The private directories one session uses, outside the workspace: the state ``root``
     (locked for the session), the shared ``config`` (transcripts, kept for resume), and the
-    session's own ``run`` directory holding a fresh ``home``, ``tmp`` and the ``launcher``."""
+    session's own ``run`` directory holding a fresh ``home``, ``tmp``, the ``launcher`` and the
+    ``pidfile`` the launcher writes its process id to."""
 
     root: str
     home: str
@@ -549,6 +586,10 @@ class HarnessState:
     temporary: bool
     run: str
     lock: int
+
+    @property
+    def pidfile(self) -> str:
+        return os.path.join(self.run, "launcher.pid")
 
 
 _EXCLUSIVE: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -635,14 +676,59 @@ def prepare_state(state_dir: str | os.PathLike[str] | None, workspace: str) -> H
     )
 
 
+_DIRECTORY: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _remove_tree(base: str, *names: str) -> None:
+    """Remove ``base/names...`` without following a symbolic link on the way: ``base`` and each
+    intermediate name are opened as directories without following a link, and the last name is
+    removed relative to its parent's descriptor (``shutil.rmtree`` with ``dir_fd`` never follows
+    a link inside the tree either). A link swapped in anywhere stops the removal there."""
+    try:
+        descriptor = os.open(base, _DIRECTORY)
+    except OSError:
+        return
+    try:
+        for name in names[:-1]:
+            inner = os.open(name, _DIRECTORY, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = inner
+        shutil.rmtree(names[-1], ignore_errors=True, dir_fd=descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
 def release_state(state: HarnessState) -> None:
     """End a session's use of its state: remove its own directory (the whole state directory
-    when it was temporary) and release the lock. Safe to call twice."""
-    shutil.rmtree(state.root if state.temporary else state.run, ignore_errors=True)
+    when it was temporary) without following a symbolic link on the way, and release the lock.
+    Safe to call twice."""
+    if state.temporary:
+        _remove_tree(os.path.dirname(state.root), os.path.basename(state.root))
+    else:
+        _remove_tree(state.root, "runs", os.path.basename(state.run))
     if state.lock >= 0:
         with suppress(OSError):
             os.close(state.lock)
         state.lock = -1
+
+
+_NONCE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def new_nonce() -> str:
+    """A random value minted when a session first starts; with the session id it makes the
+    session's resume token (``<session>:<nonce>``)."""
+    return secrets.token_hex(16)
+
+
+def parse_resume_token(token: str) -> tuple[str, str] | None:
+    """``(session, nonce)`` from a resume token, or ``None`` when ``token`` is not one."""
+    session, separator, nonce = token.rpartition(":")
+    if not separator or not session or not _NONCE.match(nonce):
+        return None
+    return session, nonce
 
 
 def _session_record(state: HarnessState, session: str) -> str:
@@ -655,13 +741,18 @@ def _workspace_identity(workspace: str) -> dict[str, object]:
     return {"workspace": os.path.realpath(workspace), "device": info.st_dev, "inode": info.st_ino}
 
 
-def record_session(state: HarnessState, session: str, request: DelegationRequest) -> None:
-    """Record the workspace (path and identity) and the mandate digest ``session`` ran under, so
-    that resuming it can be checked against them (:func:`resume_problem`)."""
+def record_session(
+    state: HarnessState, session: str, nonce: str, request: DelegationRequest
+) -> None:
+    """Record, in the state directory (never the workspace), what ``session`` is bound to: its
+    ``nonce``, the host's ``workspace_identity``, the mandate digest, and the workspace's path,
+    device and inode (a sanity check only). :func:`resume_problem` checks a resume against it."""
     record = {
         "session": session,
-        **_workspace_identity(request.workspace),
+        "nonce": nonce,
+        "workspace_identity": request.workspace_identity,
         "mandate_digest": request.mandate_digest,
+        **_workspace_identity(request.workspace),
     }
     final = _session_record(state, session)
     partial = f"{final}.{uuid.uuid4().hex}.partial"
@@ -671,12 +762,23 @@ def record_session(state: HarnessState, session: str, request: DelegationRequest
 
 
 def resume_problem(state: HarnessState, request: DelegationRequest) -> str | None:
-    """Why ``request.resume`` may not continue here, or ``None``: the session must have been
-    recorded in this state directory for the same workspace (path, device and inode, so a
-    directory recreated at the same path is another workspace) under the same mandate."""
-    session = request.resume
-    if session is None:
+    """Why ``request.resume`` may not continue here, or ``None``. It must be the resume token a
+    result of this state directory carried (session and nonce, the nonce compared in constant
+    time); the request must name the same ``workspace_identity`` (both may be absent) under the
+    same mandate; and the workspace's path, device and inode must still match. Those last three
+    are only a sanity check: a directory removed and recreated at the same path often gets the
+    same device and inode, so only the host's identity, and the token it keeps with the
+    workspace, tell the two apart."""
+    token = request.resume
+    if token is None:
         return None
+    parsed = parse_resume_token(token)
+    if parsed is None:
+        return (
+            "resume takes the resume_token of the session's result (<session>:<nonce>), not a "
+            "bare session id"
+        )
+    session, nonce = parsed
     shown = redact(session, 80)
     try:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -689,10 +791,19 @@ def resume_problem(state: HarnessState, request: DelegationRequest) -> str | Non
         )
     except (OSError, ValueError):
         record = None
-    if not isinstance(record, dict) or record.get("session") != session:
+    if (
+        not isinstance(record, dict)
+        or record.get("session") != session
+        or not isinstance(record.get("nonce"), str)
+    ):
         return f"the record of session {shown} cannot be read"
+    if not hmac.compare_digest(str(record["nonce"]), nonce):
+        return f"the resume token does not match session {shown}"
     identity = _workspace_identity(request.workspace)
-    if {key: record.get(key) for key in identity} != identity:
+    if (
+        record.get("workspace_identity") != request.workspace_identity
+        or {key: record.get(key) for key in identity} != identity
+    ):
         return f"session {shown} was started for another workspace; it continues only there"
     if record.get("mandate_digest") != request.mandate_digest:
         return f"session {shown} was started under another mandate; it continues only under it"
@@ -756,12 +867,21 @@ def harness_environment(
 
 
 def launcher_script(
-    env_binary: str, cli: str, keep: Sequence[str], *, setsid: str | None = None
+    env_binary: str,
+    cli: str,
+    keep: Sequence[str],
+    *,
+    setsid: str | None = None,
+    pidfile: str | None = None,
 ) -> str:
     """A POSIX shell launcher that runs ``cli`` with only the variables named in ``keep`` (each
-    passed only when set), in a new session when ``setsid`` names the program (so what the
-    harness leaves behind can be found by session). Names, never values, are written."""
+    passed only when set), in a new session when ``setsid`` names the program. With ``pidfile``
+    it first writes its own process id there; it then ``exec``\\ s ``setsid``, ``env`` and the CLI,
+    so that id is the CLI's (the process the reaper starts from). Names, never values, are
+    written."""
     lines = ["#!/bin/sh", "# SlimX delegation: run Claude Code with only these variables.", ""]
+    if pidfile is not None:
+        lines.append(f"echo $$ > {shlex.quote(pidfile)}")
     prefix = f"{shlex.quote(setsid)} " if setsid else ""
     lines.append(f"exec {prefix}{shlex.quote(env_binary)} -i \\")
     for name in sorted(set(keep)):
@@ -781,62 +901,125 @@ def write_launcher(
     setsid: str | None = None,
 ) -> str:
     """Write the launcher at ``state.launcher`` (a random name in the session's own directory),
-    mode 0700. It is created exclusively: a file or a symbolic link already there is an error,
-    never written through."""
-    text = launcher_script(env_binary, cli, keep, setsid=setsid)
+    mode 0700, recording its process id in ``state.pidfile``. It is created exclusively: a file
+    or a symbolic link already there is an error, never written through."""
+    text = launcher_script(env_binary, cli, keep, setsid=setsid, pidfile=state.pidfile)
     with os.fdopen(os.open(state.launcher, _EXCLUSIVE, stat.S_IRWXU), "w", encoding="utf-8") as out:
         os.fchmod(out.fileno(), stat.S_IRWXU)
         out.write(text)
     return state.launcher
 
 
-def _process_table(proc: str) -> Iterator[tuple[int, int, bytes]]:
-    """``(pid, session id, environment)`` for each process of this user ``/proc`` shows."""
-    for name in os.listdir(proc):
-        if not name.isdigit():
-            continue
-        try:
-            with open(f"{proc}/{name}/stat", encoding="utf-8", errors="replace") as handle:
-                fields = handle.read().rsplit(")", 1)[1].split()
-            with open(f"{proc}/{name}/environ", "rb") as handle:
-                environment = handle.read()
-        except (OSError, IndexError):
-            continue  # gone, a zombie, or another user's process
-        if fields and fields[0] != "Z":
-            yield int(name), int(fields[3]), environment
+def read_launcher_pid(pidfile: str) -> int | None:
+    """The process id the launcher recorded, or ``None`` (not written yet, or not a number)."""
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        with os.fdopen(os.open(pidfile, flags), encoding="ascii", errors="replace") as handle:
+            text = handle.read(32).strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() and 1 < int(text) < 2**22 else None
 
 
-def reap_session_processes(marker: str, *, proc: str = "/proc", grace: float = 2.0) -> int:
-    """Kill what a session left running: every process of this user whose environment carries
-    ``SESSION_MARKER=marker``, and every process in a session such a process belongs to (the
-    launcher starts the CLI in its own session), never the caller's own session. Returns how many
-    processes were signalled. Linux only (it reads ``/proc``); elsewhere it does nothing.
+def _process(proc: str, pid: int) -> tuple[int, int, bytes] | None:
+    """``(parent id, session id, environment)`` of a live process of this user, or ``None``
+    (gone, a zombie, or another user's process)."""
+    try:
+        with open(f"{proc}/{pid}/stat", encoding="utf-8", errors="replace") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        with open(f"{proc}/{pid}/environ", "rb") as handle:
+            environment = handle.read()
+    except (OSError, IndexError):
+        return None
+    if len(fields) < 4 or fields[0] == "Z":
+        return None
+    return int(fields[1]), int(fields[3]), environment
 
-    What can remain: a process that both cleared its environment and left the session (a
-    deliberate escape), or one running as another user."""
-    if not marker or not os.path.isdir(proc):
+
+def _qualifies(proc: str, pid: int, needle: bytes, launcher: int) -> bool:
+    """Whether ``pid`` carries the session's marker itself and descends from the launcher: the
+    launcher itself, a process whose parents lead to it, or one still in the session the
+    launcher leads (a child orphaned when its parent exited keeps that session). Read afresh at
+    each call."""
+    found = _process(proc, pid)
+    if found is None or needle not in found[2].split(b"\0"):
+        return False
+    parent, session, _ = found
+    if pid == launcher or session == launcher:
+        return True
+    for _ in range(256):
+        if parent <= 1:
+            return False
+        if parent == launcher:
+            return True
+        above = _process(proc, parent)
+        if above is None:
+            return False
+        parent = above[0]
+    return False
+
+
+def _kill(proc: str, pid: int, needle: bytes, launcher: int) -> bool:
+    """Signal ``pid`` only if it still qualifies when checked just before the signal. Where the
+    platform has pidfds, the process is pinned first, so a pid reused in between is never
+    signalled; elsewhere a reuse between that check and the signal remains possible."""
+    pidfd_open = getattr(os, "pidfd_open", None)
+    send = getattr(signal, "pidfd_send_signal", None)
+    pidfd: int | None = None
+    if pidfd_open is not None and send is not None:
+        with suppress(OSError):
+            pidfd = pidfd_open(pid)
+    try:
+        if not _qualifies(proc, pid, needle, launcher):
+            return False
+        if pidfd is not None and send is not None:
+            send(pidfd, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def reap_session_processes(
+    marker: str, launcher: int | None, *, proc: str = "/proc", grace: float = 2.0
+) -> int:
+    """Kill what a session left running: each process of this user that carries
+    ``SESSION_MARKER=marker`` in its own environment **and** descends from the ``launcher``
+    process the adapter started (:func:`_qualifies`), checked again just before it is signalled.
+    Never the caller itself. When the caller is PID 1 (a container's init), it also reaps the
+    processes it killed and adopted. Returns how many processes were signalled. Linux only (it
+    reads ``/proc``); without ``/proc`` or a known launcher it does nothing.
+
+    What can remain: a process that cleared the marker from its environment, one that left the
+    launcher's session after its parents exited, or one running as another user. With the same
+    uid a delegate can also copy the marker into another process, which is why descent from the
+    launcher is required too."""
+    if not marker or launcher is None or not os.path.isdir(proc):
         return 0
     needle = f"{SESSION_MARKER}={marker}".encode()
-    own_session = os.getsid(0)
-    own_pid = os.getpid()
-
-    def targets() -> set[int]:
-        table = list(_process_table(proc))
-        sessions = {sid for _, sid, env in table if needle in env.split(b"\0")}
-        sessions.discard(own_session)
-        return {
-            pid
-            for pid, sid, env in table
-            if pid != own_pid and (sid in sessions or needle in env.split(b"\0"))
-        }
-
-    signalled = targets()
-    for pid in signalled:
-        with suppress(ProcessLookupError, PermissionError):
-            os.kill(pid, signal.SIGKILL)
+    own = os.getpid()
+    signalled: set[int] = set()
     deadline = time.monotonic() + grace
-    while targets() and time.monotonic() < deadline:
+    while True:
+        candidates = [
+            int(name)
+            for name in os.listdir(proc)
+            if name.isdigit() and int(name) != own and _qualifies(proc, int(name), needle, launcher)
+        ]
+        if not candidates or time.monotonic() >= deadline:
+            break
+        for pid in candidates:
+            if _kill(proc, pid, needle, launcher):
+                signalled.add(pid)
         time.sleep(0.02)
+    if own == 1:
+        for pid in sorted(signalled):
+            with suppress(ChildProcessError, OSError):
+                os.waitpid(pid, os.WNOHANG)
     return len(signalled)
 
 
@@ -1144,7 +1327,12 @@ class ClaudeCodeSession:
         self._seen_tools: dict[str, str] = {}
         self._tool_errors: dict[str, bool] = {}  # tool-use id -> whether its result was an error
         self._message_tokens: dict[str, int] = {}
-        self._session_id = request.resume or ""
+        # A resumed session keeps the nonce of its first start; a new one mints its own.
+        parsed = None if request.resume is None else parse_resume_token(request.resume)
+        self._resumed = None if parsed is None else parsed[0]
+        self._session_id = self._resumed or ""
+        self._nonce = new_nonce() if parsed is None else parsed[1]
+        self._launcher: int | None = None  # the CLI's process id, as the launcher recorded it
         self._recorded: set[str] = set()
         self._model = ""
         self._assistant_error: str | None = None
@@ -1202,7 +1390,7 @@ class ClaudeCodeSession:
             max_turns=budget.max_turns,
             max_budget_usd=budget.max_cost,
             model=request.variant,
-            resume=request.resume,
+            resume=self._resumed,
             hooks={
                 "PreToolUse": [
                     HookMatcher(
@@ -1387,8 +1575,11 @@ class ClaudeCodeSession:
         finally:
             # Before the result (and so before the runner's final inspection): what the session
             # left running is killed, so no late write lands after the delta is computed.
+            launcher = self._launcher
+            if launcher is None:
+                launcher = read_launcher_pid(self._state.pidfile)
             with suppress(Exception):
-                reap_session_processes(self._marker)
+                reap_session_processes(self._marker, launcher)
             self._record()
             release_state(self._state)
         with self._lock:
@@ -1409,13 +1600,21 @@ class ClaudeCodeSession:
 
     def _record(self) -> None:
         """Record the session (with a kept state directory) for a later resume to be checked
-        against: its workspace and mandate. A record that cannot be written only means no resume."""
+        against: its nonce, workspace and mandate. A record that cannot be written only means no
+        resume."""
         session = self._session_id
         if self._state.temporary or not session or session in self._recorded:
             return
         with suppress(OSError):
-            record_session(self._state, session, self.request)
+            record_session(self._state, session, self._nonce, self.request)
             self._recorded.add(session)
+
+    def _resume_token(self) -> str | None:
+        """What a later request passes as ``resume``: ``<session>:<nonce>``, when the state
+        directory is kept and the session is known."""
+        if self._state.temporary or not self._session_id:
+            return None
+        return f"{self._session_id}:{self._nonce}"
 
     def _labels(self) -> tuple[str, str]:
         if self._connected:
@@ -1437,6 +1636,7 @@ class ClaudeCodeSession:
             error=error,
             agent=AGENT_NAME,
             model=self._model,
+            resume_token=self._resume_token(),
         )
 
     async def _main(self) -> DelegationResult:
@@ -1538,18 +1738,23 @@ class ClaudeCodeSession:
             observation=observation,
             agent=AGENT_NAME,
             model=self._model,
+            resume_token=self._resume_token(),
         )
 
     def _partial_usage(self) -> DelegateUsage:
+        """The tokens counted so far: a lower bound until a result gives the session's total
+        (a turn cut off mid-way never reports its own)."""
         if not self._message_tokens:
             return UNKNOWN_USAGE
-        return DelegateUsage(sum(self._message_tokens.values()), REPORTED)
+        return DelegateUsage(sum(self._message_tokens.values()), LOWER_BOUND)
 
     def _on_message(self, message: Message) -> None:
         if isinstance(message, SystemMessage) and message.subtype == "init":
             data = message.data
             self._session_id = str(data.get("session_id") or self._session_id)
             self._record()
+            if self._launcher is None:  # read before any tool of the delegate has run
+                self._launcher = read_launcher_pid(self._state.pidfile)
             self._model = str(data.get("model") or "")
             version = str(data.get("claude_code_version") or "")
             self._emit(StartedEvent(self._session_id, AGENT_NAME, version, self._model))
@@ -1636,6 +1841,7 @@ class ClaudeCodeSession:
             "observation": observation,
             "agent": AGENT_NAME,
             "model": self._model,
+            "resume_token": self._resume_token(),
         }
         if interrupted:
             self._emit(InterruptedEvent("interrupted by the host"))
@@ -1668,7 +1874,10 @@ __all__ = [
     "harness_environment",
     "launcher_script",
     "objective_prompt",
+    "parse_resume_token",
     "prepare_state",
+    "read_launcher_pid",
+    "reap_session_processes",
     "record_session",
     "release_state",
     "resume_problem",

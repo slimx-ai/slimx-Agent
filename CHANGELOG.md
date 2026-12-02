@@ -594,11 +594,28 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   - Claude Code state: one session at a time per state directory (a lock); a fresh `home` and
     `tmp` per session; the launcher created exclusively (`O_EXCL | O_NOFOLLOW`) under a random
     name; a symbolic-link or another user's state path refused; `resume` continues only a session
-    recorded for the same workspace (path, device, inode) and mandate digest.
+    recorded in that state directory for the same workspace and mandate (see the second round
+    below for what identifies the workspace).
   - Documentation corrected: `env -i` does not keep secrets from commands (a same-user process
     reads `/proc/<pid>/environ` of the calling host process), with the deployment rule that
     follows; what the credential scrub really does (bubblewrap) and what only a live run shows;
     and the limits that remain recorded in `docs/delegation.md`.
+  - Second review round. Resume is bound to a nonce minted at a session's first start (kept in
+    the state directory's record) and to the request's new `workspace_identity`: a result
+    carries `resume_token` (`<session>:<nonce>`) and `resume=` takes only that token, since a
+    directory recreated at the same path can have the same device and inode (now only a sanity
+    check). Usage counted before a session ended without a final figure has the new
+    `lower_bound` basis, which `remaining_after` treats as unknown. The mandate's `max_actions`
+    caps `DelegationBudget.max_actions` (each tool call is one action).
+  - Claude Code: removing a session's directory never follows a link swapped in on the way
+    (descriptor-relative removal); the reaper kills only processes that carry the marker and
+    descend from the launcher (whose process id the launcher records), checks each again before
+    the signal (through a pidfd where Python has one) and reaps what it killed when the host is
+    PID 1; a glob brace alternative that is absolute or starts with `~` is refused; boolean
+    arguments must be real booleans (`dangerouslyDisableSandbox: 0` is refused). The docs say
+    that the WebFetch rule judges only the URL a call names (same-host redirects are the
+    harness's), how an older custom CLI can still expand an `@path` in the first prompt, and
+    that a changed meaning of an existing argument cannot be detected.
 
 ### Changed
 

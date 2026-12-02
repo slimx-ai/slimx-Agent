@@ -131,8 +131,9 @@ ACTION_KINDS: frozenset[str] = frozenset(
 # How a usage figure is known.
 REPORTED: Final = "reported"
 ESTIMATED: Final = "estimated"
+LOWER_BOUND: Final = "lower_bound"
 UNKNOWN: Final = "unknown"
-USAGE_BASES: frozenset[str] = frozenset({REPORTED, ESTIMATED, UNKNOWN})
+USAGE_BASES: frozenset[str] = frozenset({REPORTED, ESTIMATED, LOWER_BOUND, UNKNOWN})
 
 # Delegation statuses.
 COMPLETED: Final = "completed"
@@ -439,9 +440,12 @@ class DelegationRequest:
     ``workspace`` is the absolute path of the prepared directory the delegate works in (its
     working directory). ``authority`` and ``mandate_digest`` are set by :func:`start_delegation`
     from the mandate itself, so the delegate's instructions and the policy never disagree.
-    ``resume`` names a session to continue (its conversation, not its files); ``variant`` a model
-    or agent variant; ``output_schema`` a JSON schema for a structured final answer, where the
-    harness supports one.
+    ``resume`` continues a session (its conversation, not its files): it is the
+    ``resume_token`` an earlier result carried. ``workspace_identity`` is the host's name for
+    this prepared workspace (ControlRoom passes the source snapshot's digest), which an adapter
+    binds a session to, since a directory recreated at the same path cannot be told from the
+    original. ``variant`` a model or agent variant; ``output_schema`` a JSON schema for a
+    structured final answer, where the harness supports one.
     """
 
     objective: str
@@ -455,6 +459,7 @@ class DelegationRequest:
     output_schema: Mapping[str, Any] | None = None
     authority: str = ""
     mandate_digest: str = ""
+    workspace_identity: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -470,6 +475,17 @@ class DelegationRequest:
         for value, what in ((self.resume, "resume"), (self.variant, "variant")):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError(f"{what} must be a non-empty string or null")
+        identity: object = self.workspace_identity
+        if identity is not None and (
+            not isinstance(identity, str)
+            or not identity.strip()
+            or len(identity) > 1024
+            or not identity.isprintable()
+        ):
+            raise ValueError(
+                "workspace_identity must be a non-empty printable string of at most 1024 "
+                "characters, or null"
+            )
         budget: object = self.budget
         if not isinstance(budget, DelegationBudget):
             raise TypeError("budget must be a DelegationBudget")
@@ -578,8 +594,9 @@ type CapabilityHandler = Callable[[Mapping[str, Any]], object]
 @dataclass(frozen=True)
 class DelegateUsage:
     """Usage of one session: total tokens and cost, each marked ``reported`` (the harness counted
-    it), ``estimated`` (the harness computed it, cost from a price table for example) or
-    ``unknown``. An unknown figure is ``None``, never invented."""
+    it), ``estimated`` (the harness computed it, cost from a price table for example),
+    ``lower_bound`` (what was counted before the session ended without a final figure: the real
+    figure is at least this) or ``unknown``. An unknown figure is ``None``, never invented."""
 
     tokens: int | None = None
     tokens_basis: str = UNKNOWN
@@ -592,7 +609,9 @@ class DelegateUsage:
             raise ValueError(problem)
         for value, basis in ((self.tokens, self.tokens_basis), (self.cost, self.cost_basis)):
             if basis not in USAGE_BASES:
-                raise ValueError("a usage basis must be reported, estimated or unknown")
+                raise ValueError(
+                    "a usage basis must be reported, estimated, lower_bound or unknown"
+                )
             if (value is None) != (basis == UNKNOWN):
                 raise ValueError("a usage figure is None exactly when its basis is unknown")
         if self.cost is not None:
@@ -602,13 +621,25 @@ class DelegateUsage:
 UNKNOWN_USAGE: Final = DelegateUsage()
 
 
+def lower_bound(usage: DelegateUsage) -> DelegateUsage:
+    """``usage`` with every known figure marked ``lower_bound``: what a session counted before it
+    ended without a final figure (the cut-off turn's tokens and cost are missing)."""
+    return DelegateUsage(
+        usage.tokens,
+        UNKNOWN if usage.tokens is None else LOWER_BOUND,
+        usage.cost,
+        UNKNOWN if usage.cost is None else LOWER_BOUND,
+    )
+
+
 @dataclass(frozen=True)
 class Consumption:
     """What one delegation consumed, in the units of :class:`RemainingBudget`, so the parent run
     can subtract it (:func:`remaining_after`). ``usage`` keeps each figure's basis (reported,
-    estimated, unknown); ``wall_seconds`` is measured by the runner; ``actions`` counts the
-    actions observed, and is ``None`` (unknown) when the agent does not observe each action.
-    ``None`` everywhere means unknown, never zero."""
+    estimated, lower_bound, unknown); ``wall_seconds`` is measured by the runner; ``actions``
+    counts the actions observed, and is ``None`` (unknown) when the agent does not observe each
+    action. ``None`` everywhere means unknown, never zero; a lower bound is kept for display but
+    counts as unknown for the parent (:attr:`unknown`), which must settle it."""
 
     usage: DelegateUsage = UNKNOWN_USAGE
     wall_seconds: float | None = None
@@ -622,10 +653,11 @@ class Consumption:
 
     @property
     def unknown(self) -> frozenset[str]:
-        """The figures whose consumption is not known."""
+        """The figures whose consumption is not known exactly (unknown, or only a lower bound)."""
+        usage = self.usage
         missing = {
-            TOKENS: self.usage.tokens is None,
-            COST: self.usage.cost is None,
+            TOKENS: usage.tokens is None or usage.tokens_basis == LOWER_BOUND,
+            COST: usage.cost is None or usage.cost_basis == LOWER_BOUND,
             WALL_SECONDS: self.wall_seconds is None,
             ACTIONS: self.actions is None,
         }
@@ -883,7 +915,9 @@ class DelegationResult:
     completes it from its own records (counts of observed actions by kind, what it refused, the
     violations its delta check found, what the session consumed) and lowers each label to what
     the agent's static capabilities and the runner's own evidence support. It never raises a
-    label.
+    label. ``resume_token`` is what a later request passes as ``resume`` to continue this
+    session (``None`` when it cannot be resumed); the host keeps it with the workspace it
+    belongs to.
     """
 
     status: str
@@ -901,6 +935,7 @@ class DelegationResult:
     model: str = ""
     consumed: Consumption = Consumption()
     over_budget: tuple[str, ...] = ()
+    resume_token: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -1554,8 +1589,11 @@ def effective_budget(
 ) -> DelegationBudget:
     """``budget`` capped by the mandate's limits and, when the caller passes it, by what the
     parent run has ``remaining``: a delegate never gets more wall time, tokens, cost or actions
-    than either allows. A remaining figure that is unknown, or used up, refuses the delegation
-    (:class:`DelegationError`): it cannot be bounded, or there is nothing left to give."""
+    than either allows. Each action the delegate takes counts as one of the mandate's
+    ``max_actions`` (an action the host allowed, where the agent asks first; otherwise an action
+    observed), and the result's ``consumed.actions`` is what the parent subtracts. A remaining
+    figure that is unknown, or used up, refuses the delegation (:class:`DelegationError`): it
+    cannot be bounded, or there is nothing left to give."""
     if remaining is not None:
         if remaining.unknown:
             names = ", ".join(sorted(remaining.unknown))
@@ -1577,16 +1615,18 @@ def effective_budget(
         max_wall_seconds=_capped(_capped(budget.max_wall_seconds, wall), left.wall_seconds),
         max_tokens=_capped(_capped(budget.max_tokens, limits.max_tokens), left.tokens),
         max_cost=_capped(_capped(budget.max_cost, limits.max_cost), left.cost),
-        max_actions=_capped(budget.max_actions, left.actions),
+        max_actions=_capped(_capped(budget.max_actions, limits.max_actions), left.actions),
     )
 
 
 def remaining_after(remaining: RemainingBudget, consumed: Consumption) -> RemainingBudget:
     """What the parent run has left after a delegation consumed ``consumed``: each limited figure
     minus the consumption (never below zero; an estimated cost is subtracted as it stands). A
-    limited figure whose consumption is unknown becomes unknown rather than untouched; an
-    unlimited figure stays unlimited, and an unknown one stays unknown."""
+    limited figure whose consumption is unknown, or only a lower bound, becomes unknown rather
+    than untouched or under-charged; an unlimited figure stays unlimited, and an unknown one
+    stays unknown."""
     unknown = set(remaining.unknown)
+    inexact = consumed.unknown
     used: dict[str, float | int | None] = {
         TOKENS: consumed.usage.tokens,
         COST: consumed.usage.cost,
@@ -1599,7 +1639,7 @@ def remaining_after(remaining: RemainingBudget, consumed: Consumption) -> Remain
         spent = used[name]
         if value is None or name in unknown:
             left[name] = None
-        elif spent is None:
+        elif spent is None or name in inexact:
             unknown.add(name)
             left[name] = None
         else:
@@ -1822,11 +1862,13 @@ class DelegationRun:
         except Exception:  # noqa: BLE001, S110 - the close below still ends it
             pass
 
-    def _await_result(self) -> tuple[DelegationResult, BudgetEvent | None]:
+    def _await_result(self) -> tuple[DelegationResult, BudgetEvent | None, bool]:
+        """The session's result, the budget stop if any, and whether the result is the
+        session's own (``False`` when the runner had to make one up)."""
         session = self._session
         if session is None:
             error = self._start_error or DelegateError(ERROR_START, "the session did not start")
-            return DelegationResult(FAILED, summary=error.message, error=error), None
+            return DelegationResult(FAILED, summary=error.message, error=error), None, False
         stop: BudgetEvent | None = None
         stopped_at = 0.0
         closed_at: float | None = None
@@ -1835,9 +1877,10 @@ class DelegationRun:
                 result = session.wait(timeout=_POLL_SECONDS)
             except Exception as exc:  # noqa: BLE001 - a failing session is a failed delegation
                 error = DelegateError(ERROR_INTERNAL, f"{type(exc).__name__}: {exc}")
-                return DelegationResult(FAILED, summary="the session failed", error=error), stop
+                failed = DelegationResult(FAILED, summary="the session failed", error=error)
+                return failed, stop, False
             if result is not None:
-                return result, stop
+                return result, stop, True
             now = time.monotonic()
             if stop is None:
                 stop = self._limit_reached()
@@ -1854,14 +1897,14 @@ class DelegationRun:
                     closed_at = now
             elif now - closed_at >= self._grace:
                 error = DelegateError(ERROR_DID_NOT_STOP, "the session did not stop when asked")
-                return DelegationResult(FAILED, summary=error.message, error=error), stop
+                return DelegationResult(FAILED, summary=error.message, error=error), stop, False
 
     def wait(self) -> DelegationOutcome:
         """Wait for the session, enforcing the wall-clock, token and cost budgets; then compute
         the delta from the workspace, check it against the policy, and return the outcome."""
         if self._outcome is not None:
             return self._outcome
-        raw, stop = self._await_result()
+        raw, stop, final = self._await_result()
         self._finished = True
         delta, incomplete = self._inspect()
         violations = self.policy.check_delta(delta)
@@ -1869,7 +1912,10 @@ class DelegationRun:
             last_usage = self._usage
         usage = raw.usage
         if usage == UNKNOWN_USAGE and last_usage is not None:
-            usage = last_usage
+            # The last figure the agent reported stands in for a result that carried none; when
+            # the session gave no result at all (the runner gave up on it), it is only a lower
+            # bound: the cut-off turn's usage is missing.
+            usage = last_usage if final else lower_bound(last_usage)
         over = self._over_budget(usage, stop)
         with self._lock:
             events = tuple(self._events)
@@ -1958,9 +2004,8 @@ class DelegationRun:
         ):
             if value is None or maximum is None or value <= maximum:
                 continue
-            found.append(
-                (figure, f"the {basis} {figure} ({value:g}) exceeded the budget ({maximum:g})")
-            )
+            counted = f"at least {value:g}" if basis == LOWER_BOUND else f"{value:g}, {basis}"
+            found.append((figure, f"the {figure} ({counted}) exceeded the budget ({maximum:g})"))
             if stop is None or stop.limit != figure:
                 self._emit(BudgetEvent(figure, value, maximum))
         return found
