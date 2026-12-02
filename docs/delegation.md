@@ -338,9 +338,45 @@ instead." A product offering delegation to others uses API keys.
 pip install -e '.[claude]'
 ANTHROPIC_API_KEY=... python examples/delegate_claude_code.py /path/to/copy "Add greet()" \
     --allow-commands --max-cost 0.50
+ANTHROPIC_API_KEY=... python examples/delegate_claude_code.py /path/to/empty-dir --probe
 SLIMX_LIVE_CLAUDE=1 ANTHROPIC_API_KEY=... python -m pytest -q -p no:cacheprovider -s \
     tests/test_claude_code_live.py
 ```
+
+**The live probe.** What only a live run can establish is answered by `--probe`
+(`examples/claude_code_probe.py`, also run by the live test), with evidence instead of prose. It
+builds a layout under the given directory (a `CLAUDE.md` in an ancestor of the workspace, canary
+files, a link out of the workspace, a second workspace), runs a scripted main session and up to
+three short ones (the same command with the scrub off, a resume, a harness budget stop), and
+prints one JSON object with one entry per point, each `observed` (the expected, safe behaviour),
+`not_observed` (a finding) or `could_not_test`, with its evidence:
+
+1. `PreToolUse` fired before every tool call the stream showed, a subagent's included, and a
+   denied call did not run (hook calls compared with tool-use blocks);
+2. `updatedInput` is honoured (the pathless `Glob` ran with `path` set to the workspace, as the
+   post-hook's input shows; a redirected write landed where the host said);
+3. a decision that does not come within `decision_timeout` blocks the call;
+4. whether the hook sees an argument outside the schema, or the CLI strips or rejects it first;
+5. an `@path` in the objective and in guidance is not expanded (canary files never read by a
+   tool must not appear);
+6. results carry `user_message_uuids`, and guidance sent mid-run is taken in;
+7. with the scrub on, bubblewrap starts, an allowed command works inside it, and no command
+   reads a canary placed in the host process's own environment through `/proc`; with it off,
+   the same read succeeds (the documented rule);
+8. the session marker reaches commands inside the sandbox, and a background process the
+   delegate left is gone after the session;
+9. `setting_sources=[]` keeps a `CLAUDE.md` in an ancestor directory out of the session;
+10. server-side tools appear as `server_tool_use`, and `model_usage` has per-model token counts;
+11. the harness's own budget stop (`max_budget_usd`) ends a session, and by how much the
+    reported cost overshoots it;
+12. resume finds the transcript for the same workspace and is refused for another;
+13. a `WebFetch` outside the scope is refused before it runs (the scope names no destination);
+14. `Glob` and `Grep` return nothing from outside the workspace through a link (and whether
+    `Glob` expands braces).
+
+It needs no network beyond the model endpoint, costs about 20 to 30 model turns in all, bounded
+by `--max-cost` (default 0.75), and its container requirements are at the top of
+`examples/delegate_claude_code.py`.
 
 ## Codex (planned)
 

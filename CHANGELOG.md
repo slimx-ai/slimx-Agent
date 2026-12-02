@@ -616,6 +616,14 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     that the WebFetch rule judges only the URL a call names (same-host redirects are the
     harness's), how an older custom CLI can still expand an `@path` in the first prompt, and
     that a changed meaning of an existing argument cannot be detected.
+  - A live probe: `examples/delegate_claude_code.py ROOT --probe` (`examples/claude_code_probe.py`,
+    also run by the opt-in live test) answers with evidence the fourteen points only a live run
+    can establish (hooks before every call, changed input, decision timeouts, unknown
+    arguments, verbatim prompts, guidance, the scrub's sandbox and the `/proc` rule, the marker
+    and the reaper, setting sources, server tools and per-model usage, the harness's budget
+    stop, resume, WebFetch, Glob and Grep through a link), each `observed`, `not_observed` or
+    `could_not_test`, within `--max-cost` (default 0.75, about 20 to 30 model turns). Its
+    verdicts are tested on synthetic evidence and its run against the scripted fake agent.
 
 ### Changed
 

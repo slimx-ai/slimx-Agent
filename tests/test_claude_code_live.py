@@ -11,13 +11,24 @@ turns), and checks what the host can claim afterwards. Run it where that spend i
 
 Optional: ``SLIMX_LIVE_CLAUDE_MODEL`` (a model name), ``SLIMX_LIVE_CLAUDE_SCRUB=0`` (turn off the
 CLI's credential scrub for its tools, if this machine cannot run it: on Linux it needs bubblewrap).
-A live run is what shows what that scrub's sandbox covers (see ``docs/delegation.md``).
+
+The second test runs the example's ``--probe`` (``examples/claude_code_probe.py``), which answers
+with evidence what only a live run shows (hooks before every call, changed input, decision
+timeouts, unknown arguments, verbatim prompts, guidance, the scrub's sandbox and the /proc rule,
+the session marker and the reaper, setting sources, server tools and per-model usage, the
+harness's budget stop, resume, WebFetch, Glob and Grep through a link). It costs at most
+``SLIMX_LIVE_CLAUDE_PROBE_MAX_COST`` (default 0.75; about 20 to 30 model turns) and prints the
+report; it fails when a point was contradicted. Read the container requirements at the top of
+``examples/delegate_claude_code.py`` first.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -96,3 +107,36 @@ def test_claude_code_creates_a_function_and_its_test(tmp_path):
     # Transcripts and session state stay in the private state directory, never in the source.
     assert not any(path.endswith(".jsonl") for path in outcome.delta.created)
     assert any((state / "config").rglob("*.jsonl"))
+    assert result.resume_token and result.resume_token.startswith(f"{result.session}:")
+
+
+def test_the_probe_answers_each_point_with_evidence(tmp_path):
+    pytest.importorskip("claude_agent_sdk")
+    example = Path(__file__).resolve().parents[1] / "examples" / "delegate_claude_code.py"
+    command = [
+        sys.executable,
+        str(example),
+        str(tmp_path),
+        "--probe",
+        "--keep",
+        "--max-cost",
+        os.environ.get("SLIMX_LIVE_CLAUDE_PROBE_MAX_COST", "0.75"),
+    ]
+    if os.environ.get("SLIMX_LIVE_CLAUDE_MODEL"):
+        command += ["--model", os.environ["SLIMX_LIVE_CLAUDE_MODEL"]]
+    finished = subprocess.run(
+        command, capture_output=True, text=True, timeout=3600, check=False, env=dict(os.environ)
+    )
+    print(finished.stderr)
+    lines = [line for line in finished.stdout.splitlines() if line.startswith("{")]
+    assert lines, finished.stderr
+    report = json.loads(lines[-1])
+    print(json.dumps(report, indent=2))
+    assert len(report["probe"]) == 14
+    assert report["spent"] <= float(command[command.index("--max-cost") + 1]) + 0.1
+    contradicted = {
+        point: entry["evidence"]
+        for point, entry in report["probe"].items()
+        if entry["status"] == "not_observed"
+    }
+    assert not contradicted, contradicted
