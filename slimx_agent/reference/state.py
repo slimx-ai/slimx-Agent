@@ -3,7 +3,8 @@
 A state directory holds, for one run:
 
 - ``journal.jsonl``: the run store (:class:`~slimx_agent.reference.store.JsonlRunStore`);
-- ``run.json``: the run's configuration: objective, mandate, finish check and strategy settings;
+- ``run.json``: the run's configuration (objective, mandate, finish check, model-call budget,
+  host runner and the isolation it attested), a copy of what the journal last recorded;
 - ``checkpoint.json``: the native strategy's state (output format, working notes, a one-line
   log per action with its arguments, guidance texts);
 - ``observations/``: the redacted, size-capped text each action observed (file excerpts,
@@ -29,7 +30,7 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from slimx_agent import contracts
 from slimx_agent.capabilities.notes import Note
@@ -146,47 +147,95 @@ def mandate_changes(
 
 # The fields of ``run.json`` that govern a run: what the journal's state digest covers.
 CONFIG_FIELDS = ("run_id", "objective", "mandate", "check", "max_model_calls")
-# The payload key of the state digest on ``agent.run.created``, ``agent.run.resumed``,
-# ``agent.mandate.revised`` and ``agent.budget.revised``.
+# Fields added later (the host runner's reference and the isolation it attested when the run
+# started or a member last revised it): covered whenever present, so a configuration written
+# by an earlier version keeps its digest.
+OPTIONAL_CONFIG_FIELDS = ("runner", "runner_isolated")
+# The payload keys of the state digest and of the whole configuration on ``agent.run.created``,
+# ``agent.run.resumed``, ``agent.mandate.revised`` and ``agent.budget.revised``: the journal is
+# the record, ``run.json`` its copy.
 STATE_DIGEST = "state_digest"
+STATE_CONFIG = "config"
 
 
 def config_digest(config: Mapping[str, Any]) -> str:
     """The digest of a run's stored configuration (``run.json``: objective, mandate with its
-    budgets, finish check, model-call budget). The journal records it when the run is created
-    and at every revision a member makes, so a resume can tell a file edited out of band."""
-    canonical = json.dumps(
-        {name: config.get(name) for name in CONFIG_FIELDS},
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
+    budgets, finish check, model-call budget, host runner and its attested isolation). The
+    journal records it, with the configuration itself, when the run is created, at every resume
+    and at every revision a member makes."""
+    covered = {name: config.get(name) for name in CONFIG_FIELDS}
+    covered.update({name: config[name] for name in OPTIONAL_CONFIG_FIELDS if name in config})
+    canonical = json.dumps(covered, sort_keys=True, separators=(",", ":"), default=str)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def config_record(config: Mapping[str, Any]) -> dict[str, Any]:
+    """What an event carries about the configuration: its digest and the configuration."""
+    stored = json.loads(json.dumps(dict(config), default=str))
+    return {STATE_DIGEST: config_digest(stored), STATE_CONFIG: stored}
+
+
 def save_config(directory: Path, config: Mapping[str, Any]) -> str:
-    """Write ``run.json``; its state digest, for the journal."""
+    """Write ``run.json`` (atomically: a reader sees the old file or the new one); its digest.
+    It is written after the journal records the configuration, so the journal is the record."""
     write_atomically(directory / "run.json", json.dumps(config, indent=2, sort_keys=True))
     return config_digest(config)
 
 
-def verify_config(store: InMemoryRunStore, run_id: str, config: Mapping[str, Any]) -> None:
-    """Refuse a stored configuration that is not the one the journal last recorded: it was
-    changed outside ``slimx-agent`` (by hand, or by a process running as this user). This makes
-    such an edit evident and refused; it cannot stop a process that rewrites the journal too. A
-    run whose journal records no digest yet (created by an earlier version) is accepted."""
-    recorded = None
+RESTORED: Final = (
+    "run.json did not match the configuration last recorded in the journal (a process stopped "
+    "while writing it, or it was changed outside slimx-agent); it was restored from the journal"
+)
+
+
+def settle_config(
+    directory: Path, store: InMemoryRunStore, run_id: str
+) -> tuple[dict[str, Any], str]:
+    """The run's stored configuration, checked against the journal, and a notice ("" when
+    there is nothing to say).
+
+    The journal is the record: when ``run.json`` is missing or is not the configuration last
+    recorded there, and the journal holds that configuration, ``run.json`` is restored from it
+    and the notice says so. A mismatch the journal cannot explain (it records the digest but
+    not the configuration: an earlier version wrote it) is refused. This makes an edit made
+    outside ``slimx-agent`` evident and undone; it cannot stop a process that rewrites the
+    journal too. A run whose journal records no digest yet (an earlier version) is accepted,
+    without any runner its ``run.json`` names."""
+    recorded: str | None = None
+    recorded_config: Mapping[str, Any] | None = None
     for event in store.events(run_id):
-        value = (event.get("payload_json") or {}).get(STATE_DIGEST)
+        payload = event.get("payload_json") or {}
+        value = payload.get(STATE_DIGEST)
         if isinstance(value, str):
             recorded = value
-    if recorded is not None and recorded != config_digest(config):
-        raise ValueError(
-            "the run's stored mandate (run.json) was changed outside slimx-agent (or a process "
-            "stopped while writing it): it is not the one last recorded in the journal, so the "
-            "run will not continue under it. Restore it, and change a mandate only with "
-            "`slimx-agent revise` (recorded)"
-        )
+            saved = payload.get(STATE_CONFIG)
+            recorded_config = saved if isinstance(saved, Mapping) else None
+    path = directory / "run.json"
+    config: dict[str, Any] | None = None
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            loaded = None
+        config = loaded if isinstance(loaded, dict) else None
+    if recorded is None:
+        if config is None:
+            raise ValueError(f"no run to resume in {directory}")
+        # A version that recorded no digest wrote no runner either: one named there now was not
+        # written by slimx-agent, so it is not adopted (the resume names its own).
+        return {k: v for k, v in config.items() if k not in OPTIONAL_CONFIG_FIELDS}, ""
+    if config is not None and config_digest(config) == recorded:
+        return config, ""
+    if recorded_config is not None and config_digest(recorded_config) == recorded:
+        restored = dict(recorded_config)
+        save_config(directory, restored)
+        return restored, RESTORED
+    raise ValueError(
+        "the run's stored mandate (run.json) is not the one last recorded in the journal, and "
+        "the journal cannot restore it (an earlier version recorded only its digest): it was "
+        "changed outside slimx-agent, so the run will not continue under it. Restore it, and "
+        "change a mandate only with `slimx-agent revise` (recorded)"
+    )
 
 
 def record_revision(
@@ -198,16 +247,19 @@ def record_revision(
     *,
     by: str,
     actor: str = "local-user",
-    state_digest: str | None = None,
+    revised: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Record what a member changed, and return it. A change to the mandate's authority is
-    ``agent.mandate.revised`` (old and new digests, what changed, who). Budgets are outside the
-    digest (a raised budget does not void an approval), so a budget change is recorded apart as
-    ``agent.budget.revised``, with each budget's old and new value. ``state_digest`` is the new
-    stored configuration's digest (:func:`config_digest`), recorded on each event."""
-    stamped = {} if state_digest is None else {STATE_DIGEST: state_digest}
+    """Record what a member changed, and return it. A change to the mandate's authority (or to
+    the host runner the run uses) is ``agent.mandate.revised`` (old and new mandate digests,
+    what changed, who). Budgets are outside the digest (a raised budget does not void an
+    approval), so a budget change is recorded apart as ``agent.budget.revised``, with each
+    budget's old and new value. ``revised`` is the new stored configuration: each event carries
+    it and its digest (:func:`config_record`), so the journal can restore ``run.json``."""
+    stamped = {} if revised is None else config_record(revised)
     old_wire = config.get("mandate") or {}
     changes = mandate_changes(old_wire, new_wire, config.get("max_model_calls"), new_calls)
+    if revised is not None and revised.get("runner") != config.get("runner"):
+        changes.append(f"runner {config.get('runner')} -> {revised.get('runner')}")
     old_budgets = {
         **(old_wire.get("budgets") or {}),
         "max_model_calls": config.get("max_model_calls"),

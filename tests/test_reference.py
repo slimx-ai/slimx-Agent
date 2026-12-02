@@ -1013,7 +1013,7 @@ def test_cli_pauses_takes_guidance_and_resumes_with_a_revised_mandate(greet, tmp
     assert code == cli.EXIT_USAGE and "--state-dir or --workspace" in err
 
 
-def test_cli_resume_of_a_checked_run_needs_the_commands_flag(greet, tmp_path):
+def test_cli_resume_of_a_checked_run_uses_its_stored_runner(greet, tmp_path):
     state = tmp_path / "s"
     base = ["run", "--workspace", str(greet), "--state-dir", str(state)]
     code, _, _ = _cli(
@@ -1029,8 +1029,11 @@ def test_cli_resume_of_a_checked_run_needs_the_commands_flag(greet, tmp_path):
         [ModelRefused("pause")],
     )
     assert code == cli.EXIT_RESUMABLE
-    code, _, err = _cli([*base, "--resume"], [])
-    assert code == cli.EXIT_USAGE and "resume it with --runner" in err
+    assert load_config(state)["runner"] == runner_double.SPEC
+    code, _, err = _cli([*base, "--resume"], [ModelRefused("pause")])
+    assert code == cli.EXIT_RESUMABLE and f"host runner {runner_double.SPEC}" in err
+    code, _, err = _cli([*base, "--resume", "--runner", runner_double.ISOLATED_SPEC], [])
+    assert code == cli.EXIT_USAGE and "revise --runner" in err
     code, _, err = _cli(
         [*base, "--resume", "--runner", runner_double.SPEC, "--allow-command", "git status"], []
     )

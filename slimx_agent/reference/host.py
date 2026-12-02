@@ -26,9 +26,12 @@ from slimx_agent.actions import WRITE, ActionDescriptor, EffectLevel, Idempotenc
 from slimx_agent.capabilities.base import ObservationSink, Pack, observe
 from slimx_agent.capabilities.command import (
     DEFAULT_WALL_SECONDS,
+    RUNNER_FAULT,
     CommandRequest,
     CommandRunner,
+    checked_result,
     describe,
+    run_bounded,
     runs_isolated,
     workspace_change,
 )
@@ -42,6 +45,7 @@ from slimx_agent.objective import (
     FinishVerdict,
     Guidance,
     LeaseLost,
+    Observation,
     Proposal,
     Usage,
 )
@@ -87,10 +91,12 @@ def finish_check_pack(
     observations: ObservationSink,
     *,
     wall_seconds: int = DEFAULT_WALL_SECONDS,
+    remaining: Callable[[], float | None] = lambda: None,
 ) -> Pack:
-    """The host's own ``finish_check`` action: it runs exactly the configured command (no
-    arguments, so nothing can be appended to it) and never keeps a file change. Only the host
-    proposes it; the decider is told it is not available."""
+    """The host's own ``finish_check`` action: the runner runs exactly the configured command
+    (no arguments, so nothing can be appended to it) and keeps no file change. Only the host
+    proposes it; the decider is told it is not available. The wait for the runner is bounded
+    and its report checked as for ``run_command``."""
     argv = tuple(check)
     descriptor = ActionDescriptor(
         name=FINISH_CHECK,
@@ -109,9 +115,12 @@ def finish_check_pack(
 
     def handle(context: Any, run: Any, step: Any, profile: Any, /) -> dict[str, Any] | None:
         request = CommandRequest(argv=argv, shown=check_line(argv), wall_seconds=wall_seconds)
-        result = runner.run(
-            workspace, request, writes_allowed=lambda paths: "the finish check keeps no change"
-        )
+
+        def keeps_nothing(paths: Sequence[str]) -> str:
+            return "the finish check keeps no change"
+
+        result = run_bounded(runner, workspace, request, keeps_nothing, remaining=remaining)
+        result = checked_result(request, result, keeps_nothing)
         return observe(
             observations,
             describe(request, result),
@@ -121,6 +130,10 @@ def finish_check_pack(
         )
 
     return Pack((descriptor,), {FINISH_CHECK: handle})
+
+
+class RunnerFaultSeen(RuntimeError):
+    """The host's runner broke its contract on a step: the reference host pauses the run."""
 
 
 class StoreSink:
@@ -176,6 +189,14 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
 
     def mandate(self, run: RunRecord, /) -> Mandate:
         return self._mandate
+
+    def observe(self, run: RunRecord, step: StepRecord, observation: Observation, /) -> None:
+        """A step that failed because the host's runner broke its contract (a change the mandate
+        refuses, kept or made in the workspace, or changes kept without ``apply``) pauses the run
+        (``host_error``): the workspace may hold changes nobody admitted, and a member should
+        look before it goes on."""
+        if observation.status == "failed" and (step.error or "").startswith(RUNNER_FAULT):
+            raise RunnerFaultSeen(step.error)
 
     def check_lease(self) -> None:
         """Once the person interrupted a command, the drive stops as soon as that command's step

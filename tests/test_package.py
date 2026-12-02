@@ -264,16 +264,57 @@ def test_module_level_imports_stay_within_their_dependency_tier(module_name, thi
     assert third_party <= imported, (module_name, third_party - imported)
 
 
-# Modules that start processes or terminals, and the functions of os that do: none may appear
-# anywhere in the package (AGENTS.md: "This package executes no command"). Nothing is allowed.
-EXECUTING_MODULES = frozenset({"subprocess", "pty", "pexpect", "multiprocessing", "concurrent"})
+# Modules that start processes, terminals or browsers, and the functions of os that do: none may
+# appear anywhere in the package (AGENTS.md: "This package executes no command"). The scan is a
+# guard against reintroducing a runner by accident, not a proof: it sees direct imports of these
+# modules (aliased or not, or imported by a literal name through importlib.import_module or
+# __import__) and direct uses of these os functions (through os, an alias of it, or such an
+# import); a name computed at run time (getattr, ctypes) passes it.
+EXECUTING_MODULES = frozenset(
+    {"subprocess", "pty", "pexpect", "multiprocessing", "concurrent", "webbrowser"}
+)
 EXECUTING_OS = re.compile(r"^(system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*|startfile)$")
+_FOLLOWED = ("os", "asyncio", "importlib")
 
 
 def _execution_in(path: Path) -> list[str]:
-    """Every place in one source file that could start a process."""
+    """Every place in one source file that could start a process (see above)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    # What local names stand for: a followed module (import os as o) or an importer.
+    modules = {name: name for name in _FOLLOWED}
+    importers = {"__import__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(
+                {alias.asname: alias.name for alias in node.names if alias.asname}
+                if any(alias.name in _FOLLOWED for alias in node.names)
+                else {}
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            importers.update(
+                alias.asname or alias.name for alias in node.names if alias.name == "import_module"
+            )
+
+    def imported(call: ast.AST) -> str | None:
+        """The module a call imports by a literal name, if it is such a call."""
+        if not isinstance(call, ast.Call) or not call.args:
+            return None
+        first, func = call.args[0], call.func
+        if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+            return None
+        if isinstance(func, ast.Name) and func.id in importers:
+            return first.value
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "import_module"
+            and isinstance(func.value, ast.Name)
+            and modules.get(func.value.id) == "importlib"
+        ):
+            return first.value
+        return None
+
     found: list[str] = []
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for node in ast.walk(tree):
         names: list[str] = []
         if isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
@@ -283,8 +324,12 @@ def _execution_in(path: Path) -> list[str]:
                 names += [f"os.{alias.name}" for alias in node.names]
             if node.module == "asyncio":
                 names += [f"asyncio.{alias.name}" for alias in node.names]
+        elif isinstance(node, ast.Call) and (module := imported(node)):
+            names = [module]
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            names = [f"{node.value.id}.{node.attr}"]
+            names = [f"{modules.get(node.value.id, node.value.id)}.{node.attr}"]
+        elif isinstance(node, ast.Attribute) and (module := imported(node.value)):
+            names = [f"{module}.{node.attr}"]
         for name in names:
             root, _, attribute = name.partition(".")
             if (
@@ -317,14 +362,31 @@ def test_the_execution_scan_sees_what_it_must(tmp_path):
             "import os\nos.posix_spawn('x', [], {})\n",
             "import asyncio\nasyncio.create_subprocess_exec('x')\n",
             "from concurrent.futures import ProcessPoolExecutor\n",
+            # Round 6: aliases, imports by a literal name, and a browser.
+            "import os as o\no.system('x')\n",
+            "from os import system as s\ns('x')\n",
+            "import importlib\nimportlib.import_module('subprocess').run(['x'])\n",
+            "import importlib as il\nil.import_module('pty')\n",
+            "from importlib import import_module as im\nim('multiprocessing')\n",
+            "__import__('subprocess').run(['x'])\n",
+            "__import__('os').execv('x', ['x'])\n",
+            "import webbrowser\nwebbrowser.open('file:///x')\n",
         )
     ):
         probe = tmp_path / f"probe_{number}.py"
         probe.write_text(source, encoding="utf-8")
         assert _execution_in(probe), source
-    clean = tmp_path / "clean.py"
-    clean.write_text("import os\nos.replace('a', 'b')\n", encoding="utf-8")
-    assert _execution_in(clean) == []
+    for number, source in enumerate(
+        (
+            "import os\nos.replace('a', 'b')\n",
+            "import os as o\no.replace('a', 'b')\n",
+            "import importlib\nimportlib.import_module(name)\n",
+            "__import__('json').dumps({})\n",
+        )
+    ):
+        clean = tmp_path / f"clean_{number}.py"
+        clean.write_text(source, encoding="utf-8")
+        assert _execution_in(clean) == [], source
 
 
 def test_no_agent_frameworks_anywhere():

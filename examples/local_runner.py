@@ -11,17 +11,19 @@ SlimX-Agent decides, governs and records commands; it never runs one. This modul
 host's side of that looks like at its simplest: it implements the
 :class:`~slimx_agent.capabilities.command.CommandRunner` port and attests nothing, so the
 mandate labels its commands "(no isolation)", never replays them and never lets ``*`` admit
-them. Use it from the command line with::
+them. Use it from the command line, from a path outside the workspace (the command line refuses
+a runner the agent could have written), with::
 
-    slimx-agent run ... --runner examples/local_runner.py:make_runner --allow-command PREFIX
+    slimx-agent run ... --runner /opt/runners/local_runner.py:make_runner --allow-command PREFIX
 
 What it does, as conveniences rather than guarantees: each command runs in a temporary copy of
 the workspace, with an explicit minimal environment (never this process's; credential, loader
 and interpreter variables refused), a wall-clock limit that kills its process group, and output
 read as it streams (head and tail kept in memory, never a file) with the process group killed
 past a hard cap. Only with ``apply: true`` are the changes in the copy written back, and only
-the ones the mandate's file rule allows (``writes_allowed``). Ctrl-C while a command runs ends
-its process group, and the step settles as failed (``interrupted`` tells the host to stop).
+the ones the mandate's file rule allows (``writes_allowed``). Ctrl-C while a command runs makes
+the package call ``interrupt()``, which ends the command's process group; the step settles as
+failed (``interrupted`` tells the host to stop).
 
 What it does not close: a command that starts its own session (``setsid``, a daemon) outlives
 the kill; a command can read any file this user can, the run's state directory and, unless the
@@ -216,6 +218,16 @@ class UnisolatedLocalRunner:
         self.max_bytes = max_bytes
         # Set when the person interrupted a running command: the host stops the drive.
         self.interrupted = False
+        self._process: subprocess.Popen[bytes] | None = None
+
+    def interrupt(self) -> None:
+        """The person interrupted the process (SIGINT) while a command ran: end the command's
+        process group now (the command runs in its own session, so the terminal's signal reached
+        only the host process). The command's step then settles as failed."""
+        self.interrupted = True
+        process = self._process
+        if process is not None:
+            _kill_group(process)
 
     def environment(self, request: CommandRequest, scratch: Path) -> dict[str, str]:
         """The command's whole environment: built here, never inherited."""
@@ -308,12 +320,13 @@ class UnisolatedLocalRunner:
         except OSError as exc:
             raise CommandRefused(f"cannot start {request.argv[0]!r}: {exc.strerror}") from None
         assert process.stdout is not None
+        self._process = process
         kept = _KeptOutput(self.output_bytes)
         timed_out = overflow = False
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                while True:
+                while not self.interrupted:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
@@ -329,20 +342,16 @@ class UnisolatedLocalRunner:
                     if kept.size > self.max_output_bytes:
                         overflow = True
                         break
-        except KeyboardInterrupt:
-            # The command runs in its own session, so the terminal's SIGINT reached only this
-            # process: end the command's process group before anything else.
+        finally:
+            self._process = None
             _kill_group(process)
             process.wait()
             process.stdout.close()
-            self.interrupted = True
+        if self.interrupted:
             raise CommandInterrupted(
                 "interrupted (SIGINT): the command's process group was ended and the changes in "
                 "its copy were discarded (anything it changed outside the copy is not known)"
-            ) from None
-        _kill_group(process)
-        process.wait()
-        process.stdout.close()
+            )
         exit_code = None if timed_out or overflow else process.returncode
         return exit_code, timed_out, kept.text(), kept.size, overflow
 

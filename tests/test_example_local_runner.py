@@ -17,6 +17,7 @@ from example_runner import PATH as EXAMPLE
 from example_runner import module, runner
 
 import slimx_agent
+from slimx_agent.capabilities import command
 from slimx_agent.capabilities.command import CommandRefused, CommandRequest, describe
 from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.mandate import Budgets, Mandate, ResourceScope
@@ -295,19 +296,24 @@ def test_a_command_that_cannot_start_or_a_workspace_too_large_is_refused(ws):
 
 
 def test_sigint_ends_the_command_s_process_group_and_settles_the_step(tmp_path, monkeypatch):
+    # The runner runs in a worker thread; the person's Ctrl-C reaches the waiting main thread,
+    # and the pack asks the runner to stop (its interrupt()).
     example = module()
     pid_file = tmp_path / "pid"
-    real = example.selectors.DefaultSelector
+    real_wait = command._wait
+    waits: list[float] = []
 
-    class Interrupted(real):  # type: ignore[misc, valid-type]
-        def select(self, timeout: float | None = None) -> Any:
+    def interrupted_wait(done: Any, seconds: float) -> bool:
+        waits.append(seconds)
+        if len(waits) == 1:
             for _ in range(500):  # until the command has started
                 if pid_file.exists() and pid_file.read_text():
                     break
                 time.sleep(0.01)
             raise KeyboardInterrupt
+        return bool(real_wait(done, seconds))
 
-    monkeypatch.setattr(example.selectors, "DefaultSelector", Interrupted)
+    monkeypatch.setattr(command, "_wait", interrupted_wait)
     root = tmp_path / "w"
     root.mkdir()
     local = runner()
@@ -316,8 +322,8 @@ def test_sigint_ends_the_command_s_process_group_and_settles_the_step(tmp_path, 
     )
     request = CommandRequest(argv=("python", "-c", script), shown="python -c ...")
     with pytest.raises(example.CommandInterrupted, match="process group was ended"):
-        local.run(Workspace(root), request, writes_allowed=lambda paths: None)
-    assert local.interrupted
+        command.run_bounded(local, Workspace(root), request, lambda paths: None)
+    assert local.interrupted and waits[1] == command.INTERRUPT_GRACE_SECONDS
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
 

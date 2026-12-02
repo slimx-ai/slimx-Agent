@@ -10,8 +10,11 @@ next action boundary.
 SlimX-Agent never runs a command. Commands are off unless ``--runner MODULE_OR_PATH:CALLABLE``
 names the host's runner: a callable that takes the workspace root and returns a
 :class:`~slimx_agent.capabilities.command.CommandRunner`, which runs them and states what it
-attests. ``examples/local_runner.py`` in the source repository is such a runner for disposable
-environments only: it runs commands on the machine, as the user, with no isolation.
+attests (taken on its word: choosing a trustworthy runner is the host's responsibility). It must
+come from outside the workspace, and it belongs to the run: a resume loads the one stored with
+it, and ``slimx-agent revise --runner`` (recorded) changes it. ``examples/local_runner.py`` in
+the source repository is such a runner for disposable environments only: it runs commands on
+the machine, as the user, with no isolation.
 """
 
 from __future__ import annotations
@@ -43,9 +46,11 @@ from slimx_agent.reference.run import (
     COMMAND_GRANT,
     DEFAULT_PROTECTED,
     RunOutcome,
+    inside,
     load_config,
     reference_mandate,
     run_objective,
+    settled_config,
 )
 from slimx_agent.reference.state import GuidanceInbox
 
@@ -56,8 +61,10 @@ EXIT_RESUMABLE = 3
 
 RUNNER_HELP = (
     "the host's command runner, MODULE:CALLABLE or PATH.py:CALLABLE: a callable that takes the "
-    "workspace root and returns a CommandRunner. SlimX-Agent never runs a command itself: the "
-    "runner does, and states whether it attests isolation. Without it no command runs. "
+    "workspace root and returns a CommandRunner, from outside the workspace (one there is "
+    "refused). SlimX-Agent never runs a command itself: the runner does, and states whether it "
+    "attests isolation, which is taken on its word. Without it no command runs. The run keeps "
+    "it: a resume uses it, and only `slimx-agent revise --runner` changes it. "
     "examples/local_runner.py:make_runner (source repository) runs commands ON THIS MACHINE, AS "
     "THIS USER, WITH NO ISOLATION and is not a security boundary: use it only in a disposable "
     "environment such as a throwaway container"
@@ -188,6 +195,12 @@ def build_parser() -> argparse.ArgumentParser:
                 "--max-model-calls",
             ):
                 member.add_argument(flag, type=int)
+            member.add_argument(
+                "--runner",
+                metavar="MODULE_OR_PATH:CALLABLE",
+                help="replace the run's host runner (recorded); the next resume loads it and "
+                "records what it attests anew",
+            )
     return parser
 
 
@@ -342,17 +355,69 @@ def printable(text: str) -> str:
     )
 
 
+def _split_runner(spec: str) -> tuple[str, str, bool]:
+    """``(target, callable, is_path)`` of a ``--runner`` value."""
+    target, colon, name = spec.strip().rpartition(":")
+    if not colon or not target or not name:
+        raise UsageError("--runner takes MODULE_OR_PATH:CALLABLE")
+    return target, name, target.endswith(".py") or os.sep in target or "/" in target
+
+
+def runner_reference(spec: str) -> str:
+    """The reference stored with a run for a ``--runner`` value: a file's resolved path (so a
+    resume from anywhere names the same file), or the module name as given."""
+    target, name, is_path = _split_runner(spec)
+    return f"{Path(target).resolve()}:{name}" if is_path else f"{target}:{name}"
+
+
+def _module_locations(name: str) -> list[Path]:
+    """Where the module ``name`` and every package above it would be loaded from, found
+    without importing (and so without running) any of them: the module's file and each
+    package's directories, as the import system would resolve them now."""
+    found: list[Path] = []
+    search: list[str] | None = None
+    parts = name.split(".")
+    for index in range(len(parts)):
+        fullname = ".".join(parts[: index + 1])
+        loaded = sys.modules.get(fullname)
+        spec = getattr(loaded, "__spec__", None) if loaded is not None else None
+        if spec is None:
+            for finder in sys.meta_path:
+                find = getattr(finder, "find_spec", None)
+                spec = find(fullname, search) if callable(find) else None
+                if spec is not None:
+                    break
+        if spec is None:
+            raise UsageError(f"--runner: no module {fullname}")
+        if spec.origin and spec.has_location:
+            found.append(Path(spec.origin))
+        locations = list(spec.submodule_search_locations or ())
+        found.extend(Path(location) for location in locations)
+        search = locations
+    return found
+
+
 def load_runner(spec: str, workspace: str | os.PathLike[str]) -> CommandRunner:
     """The host's runner named by ``--runner``: ``MODULE:CALLABLE`` (imported by name) or
     ``PATH.py:CALLABLE`` (loaded from that file). The callable takes the workspace root and
     returns a :class:`~slimx_agent.capabilities.command.CommandRunner`. Loading it runs the
-    host's code; the package itself runs no command."""
-    target, colon, name = spec.rpartition(":")
-    if not colon or not target or not name:
-        raise UsageError("--runner takes MODULE_OR_PATH:CALLABLE")
+    host's code; the package itself runs no command.
+
+    A runner the agent could have written is refused before any of it runs: a file inside the
+    workspace, or a module (or a package above it) that the import system would load from
+    inside the workspace, judged by the identity of each directory, never by spelling."""
+    target, name, is_path = _split_runner(spec)
+    root = Path(workspace).resolve()
+    places = [Path(target).resolve()] if is_path else _module_locations(target)
+    for place in places:
+        if inside(place.resolve(), root):
+            raise UsageError(
+                f"--runner: {place} lies inside the workspace, where the agent can write; the "
+                "host's runner must come from outside it"
+            )
     try:
-        if target.endswith(".py") or os.sep in target or "/" in target:
-            path = Path(target).resolve()
+        if is_path:
+            path = places[0]
             if not path.is_file():
                 raise UsageError(f"--runner: no file {target}")
             key = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
@@ -367,7 +432,7 @@ def load_runner(spec: str, workspace: str | os.PathLike[str]) -> CommandRunner:
         factory = getattr(module, name, None)
         if not callable(factory):
             raise UsageError(f"--runner: {target} has no callable {name!r}")
-        runner = factory(Path(workspace).resolve())
+        runner = factory(root)
     except UsageError:
         raise
     except Exception as exc:  # noqa: BLE001 - a runner that cannot be set up is a setup error
@@ -378,33 +443,45 @@ def load_runner(spec: str, workspace: str | os.PathLike[str]) -> CommandRunner:
 
 
 def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err: TextIO) -> int:
-    commands = bool(args.runner)
-    if (args.allow_command or args.check) and not commands:
+    given = runner_reference(args.runner) if args.runner else None
+    if (args.allow_command or args.check) and not given:
         raise UsageError(
             "--allow-command and --check need a runner: SlimX-Agent never runs a command "
             "itself; name the host's runner with --runner"
         )
-    if commands and not args.resume and not (args.allow_command or args.check):
+    if given and not args.resume and not (args.allow_command or args.check):
         raise UsageError("--runner needs at least one --allow-command or a --check")
     state_dir = Path(args.state_dir) if args.state_dir else default_state_dir(args.workspace)
     stored: dict[str, Any] | None = None
     mandate: Mandate | None = None
+    reference = given
     if args.resume:
-        stored = load_config(state_dir)
-        if stored.get("check") and not commands:
-            raise UsageError("this run verifies its finish with a command: resume it with --runner")
+        # The journal is the record: run.json is checked against it (and restored from it when
+        # a process stopped before writing it) before anything reads it.
+        stored, notice = settled_config(state_dir)
+        if notice:
+            err.write(f"slimx-agent: {notice}.\n")
         _refuse_mandate_flags(args, stored)
+        if stored.get("runner") is not None:  # the run's own; a different one needs a revision
+            if given is not None and given != stored["runner"]:
+                raise UsageError(
+                    f"this run uses the runner {stored['runner']}, not {given}: change it with "
+                    "`slimx-agent revise --runner` (recorded), then resume"
+                )
+            reference = stored["runner"]
+        if stored.get("check") and not reference:
+            raise UsageError("this run verifies its finish with a command: resume it with --runner")
         objective = _objective(args, stored)
     else:
         objective = _objective(args, stored)
         mandate = _mandate(args, objective)
     model = model_factory(args)
     runner = None
-    if commands:
+    if reference:
         # Before a host runner can start anything: a command must not read this process's
         # environment (the provider key) through /proc/$PPID/environ.
         make_process_undumpable()
-        runner = load_runner(args.runner, args.workspace)
+        runner = load_runner(reference, args.workspace)
 
     def announce(summary: str) -> None:
         # The mandate as the run applies it, one line per action it can propose (the same text
@@ -416,7 +493,7 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
                 if runs_isolated(runner)
                 else "it attests NO isolation: a command can reach whatever that runner can"
             )
-            err.write(f"Commands run through the host runner {args.runner}; {attests}.\n")
+            err.write(f"Commands run through the host runner {reference}; {attests}.\n")
 
     try:
         outcome = run_objective(
@@ -432,6 +509,7 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
             max_model_calls=args.max_model_calls,
             started_by="slimx-agent run --resume" if args.resume else "slimx-agent run",
             announce=announce,
+            runner_ref=reference,
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from None
@@ -454,6 +532,7 @@ def _member(args: argparse.Namespace, out: TextIO) -> int:
     from slimx_agent.reference import member
 
     state_dir = _state_dir_of(args)
+    notices: list[str] = []
     if args.command == "revise":
         changes = member.revise(
             state_dir,
@@ -469,6 +548,8 @@ def _member(args: argparse.Namespace, out: TextIO) -> int:
                 "max_tokens": args.max_tokens,
             },
             max_model_calls=args.max_model_calls,
+            runner=runner_reference(args.runner) if args.runner else None,
+            notices=notices,
         )
         lines = [f"revised: {change}" for change in changes] or ["nothing changed"]
         payload: Any = changes
@@ -476,7 +557,11 @@ def _member(args: argparse.Namespace, out: TextIO) -> int:
         if args.command == "pending":
             items = member.pending(state_dir)
         elif args.command == "approve":
-            items = [member.approve(state_dir, args.step, allow_always=args.allow_always)]
+            items = [
+                member.approve(
+                    state_dir, args.step, allow_always=args.allow_always, notices=notices
+                )
+            ]
         elif args.command == "resolve":
             items = [member.resolve(state_dir, args.step, happened=args.happened)]
         else:
@@ -513,6 +598,7 @@ def _member(args: argparse.Namespace, out: TextIO) -> int:
     if args.json:
         out.write(json.dumps(payload, indent=2) + "\n")
     else:
+        lines = [f"note: {notice}" for notice in notices] + lines
         out.write("\n".join(printable(line) for line in lines) + "\n")
     return EXIT_COMPLETED
 

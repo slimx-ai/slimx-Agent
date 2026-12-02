@@ -222,7 +222,9 @@ effective mandate (`Mandate.effective(policy).digest()`).
   output references say `workspace_changed: "listed"` with `changed_count` and `deleted_count`
   of 0) settles with an outcome the run had not seen before, and at a pause, an ask and the
   start of a drive. So a read repeated after a real change is progress, while a write, an
-  edit, a command or a refused action repeated with the same outcome never is.
+  edit, a command or a refused action repeated with the same outcome never is. This sees loops
+  that repeat an outcome; a loop whose outcome differs every time is new each time, and the
+  run's budgets bound it.
 - `mandate_summary`: the effective mandate in plain language, generated from the mandate by one
   function (`slimx_agent.mandate.describe_mandate`); it never comes from model output or
   observations. It says only what `evaluate` enforces: one line per available action with its
@@ -423,11 +425,13 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   rolling progress log and working notes in its checkpoint, and refers to oversized observations
   by reference instead of inlining them. Every request is assembled against one budget (the
   model's context less its output reserve) that counts the messages and the declared tool
-  schemas: the mandatory parts (rules, reply format, the objective and mandate summary down to
-  fixed floors, the notes, one action) come first, and when they alone do not fit no request is
-  made and the decider raises `DeciderBudgetExhausted("context", ...)`; the rest is granted in
-  priority order. An action the model describes, or names in a call it gets wrong, is declared
-  as a tool on the following requests (a bounded, most-recent set).
+  schemas, at `chars_per_token` characters per token with every character outside ASCII counted
+  as a whole token: the mandatory parts (rules, reply format, the objective and mandate summary
+  down to fixed floors, the notes, one action) come first, and when they alone do not fit no
+  request is made and the decider raises `DeciderBudgetExhausted("context", ...)`; the rest is
+  granted in priority order. A later turn cut to fit closes an observation block the cut leaves
+  open. An action the model describes, or names in a call it gets wrong, is declared as a tool
+  on the following requests (a bounded, most-recent set).
 - **Capability packs** (`slimx_agent.capabilities`) are descriptors plus handlers a host can
   register: `workspace` (list, read, search, write, edit; every path confined to one directory
   by walking directory descriptors without following links, exact spelling only, regular
@@ -438,7 +442,12 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   line) runs an objective on one directory without a host application; commands run only
   through a runner its caller supplies. Its finish check is a deferred verdict: it queues the
   check command as its own `finish_check` action, run by that runner, and decides the next
-  finish on an unchanged workspace from that action's exit code.
+  finish on an unchanged workspace from that action's exit code. Its journal is the record of
+  the run's configuration: `agent.run.created`, `agent.run.resumed`, `agent.mandate.revised`
+  and `agent.budget.revised` carry the whole configuration (`config`) and its digest
+  (`state_digest`), and `run.json` is written after, as their copy; a `run.json` that differs
+  from what the journal last recorded is restored from it (and the outcome says so), and one the
+  journal cannot restore (an earlier version recorded only the digest) is refused.
 
 ## Command execution
 
@@ -454,15 +463,48 @@ set to any value now fails with that explanation. Remove the variable and the wo
 
 The package itself executes no command either: it ships the `CommandRunner` port
 (`slimx_agent.capabilities.command`), the `run_command` and `finish_check` actions and the
-mandate's command rules, and no runner. A test scans the package source for anything that could
-start a process (`subprocess`, `pty`, `os.exec*`, `os.spawn*`, `os.system`, `os.fork*`,
-`asyncio.create_subprocess_*`, process pools) and the distribution check refuses a wheel that
-ships the example runner. A host passes its runner to `run_objective(runner=...)`, and the
-command line loads one with `--runner MODULE_OR_PATH:CALLABLE`. A runner states what it
+mandate's command rules, and no runner. A test scans the package source as a guard against
+reintroducing a runner by accident, not a proof: it rejects direct imports of the modules that
+start processes or a browser (`subprocess`, `pty`, `pexpect`, process pools, `webbrowser`;
+aliased, or imported by a literal name through `importlib.import_module` or `__import__`) and
+direct uses of the `os` functions that do (`os.exec*`, `os.spawn*`, `os.system`, `os.fork*`,
+`asyncio.create_subprocess_*`), and the distribution check refuses a wheel that ships the
+example runner. A host passes its runner to `run_objective(runner=...)`, and the command line
+loads one with `--runner MODULE_OR_PATH:CALLABLE`, refusing a file inside the workspace, or a
+module the import system would load from there, before any of it runs. A runner states what it
 attests: `isolated = True` for an attested isolated runner; anything else is labelled "(no
-isolation)", never replayed, and never admitted by a mandate's `*`. The repository's
-`examples/local_runner.py` (not in the wheel) runs commands on the machine, as the user, with
-no isolation; it is for disposable environments only and attests nothing.
+isolation)", never replayed, and never admitted by a mandate's `*`. The package takes a
+runner's attestation on its word: choosing a trustworthy runner is the host's responsibility.
+The repository's `examples/local_runner.py` (not in the wheel) runs commands on the machine, as
+the user, with no isolation; it is for disposable environments only and attests nothing.
+
+A runner MUST:
+
+- ask `writes_allowed` for every file before it keeps a change in the workspace, and keep
+  nothing it refuses;
+- run a command without `apply` so that its changes are not kept (on a copy, for example);
+- stop a command at the request's `wall_seconds`;
+- bound the output it returns;
+- list every change it keeps in the workspace (`changed`, `deleted`) and every change it sees
+  made there directly (`direct_changes`), or report `changes_listed=False`.
+
+The package cannot ensure any of these, and checks what it cheaply can. It clips the output a
+runner returns to `MAX_OUTPUT_CHARS`. It waits for the runner no longer than the command's wall
+limit plus `RUNNER_GRACE_SECONDS` (30), or what remains of the run's wall budget when less;
+past that the outcome is unknown (`StepOutcomeUnknown`: the run pauses resumably), the call is
+not cancelled, and no other command goes through that runner in the process until it returns.
+It checks every path a runner reports changed in the workspace against the mandate's write
+verdict: a change the mandate refuses, kept or made directly, or changes kept without `apply`,
+is a host fault (`RunnerContractViolation`, an error starting `host runner fault`) that fails
+the step loudly and is never treated as applied; the reference host then pauses the run
+(`host_error`). When the person interrupts the process while a command runs, the package calls
+the runner's `interrupt()`, when it has one, and sets its `interrupted`.
+
+The reference host stores the runner's reference with the run (`run.json`, journaled with the
+rest of the configuration): a resume uses it and refuses a different one, and only a member's
+revision (`slimx-agent revise --runner`, recorded) changes it. What the runner attests is
+journaled when the run is created and at every resume; a runner that attested no isolation
+when the run started may not claim isolation on a resume unless a member revised the run.
 
 ## Streaming
 

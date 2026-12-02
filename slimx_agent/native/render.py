@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Final
@@ -133,10 +134,25 @@ def index_line(descriptor: ActionDescriptor) -> str:
     return f"- {descriptor.name}: {summary} (call {DESCRIBE_ACTION} for its input)"
 
 
-def spec_size(spec: ActionSpec) -> int:
-    """What one declared tool adds to a request, in characters: its name, its description and
-    its input schema (as JSON)."""
-    return len(spec.name) + len(spec.description) + len(json.dumps(spec.input_schema))
+def weighted_size(text: str, chars_per_token: float = 3.0) -> int:
+    """``text``'s size in the context budget's units: characters, at ``chars_per_token`` per
+    token. A character outside ASCII counts as a whole token (``chars_per_token`` characters),
+    since CJK text and emoji take about a token per character or more."""
+    if text.isascii():
+        return len(text)
+    wide = len(text) - len(text.encode("ascii", "ignore"))
+    return len(text) + math.ceil(wide * (chars_per_token - 1))
+
+
+def spec_size(spec: ActionSpec, chars_per_token: float = 3.0) -> int:
+    """What one declared tool adds to a request, in the budget's units (:func:`weighted_size`):
+    its name, its description and its input schema (as JSON, where a character outside ASCII
+    is escaped)."""
+    return (
+        weighted_size(spec.name, chars_per_token)
+        + weighted_size(spec.description, chars_per_token)
+        + len(json.dumps(spec.input_schema))
+    )
 
 
 def action_spec(descriptor: ActionDescriptor) -> ActionSpec:

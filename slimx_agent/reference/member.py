@@ -15,12 +15,14 @@ recorded on the journal, so the journal alone explains the run:
 - :func:`deny` declines one parked action: it is skipped with ``reason_code: declined`` and the
   decider sees the member's reason.
 - :func:`revise` changes the stored mandate (protected paths added or removed, allowed commands,
-  scope, budgets) and the run's model-call budget, recorded as ``agent.mandate.revised`` with
-  the old and new digests and what changed (``agent.budget.revised`` for budgets). The next
-  drive works under it.
+  scope, budgets), the run's model-call budget and its host runner, recorded as
+  ``agent.mandate.revised`` with the old and new digests and what changed
+  (``agent.budget.revised`` for budgets). The next drive works under it.
 
-Every revision records the new ``run.json``'s state digest, and each command that revises (and
-every resume) refuses a ``run.json`` that is not the one the journal last recorded.
+The journal is the record: every revision journals the whole new configuration with its digest
+first, and ``run.json`` is written after, as its copy. Each command that revises (and every
+resume) restores a ``run.json`` that is not the one the journal last recorded (and says so), and
+refuses one the journal cannot restore (an earlier version recorded only its digest).
 """
 
 from __future__ import annotations
@@ -37,14 +39,14 @@ from slimx_agent.actions import exact_command
 from slimx_agent.mandate import REASON_COMMAND_NOT_IN_SCOPE, Mandate, reason_text
 from slimx_agent.native.ports import OBSERVATION_REF
 from slimx_agent.native.render import arguments_text
-from slimx_agent.reference.run import AskedAction, load_config
+from slimx_agent.reference.host import COMMAND_GRANT
+from slimx_agent.reference.run import AskedAction
 from slimx_agent.reference.state import (
     FileObservations,
     StateLock,
-    config_digest,
     record_revision,
     save_config,
-    verify_config,
+    settle_config,
 )
 from slimx_agent.reference.store import JsonlRunStore, StepRecord
 
@@ -54,7 +56,8 @@ REASON_DECLINED = "declined"
 @contextmanager
 def _locked(state_dir: str | os.PathLike[str]) -> Iterator[tuple[JsonlRunStore, str]]:
     directory = Path(state_dir).resolve()
-    load_config(directory)
+    if not (directory / "journal.jsonl").is_file():
+        raise ValueError(f"no run to resume in {state_dir}")
     lock = StateLock(directory)
     try:
         store = JsonlRunStore(directory / "journal.jsonl")
@@ -176,10 +179,13 @@ def approve(
     *,
     actor: str = "local-user",
     allow_always: bool = False,
+    notices: list[str] | None = None,
 ) -> AskedAction:
     """Approve a parked action, bound to the digests it was asked under. With ``allow_always``
     (a command only), the member also revises the mandate to allow exactly that command line
-    from now on, recorded as ``agent.mandate.revised``: one move, by the member only."""
+    from now on, recorded as ``agent.mandate.revised``: one move, by the member only.
+    ``notices`` collects what the member should know (``run.json`` restored from the
+    journal)."""
     directory = Path(state_dir).resolve()
     with _locked(directory) as (store, run_id):
         step = _parked(store, run_id, step_id)
@@ -196,8 +202,7 @@ def approve(
                     "--allow-always is for a command that waits only because it is not an "
                     f"allowed command; this one waits for: {reason_text(code)} ({code})"
                 )
-            config = load_config(directory)
-            verify_config(store, run_id, config)
+            config = _settled(directory, store, run_id, notices)
             old = Mandate.from_wire(config.get("mandate"))
             new = replace(
                 old,
@@ -209,15 +214,9 @@ def approve(
             calls = config.get("max_model_calls")
             revised = {**config, "mandate": new.to_wire()}
             by = "slimx-agent approve --allow-always"
+            # The journal records the new configuration first; run.json is its copy.
             if record_revision(
-                store,
-                run_id,
-                config,
-                new.to_wire(),
-                calls,
-                by=by,
-                actor=actor,
-                state_digest=config_digest(revised),
+                store, run_id, config, new.to_wire(), calls, by=by, actor=actor, revised=revised
             ):
                 save_config(directory, revised)
         store.set_step_state(step.id, "approved")
@@ -269,15 +268,24 @@ def revise(
     disallow_commands: Sequence[str] = (),
     budgets: dict[str, int | None] | None = None,
     max_model_calls: int | None = None,
+    runner: str | None = None,
     actor: str = "local-user",
     by: str = "slimx-agent revise",
+    notices: list[str] | None = None,
 ) -> list[str]:
-    """Change the stored mandate; what changed (empty: nothing to record)."""
+    """Change the stored mandate (or the run's host runner); what changed (empty: nothing to
+    record). A new ``runner`` reference clears the isolation the old runner attested: the next
+    resume records what the new one attests. ``notices`` collects what the member should know
+    (``run.json`` restored from the journal)."""
     directory = Path(state_dir).resolve()
     with _locked(directory) as (store, run_id):
-        config = load_config(directory)
-        verify_config(store, run_id, config)
+        config = _settled(directory, store, run_id, notices)
         old = Mandate.from_wire(config.get("mandate"))
+        if runner is not None and COMMAND_GRANT not in old.grants:
+            raise ValueError(
+                "this run was started without commands, so its mandate grants none; a runner "
+                "cannot be added to it (start a new run)"
+            )
         protected = [p for p in old.scope.protected_paths if p not in set(unprotect)]
         allowed = [c for c in old.scope.allowed_commands if c not in set(disallow_commands)]
         new = replace(
@@ -294,16 +302,21 @@ def revise(
         )
         calls = max_model_calls if max_model_calls is not None else config.get("max_model_calls")
         revised = {**config, "mandate": new.to_wire(), "max_model_calls": calls}
+        if runner is not None and runner != config.get("runner"):
+            revised.update({"runner": runner, "runner_isolated": None})
+        # The journal records the new configuration first; run.json is its copy.
         changes = record_revision(
-            store,
-            run_id,
-            config,
-            new.to_wire(),
-            calls,
-            by=by,
-            actor=actor,
-            state_digest=config_digest(revised),
+            store, run_id, config, new.to_wire(), calls, by=by, actor=actor, revised=revised
         )
         if changes:
             save_config(directory, revised)
         return changes
+
+
+def _settled(
+    directory: Path, store: JsonlRunStore, run_id: str, notices: list[str] | None
+) -> dict[str, Any]:
+    config, notice = settle_config(directory, store, run_id)
+    if notice and notices is not None:
+        notices.append(notice)
+    return config

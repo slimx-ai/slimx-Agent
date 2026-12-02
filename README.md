@@ -80,9 +80,14 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
 ```
 
 **SlimX-Agent decides, governs and records commands; a host runs them.** The package executes
-no command (a test scans its source for anything that could start a process). Standalone use
-with commands needs a runner you supply: `--runner MODULE_OR_PATH:CALLABLE` names a callable
-that takes the workspace root and returns a `CommandRunner`. The repository's
+no command (a test scans its source as a guard against reintroducing a runner by accident, not
+a proof: it rejects direct imports of the modules that start processes and direct uses of the
+`os` functions that do). Standalone use with commands needs a runner you supply:
+`--runner MODULE_OR_PATH:CALLABLE` names a callable that takes the workspace root and returns a
+`CommandRunner`. It must come from outside the workspace: a file there, or a module or package
+the import system would load from there (through the current directory, for example), is
+refused before any of it runs. The package takes a runner's attestation (`isolated`) on its
+word: choosing a trustworthy runner is yours. The repository's
 `examples/local_runner.py` is such a runner for **disposable environments only** (a throwaway
 container): it runs commands on that machine, as that user, with no isolation, and it is not
 part of the installed package. Inside such a container:
@@ -111,10 +116,20 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   (the runner asks it); `'*'` (any command) is refused unless the runner attests isolation. The
   runner states what it attests: one that attests no isolation (the example) is labelled "(no
   isolation)" in the mandate summary and the action menu, and its commands are never replayed.
+  The runner is the run's: it is stored with the run and a resume uses it (a different
+  `--runner` is refused, naming `revise --runner`, which records the change), and what it
+  attests is recorded when the run starts and at every resume; a runner that attested no
+  isolation when the run started cannot claim isolation later unless a member revised the run.
+  Whatever the runner, the package clips the output it returns, waits for it no longer than
+  the command's wall limit plus 30 s (or what remains of the wall budget), after which the
+  outcome is unknown and the run pauses resumably, and checks every change it reports against
+  the mandate: a change the mandate refuses, kept or made directly in the workspace, or changes
+  kept without `apply`, fail the step as a host fault and pause the run (`host_error`).
   The command line makes itself non-dumpable before it loads a runner, so a command the runner
   starts cannot read the CLI's environment (your provider key) through `/proc`. Ctrl-C ends the
-  run resumably (exit 3); the example runner also ends a running command's process group and
-  settles its step as failed.
+  run resumably (exit 3); the package asks a runner that can be asked (`interrupt()`) to stop,
+  and the example runner then ends the running command's process group and settles its step as
+  failed.
 - **The finish check.** With `--check`, a finish is verified by having the runner run exactly
   that one command on the workspace as it is: the host queues its own `finish_check` action,
   the first finish on a new workspace state is deferred until it has run, and the run completes
@@ -129,12 +144,16 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` continues
   from a fresh process under the mandate the run has: a flag that would change it (`--scope`,
   `--protect`, `--allow-command`, a budget, a different `--check`) is refused, naming `revise`,
-  the one supported way to change a mandate, which the journal records. The journal records the
-  digest of the stored configuration (`run.json`: mandate, budgets, check) when the run is
-  created and at every member revision; a resume, `revise` and `approve --allow-always` refuse a
-  `run.json` that is not the one last recorded, saying it was changed outside `slimx-agent`.
-  That makes an out-of-band edit evident and refused; it does not protect the state directory
-  from a process running as you, which can rewrite the journal too (see the known limits).
+  the one supported way to change a mandate, which the journal records. The journal is the
+  record of the run's configuration (`run.json`: mandate, budgets, check, runner): the whole
+  configuration and its digest are journaled when the run is created, at every resume and at
+  every member revision, and `run.json` is written after, as its copy. A resume, `revise` and
+  `approve --allow-always` that find `run.json` other than what the journal last recorded (a
+  process stopped before writing it, or an edit outside `slimx-agent`) restore it from the
+  journal and say so; a run journaled by an earlier version, which recorded only the digest, is
+  refused instead. That makes an out-of-band edit evident and undone; it does not protect the
+  state directory from a process running as you, which can rewrite the journal too (see the
+  known limits).
   `slimx-agent guide --workspace ./demo "text"` posts guidance that the run takes at its next
   action boundary.
 - **Budgets count over the whole run**, across resumes: actions, decisions, model calls
@@ -177,19 +196,24 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   working set can then be stale until the file is read again.
 - **Requests that fit the model.** Every request the native strategy sends is assembled
   against one budget (the model's context less its output reserve), counting its system and
-  user text and, with native action calls, its tool schemas. The rules, the reply format, the
+  user text and, with native action calls, its tool schemas, at three characters per token
+  with every character outside ASCII counted as a whole token. The rules, the reply format, the
   objective and mandate summary down to fixed floors, the notes and one action are mandatory;
   when they alone do not fit, no request is made and the run pauses (`budget_exhausted`,
   `context`). The rest is granted in priority order (guidance, new observations, the working
   set, more actions, the index of the others, notes, the log, then the rest of the objective
   and summary). An action the model describes, or names in a call it gets wrong, is declared as
   a tool on the following requests, so a provider that accepts only declared tools can call it.
+  A later turn of a decision that must be cut to fit keeps an observation it cuts fenced: the
+  block's closing line follows the cut.
 - **Stall detection.** A read repeated after something really changed counts as progress; an
   action repeated with the same outcome never does. Only a write, an edit or a command with an
   outcome the run has not seen before (or a pause, an ask, a new drive) opens a new "epoch" in
   which a read is new information; a refused or skipped action, a command that reports it
-  changed nothing, and a note identical to one already recorded do not. So a loop of writes,
-  edits, commands or refusals pauses (`repeated_action` or `no_progress`) within a few actions.
+  changed nothing, and a note identical to one already recorded do not. So a loop that repeats
+  an outcome (of writes, edits, commands or refusals) pauses (`repeated_action` or
+  `no_progress`) within a few actions; a loop whose outcome differs every time (a write with a
+  counter, a command that prints the time) is new each time, and the run's budgets bound it.
   A resume of a stalled run gets no new allowance: the stall rule ends it again within a few
   decisions, and the run's budgets (actions, decisions, model calls) count across resumes.
 - **Names and bytes.** A file name that is not valid UTF-8 is listed escaped and marked, and
@@ -205,11 +229,11 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   `/proc/<parent>/cmdline` shows the state directory: being non-dumpable covers the CLI process
   only. The state directory is protected only by file permissions: a process running as you
   (with a runner that attests no isolation, any command the run executes) can rewrite
-  `run.json` and the journal together, and so forge its way to a wider mandate; the recorded
-  digest only makes an edit of `run.json` alone evident. Only a runner whose isolation keeps
-  commands away from the state directory closes that. An allowed command prefix admits any
-  options and settings after it (`python -m pytest -p ...` loads a plugin; an added environment
-  variable such as `PYTEST_ADDOPTS`, another working directory); use `=` for an exact
+  `run.json` and the journal together, and so forge its way to a wider mandate; the journal's
+  record only makes an edit of `run.json` alone evident (and undoes it). Only a runner whose
+  isolation keeps commands away from the state directory closes that. An allowed command prefix
+  admits any options and settings after it (`python -m pytest -p ...` loads a plugin; an added
+  environment variable such as `PYTEST_ADDOPTS`, another working directory); use `=` for an exact
   invocation, which admits only those words with no added environment from the workspace root;
   it still leaves the wall time and `apply` to the model (what an applied command changes is
   judged by the file scope), and the command itself reads whatever it reads (configuration
@@ -220,7 +244,8 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   start their own session (`setsid`) and outlive its kill, read any file you can, and cross
   mount points in its copy.
 - **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
-  arguments, so a `write_file` step holds the content it writes) and the engine's events; the
+  arguments, so a `write_file` step holds the content it writes) and the engine's events (the
+  run's whole configuration among them, at its creation, every resume and every revision); the
   strategy's checkpoint keeps its notes and a one-line log per action; `observations/` keeps
   the redacted, size-capped text each action observed so a resumed run can read it again;
   `usage.json` the metered model usage. No model prompt or reply is stored unless

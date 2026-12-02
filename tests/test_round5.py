@@ -162,12 +162,17 @@ def test_the_declared_set_is_bounded_and_keeps_the_newest():
 # --------------------------------------------------------------------------- P2b one budget
 
 
+def _weight(text: str) -> int:
+    """Characters at 3 per token, each character outside ASCII counted as a whole token."""
+    return len(text) + 2 * sum(not char.isascii() for char in text)
+
+
 def _request_size(request: ModelRequest) -> int:
-    """Everything a request carries, in characters: its messages and each declared tool's name,
-    description and input schema (as JSON)."""
-    text = sum(len(message.text) for message in request.messages)
+    """Everything a request carries, in the budget's units (:func:`_weight`): its messages and
+    each declared tool's name, description and input schema (as JSON)."""
+    text = sum(_weight(message.text) for message in request.messages)
     return text + sum(
-        len(spec.name) + len(spec.description) + len(json.dumps(spec.input_schema))
+        _weight(spec.name) + _weight(spec.description) + len(json.dumps(spec.input_schema))
         for spec in request.actions
     )
 
@@ -184,8 +189,18 @@ class Recorder:
         return self.replies.pop(0)
 
 
+# ASCII, CJK, accented and mixed text (round 6: a CJK character is about a token, not a third).
+_SAMPLES = (
+    "lorem ipsum ",
+    "検索結果の要約と次の手順 ",
+    "données à vérifier ",
+    "混合 mixed テキスト ",
+)
+
+
 def _text(chooser: random.Random, low: int, high: int) -> str:
-    return ("lorem ipsum " * (high // 12 + 1))[: chooser.randint(low, high)]
+    sample = chooser.choice(_SAMPLES)
+    return (sample * (high // len(sample) + 1))[: chooser.randint(low, high)]
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -344,7 +359,8 @@ def _run_with(runner: str, tmp_path: Any) -> tuple[int, str]:
         ("runner_double:SPEC", "has no callable"),
         ("runner_double:ScriptedRunner", "cannot set up"),
         ("builtins:str", "did not return a command runner"),
-        ("no_such_module_anywhere:make", "cannot set up"),
+        ("no_such_module_anywhere:make", "no module no_such_module_anywhere"),
+        ("runner_double.nothing_below:make", "no module runner_double.nothing_below"),
     ],
 )
 def test_the_cli_refuses_a_runner_it_cannot_set_up(tmp_path, spec, message):

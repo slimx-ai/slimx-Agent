@@ -22,6 +22,7 @@ from slimx_agent.capabilities.workspace import Workspace, WorkspaceError
 from slimx_agent.mandate import ASK, AUTO, Budgets, describe_mandate, evaluate
 from slimx_agent.model import ActionCall, ModelCapabilities, ModelReply
 from slimx_agent.reference import JsonlRunStore, cli, member, reference_mandate, run_objective
+from slimx_agent.reference.state import RESTORED
 
 CAPS = ModelCapabilities(native_actions=True, json_mode=True, context_tokens=32_000)
 
@@ -181,15 +182,71 @@ def _events(state: Path, kind: str) -> list[dict[str, Any]]:
     return [e["payload_json"] for e in store.events(store.runs()[0].id) if e["type"] == kind]
 
 
-def test_a_stored_mandate_edited_outside_slimx_agent_is_refused(ws, tmp_path):
-    state = tmp_path / "state"
-    _parked(ws, state)
-    (created,) = _events(state, contracts.RUN_CREATED)
-    assert created["state_digest"].startswith("sha256:") and created["mandate_digest"]
+def _widen(state: Path) -> None:
+    """Edit run.json outside slimx-agent, the way a process that can write there might."""
     config = json.loads((state / "run.json").read_text())
     config["mandate"]["scope"]["file_globs"] = ["**"]
     config["mandate"]["scope"]["protected_paths"] = []
     (state / "run.json").write_text(json.dumps(config))
+
+
+def _strip_journal(state: Path, *keys: str) -> None:
+    """Make the journal look as an earlier version wrote it: without ``keys`` on any event."""
+    journal = state / "journal.jsonl"
+    lines = []
+    for line in journal.read_text().splitlines():
+        entry = json.loads(line)
+        if entry["kind"] == "event":
+            for key in keys:
+                (entry["record"].get("payload_json") or {}).pop(key, None)
+        lines.append(json.dumps(entry, sort_keys=True))
+    journal.write_text("\n".join(lines) + "\n")
+
+
+def test_a_stored_mandate_edited_outside_slimx_agent_is_restored_from_the_journal(ws, tmp_path):
+    # Round 6 (S2): the journal is the record, so an edit it cannot explain is undone (and said),
+    # never adopted.
+    state = tmp_path / "state"
+    _parked(ws, state)
+    (created,) = _events(state, contracts.RUN_CREATED)
+    assert created["state_digest"].startswith("sha256:") and created["mandate_digest"]
+    original = json.loads((state / "run.json").read_text())
+    assert created["config"] == original
+    _widen(state)
+    hook = ("write_file", {"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\n"})
+    outcome = run_objective(
+        OBJECTIVE,
+        workspace=ws,
+        model=ScriptedModel([say("actions", hook)], MODES["actions"]),
+        state_dir=state,
+        resume=True,
+    )
+    assert outcome.evidence[0] == RESTORED
+    assert json.loads((state / "run.json").read_text()) == original
+    assert not (ws / ".git").exists() and not (ws / "docs" / "x.md").exists()
+    _widen(state)
+    notices: list[str] = []
+    member.revise(state, protect=["x/**"], notices=notices)
+    assert notices == [RESTORED]
+    assert json.loads((state / "run.json").read_text())["mandate"]["scope"]["file_globs"] == [
+        "src/**"
+    ]
+    _widen(state)
+    out, err = io.StringIO(), io.StringIO()
+    argv = ["run", "--workspace", str(ws), "--state-dir", str(state), "--resume"]
+    cli.main(argv, model_factory=lambda args: ScriptedModel([], CAPS), stdout=out, stderr=err)
+    assert "restored from the journal" in err.getvalue()
+    assert json.loads((state / "run.json").read_text())["mandate"]["scope"]["file_globs"] == [
+        "src/**"
+    ]
+
+
+def test_an_edit_a_digest_only_journal_cannot_explain_is_refused(ws, tmp_path):
+    # A run journaled by an earlier version records the digest but not the configuration.
+    state = tmp_path / "state"
+    _parked(ws, state)
+    _strip_journal(state, "config")
+    _widen(state)
     hook = ("write_file", {"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\n"})
     with pytest.raises(ValueError, match="changed outside slimx-agent") as refused:
         run_objective(
@@ -233,13 +290,8 @@ def test_a_run_whose_journal_records_no_state_digest_still_resumes(ws, tmp_path)
     # Created before the digest was recorded: accepted, and recorded from now on.
     state = tmp_path / "state"
     _parked(ws, state)
-    journal = state / "journal.jsonl"
-    lines = []
-    for line in journal.read_text().splitlines():
-        entry = json.loads(line)
-        entry.get("payload_json", {}).pop("state_digest", None)
-        lines.append(json.dumps(entry))
-    journal.write_text("\n".join(lines) + "\n")
+    _strip_journal(state, "state_digest", "config")
+    assert not _events(state, contracts.RUN_CREATED)[0].get("state_digest")
     done = run_objective(
         OBJECTIVE,
         workspace=ws,

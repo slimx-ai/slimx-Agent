@@ -45,7 +45,6 @@ from slimx_agent.reference.host import (
 )
 from slimx_agent.reference.state import (
     DEFAULT_CALL_SECONDS,
-    STATE_DIGEST,
     DeadlineModel,
     FileCheckpoints,
     FileObservations,
@@ -55,11 +54,11 @@ from slimx_agent.reference.state import (
     RecordingModel,
     StateLock,
     UsageMeter,
-    config_digest,
+    config_record,
     private_directory,
     record_revision,
     save_config,
-    verify_config,
+    settle_config,
 )
 from slimx_agent.reference.store import InMemoryRunStore, JsonlRunStore, RunRecord
 from slimx_agent.tools import ToolRegistry
@@ -211,10 +210,15 @@ class _State:
             self.lock = None
 
 
-def _within(path: Path, root: Path) -> bool:
+def inside(path: Path, root: Path) -> bool:
     """Whether ``path`` is ``root`` or lies below it, judged by the identity (device and inode)
     of every existing ancestor, never by spelling: on a case-insensitive filesystem, or through
     a link, one directory has many spellings."""
+    return _within(path, root)
+
+
+def _within(path: Path, root: Path) -> bool:
+    """See :func:`inside`."""
     found = os.stat(root)
     identity = (found.st_dev, found.st_ino)
     for candidate in (path, *path.parents):
@@ -257,6 +261,24 @@ def _open_state(state_dir: str | os.PathLike[str] | None, root: Path) -> _State:
         raise
 
 
+def settled_config(state_dir: str | os.PathLike[str]) -> tuple[dict[str, Any], str]:
+    """The stored configuration of the run in ``state_dir``, checked against its journal under
+    the state lock (and restored from the journal when ``run.json`` is not the configuration it
+    last recorded), with a notice saying so ("" when there is nothing to say)."""
+    directory = Path(state_dir).resolve()
+    if not (directory / "journal.jsonl").is_file():
+        raise ValueError(f"no run to resume in {state_dir}")
+    lock = StateLock(directory)
+    try:
+        store = JsonlRunStore(directory / "journal.jsonl")
+        runs = store.runs()
+        if not runs:
+            raise ValueError(f"no run to resume in {state_dir}")
+        return settle_config(directory, store, runs[0].id)
+    finally:
+        lock.release()
+
+
 def load_config(state_dir: str | os.PathLike[str]) -> dict[str, Any]:
     """The stored configuration of the run in ``state_dir`` (objective, mandate, check)."""
     path = Path(state_dir) / "run.json"
@@ -285,8 +307,16 @@ def run_objective(
     started_by: str = "run_objective",
     announce: Callable[[str], None] | None = None,
     call_seconds: float = DEFAULT_CALL_SECONDS,
+    runner_ref: str | None = None,
 ) -> RunOutcome:
     """Drive ``objective`` on ``workspace`` with ``model`` to its next stop.
+
+    ``runner_ref`` names the host runner as its loader knows it (the command line passes
+    ``--runner``): it is stored with the run, and a resume refuses a different one. What the
+    runner attests (``isolated``) is recorded when the run starts and at every resume; a runner
+    that attested no isolation when the run started may not claim isolation later unless a
+    member revised the run. The package takes a runner's attestation on its word: choosing a
+    trustworthy runner is the host's responsibility.
 
     ``announce``, when given, receives the mandate summary before the first decision: the
     same text the decider is given, with one line per action the run can propose.
@@ -329,6 +359,7 @@ def run_objective(
             started_by=started_by,
             announce=announce,
             call_seconds=call_seconds,
+            runner_ref=runner_ref,
         )
     finally:
         state.close()
@@ -351,19 +382,23 @@ def _run(
     started_by: str,
     announce: Callable[[str], None] | None,
     call_seconds: float,
+    runner_ref: str | None,
 ) -> RunOutcome:
     if state.directory is None and (resume or record_prompts):
         raise ValueError("resuming and recording prompts need a state directory")
     existing = state.store.runs()
     stored: dict[str, Any] = {}
+    notices: list[str] = []
     if resume:
         assert state.directory is not None
-        stored = load_config(state.directory)
         if not existing:
             raise ValueError(f"no run to resume in {state.directory}")
-        # The stored mandate must be the one the journal last recorded: an edit made outside
-        # slimx-agent is refused, never applied silently.
-        verify_config(state.store, existing[0].id, stored)
+        # The journal is the record: run.json must be the configuration it last recorded. When
+        # it is not and the journal holds that configuration, run.json is restored from it (and
+        # the outcome says so); a mismatch the journal cannot explain is refused.
+        stored, notice = settle_config(state.directory, state.store, existing[0].id)
+        if notice:
+            notices.append(notice)
         if stored.get("objective") != objective:
             raise ValueError("the objective differs from the run being resumed")
         if check is None and stored.get("check"):
@@ -396,19 +431,51 @@ def _run(
     if max_model_calls is None and resume:
         stored_calls = stored.get("max_model_calls")
         max_model_calls = stored_calls if isinstance(stored_calls, int) else None
-    config = {
+    # The host runner: what the run was started with (or a member revised) is the run's; what
+    # the runner attests now is recorded at every start and resume. A runner that attested no
+    # isolation may not claim isolation later on its own word.
+    claimed = None if runner is None else command_pack.runs_isolated(runner)
+    reference, isolated = runner_ref, claimed
+    if resume:
+        # A run with no runner recorded (an earlier version, or a host that named none) adopts
+        # the one given, recorded as a change; one recorded is the run's own.
+        if stored.get("runner") is not None:
+            if runner_ref is not None and runner_ref != stored["runner"]:
+                raise ValueError(
+                    f"this run uses the runner {stored['runner']!r}, not {runner_ref!r}: "
+                    "change it with `slimx-agent revise --runner` (recorded), then resume"
+                )
+            reference = stored["runner"]
+        baseline = stored.get("runner_isolated")
+        if claimed is True and baseline is False:
+            raise ValueError(
+                "the runner attested no isolation when this run started and now claims "
+                "isolation: a member must revise the run (`slimx-agent revise --runner ...`, "
+                "recorded) before it is trusted as isolated"
+            )
+        isolated = baseline if baseline is not None else claimed
+    config: dict[str, Any] = {
         "run_id": run.id,
         "objective": objective,
         "mandate": mandate.to_wire(),
         "check": list(check_argv) if check_argv else None,
         "max_model_calls": max_model_calls,
+        "runner": reference,
+        "runner_isolated": isolated,
     }
-    digest = config_digest(config)
-    # The journal alone explains the run: who created or resumed it, under which mandate, what
-    # a member changed (a raised budget included), and the stored configuration's digest.
-    stamp = {"by": started_by, "mandate_digest": mandate.digest(), STATE_DIGEST: digest}
+    # The journal alone explains the run, and is its record: who created or resumed it, under
+    # which mandate and runner (with what the runner attests now), what a member changed (a
+    # raised budget included), and the whole stored configuration with its digest. A change is
+    # recorded before the resume that uses it, and run.json is written last, as the journal's
+    # copy: a process stopped at any point leaves a journal that explains (and restores) it.
+    stamp = {
+        "by": started_by,
+        "mandate_digest": mandate.digest(),
+        "runner": reference,
+        "runner_attests_isolation": claimed,
+        **config_record(config),
+    }
     if resume:
-        state.store.append_event(run.id, contracts.RUN_RESUMED, payload=stamp)
         record_revision(
             state.store,
             run.id,
@@ -416,8 +483,9 @@ def _run(
             mandate.to_wire(),
             max_model_calls,
             by=started_by,
-            state_digest=digest,
+            revised=config,
         )
+        state.store.append_event(run.id, contracts.RUN_RESUMED, payload=stamp)
     else:
         state.store.append_event(run.id, contracts.RUN_CREATED, payload=stamp)
     if state.directory is not None:
@@ -430,28 +498,37 @@ def _run(
     def mandate_for(current: RunRecord) -> Mandate:
         return effective.effective(current.approval_policy)
 
+    wall = mandate.budgets.max_wall_seconds
+    started = time.monotonic()
+
+    def remaining() -> float | None:
+        """What is left of this execution's wall budget (None: no limit)."""
+        return None if wall is None else wall - (time.monotonic() - started)
+
     packs: list[Pack] = [
         workspace_pack.pack(root, state.observations),
         notes_pack.pack(state.notebook),
     ]
     if runner is not None:
-        packs.append(command_pack.pack(root, runner, mandate_for, state.observations))
+        packs.append(
+            command_pack.pack(root, runner, mandate_for, state.observations, remaining=remaining)
+        )
         if check_argv is not None:
-            packs.append(finish_check_pack(root, runner, check_argv, state.observations))
+            packs.append(
+                finish_check_pack(root, runner, check_argv, state.observations, remaining=remaining)
+            )
     registry: ToolRegistry[Any, RunRecord, Any, Any] = ToolRegistry()
     for item in packs:
         item.register(registry)
     catalog = catalog_of(contracts.GRANTABLE_TOOLS, *packs)
     usage_path = state.directory / "usage.json" if state.directory is not None else None
     meter = UsageMeter(usage_path)
-    wall = mandate.budgets.max_wall_seconds
-    started = time.monotonic()
     # Every call has a hard total deadline: the per-call limit, or what remains of this
     # execution's wall budget when that is less.
     port: ModelPort = DeadlineModel(
         model,
         per_call=call_seconds,
-        remaining=lambda: None if wall is None else wall - (time.monotonic() - started),
+        remaining=remaining,
         on_abandoned=meter.abandon,
     )
     if record_prompts:
@@ -511,7 +588,7 @@ def _run(
         state.store, registry, run, profile=None, decider=decider, host=host, catalog=catalog
     )
     outcome = _outcome(state, final, host)
-    evidence = _evidence(state, final, root, meter, check_argv)
+    evidence = (*notices, *_evidence(state, final, root, meter, check_argv))
     if outcome.resumable:
         evidence += (_budget_left(outcome, mandate.budgets, meter, max_model_calls),)
     return replace(outcome, evidence=evidence)

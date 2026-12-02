@@ -79,6 +79,7 @@ from slimx_agent.native.render import (
     rank_actions,
     spec_size,
     takes_reason,
+    weighted_size,
 )
 from slimx_agent.objective import (
     ACT,
@@ -118,6 +119,9 @@ NOTES_FLOOR: Final = 200
 # The share of the budget the first request of a decision leaves free for its later turns (a
 # read's result, a repair); each later request is fitted to the whole budget.
 _TURN_RESERVE_SHARE: Final = 8
+# The most times a first request is assembled when it weighs more than its characters (text
+# outside ASCII): against a budget smaller by the excess, then the largest that fits.
+_ASSEMBLY_ATTEMPTS: Final = 8
 # Actions the model described, or named in a call that could not be used, most recent first:
 # they are declared in full on the following requests (a provider may accept only declared tools).
 _MAX_DESCRIBED: Final = 6
@@ -143,7 +147,7 @@ class StrategySettings:
     decision (one on the fenced path). ``notes_chars``/``observation_chars``: the largest
     working notes and observation excerpt. ``log_entries``: log lines kept verbatim (older ones
     are folded into counts). ``chars_per_token``: the conservative size estimate the context
-    budget uses."""
+    budget uses for ASCII text (a character outside ASCII counts as a whole token)."""
 
     max_model_turns: int = 6
     max_actions_per_turn: int = 4
@@ -151,6 +155,19 @@ class StrategySettings:
     observation_chars: int = 6_000
     log_entries: int = 60
     chars_per_token: float = 3.0
+
+
+@dataclass(frozen=True)
+class _Assembly:
+    """A first request assembled against ``limit`` characters: its messages, the tools it
+    declares (native path), the characters its mandatory parts take (``core``), and the share
+    its declared actions take (the decision's later requests declare theirs within it)."""
+
+    messages: list[ModelMessage]
+    specs: list[ActionSpec]
+    limit: int
+    core: int
+    menu_chars: int
 
 
 @dataclass
@@ -421,7 +438,13 @@ class NativeDecider[RunT, StepT]:
             ordered = _ordered(offered, state.described)
             full = self._menu(ordered, self._menu_chars, mode)[0]
             specs = (*internal_specs(), *(action_spec(each) for each in full))
-        fitted = _fit(messages, self._budget() - sum(spec_size(spec) for spec in specs))
+        per_token = self._settings.chars_per_token
+        fitted = _fit(
+            messages,
+            self._budget() - sum(spec_size(spec, per_token) for spec in specs),
+            fence=self._fence,
+            chars_per_token=per_token,
+        )
         return self._model.complete(
             ModelRequest(
                 purpose,
@@ -697,9 +720,10 @@ class NativeDecider[RunT, StepT]:
     def _entry_size(self, descriptor: ActionDescriptor, mode: str) -> int:
         """What declaring one action in full costs: its tool schema on the native path, its card
         (and separator) in the system message otherwise."""
+        per_token = self._settings.chars_per_token
         if mode == MODE_ACTIONS:
-            return spec_size(action_spec(descriptor))
-        return len(action_card(descriptor)) + len(_SEPARATOR)
+            return spec_size(action_spec(descriptor), per_token)
+        return weighted_size(action_card(descriptor), per_token) + len(_SEPARATOR)
 
     def _menu(
         self, ordered: Sequence[ActionDescriptor], budget: int, mode: str
@@ -740,10 +764,71 @@ class NativeDecider[RunT, StepT]:
         guidance, new observations, the working set (the latest content of files read: a read's
         observation points there), more actions declared in full, the index of the others, the
         working notes, the progress log, the objective and the summary beyond their floors, and
-        the actions not available now."""
+        the actions not available now.
+
+        Sizes are estimated at ``chars_per_token`` characters per token, a character outside
+        ASCII counting as a whole token (:func:`~slimx_agent.native.render.weighted_size`). The
+        parts are granted in characters; when the assembled request weighs more than its budget
+        (text outside ASCII), it is assembled again against a smaller one (smaller by the
+        excess and by at least half the room beyond the mandatory parts, then the largest found
+        to fit within :data:`_ASSEMBLY_ATTEMPTS`; the mandatory parts alone at the latest). When
+        even the mandatory parts weigh too much, no request is made (``context``)."""
+        budget = self._budget()
+        target = budget - budget // _TURN_RESERVE_SHARE
+        fits: _Assembly | None = None  # the request at the largest limit known to fit
+        heavy = target + 1  # the smallest limit known to weigh too much
+        limit = target
+        for attempt in range(_ASSEMBLY_ATTEMPTS):
+            assembly = self._assemble(context, state, new, offered, limit)
+            weight = self._weight(assembly.messages, assembly.specs)
+            if weight <= target:
+                fits = assembly
+            else:
+                heavy = limit
+                if limit <= assembly.core:
+                    break  # the mandatory parts alone weigh too much
+            if fits is None:
+                # Smaller by the excess and by at least half the room beyond the mandatory
+                # parts; the last attempt is the mandatory parts alone.
+                shrunk = min(limit - (weight - target), (limit + assembly.core) // 2)
+                last = attempt >= _ASSEMBLY_ATTEMPTS - 2
+                limit = assembly.core if last else max(assembly.core, shrunk)
+            else:
+                limit = (fits.limit + heavy) // 2
+                if limit <= fits.limit:
+                    break
+        if fits is None:
+            raise DeciderBudgetExhausted(
+                "context",
+                f"the model's context ({self._model.capabilities.context_tokens} tokens, "
+                f"{target} characters for a request at {self._settings.chars_per_token:g} per "
+                "token, a character outside ASCII counting as a token) cannot hold the "
+                "mandatory parts of a request (the rules, the objective, the mandate summary, "
+                "the notes and one action); give the model a larger context",
+            )
+        # The decision's later requests declare their tools within the same share.
+        self._menu_chars = fits.menu_chars
+        return fits.messages
+
+    def _weight(self, messages: Sequence[ModelMessage], specs: Sequence[ActionSpec]) -> int:
+        """What a request weighs in the budget's units: its messages and declared tools."""
+        per_token = self._settings.chars_per_token
+        return sum(weighted_size(message.text, per_token) for message in messages) + sum(
+            spec_size(spec, per_token) for spec in specs
+        )
+
+    def _assemble(
+        self,
+        context: DecisionContext,
+        state: _State,
+        new: Sequence[_New],
+        offered: Sequence[ActionDescriptor],
+        limit: int,
+    ) -> _Assembly:
+        """The first request assembled against ``limit`` characters (see :meth:`_messages`),
+        with the tools it declares on the native path."""
         mode = state.mode
         budget = self._budget()
-        limit = budget - budget // _TURN_RESERVE_SHARE
         ordered = _ordered(offered, state.described)
         summary = context.mandate_summary or "(the host gave no summary; the policy still applies)"
         notes = _neutral(state.notes) or "(none yet: start with a short plan)"
@@ -769,7 +854,12 @@ class NativeDecider[RunT, StepT]:
         # One action is mandatory, counted at the size of the largest offered: whichever the
         # model asks about next fits the decision's later requests.
         first = max((self._entry_size(each, mode) for each in ordered), default=0)
-        internal = sum(spec_size(spec) for spec in internal_specs()) if mode == MODE_ACTIONS else 0
+        per_token = self._settings.chars_per_token
+        internal = (
+            sum(spec_size(spec, per_token) for spec in internal_specs())
+            if mode == MODE_ACTIONS
+            else 0
+        )
         core = _size(fixed) + sum(floor + len(_SEPARATOR) for floor in floors.values())
         core += first + internal
         if core > limit:
@@ -799,8 +889,6 @@ class NativeDecider[RunT, StepT]:
         full, indexed = self._menu(ordered, first + room(budget // 3 - first), mode)
         declared = sum(self._entry_size(each, mode) for each in full)
         remaining -= max(declared - first, 0)
-        # The decision's later requests declare their tools within the same share.
-        self._menu_chars = max(declared, first)
         index = self._index_parts(indexed, room(budget // 6))
         remaining -= _size(index)
         notes_chars = floors["notes"] + room(
@@ -841,10 +929,16 @@ class NativeDecider[RunT, StepT]:
             *observations,
             *closing,
         ]
-        return [
+        specs = (
+            [*internal_specs(), *(action_spec(each) for each in full)]
+            if mode == MODE_ACTIONS
+            else []
+        )
+        messages = [
             ModelMessage(ROLE_SYSTEM, _SEPARATOR.join(system)),
             ModelMessage(ROLE_USER, _SEPARATOR.join(user)),
         ]
+        return _Assembly(messages, specs, limit, core, max(declared, first))
 
     def _closing(self, context: DecisionContext, state: _State) -> list[str]:
         """The lines that end every request: what the last decisions came to, and the ask."""
@@ -1006,14 +1100,25 @@ def _within(render: Any, room: int) -> str | None:
     return None
 
 
-def _fit(messages: Sequence[ModelMessage], limit: int) -> list[ModelMessage]:
-    """``messages`` within ``limit`` characters. The first request fits by construction; a
-    decision's later turns (read results, a repair) are dropped oldest first when they would
-    pass it, and as a last resort the newest message is cut short."""
+def _fit(
+    messages: Sequence[ModelMessage],
+    limit: int,
+    *,
+    fence: str = "",
+    chars_per_token: float = 3.0,
+) -> list[ModelMessage]:
+    """``messages`` within ``limit`` (in the budget's units: :func:`weighted_size`). The first
+    request fits by construction; a decision's later turns (read results, a repair) are dropped
+    oldest first when they would pass it, and as a last resort the newest message is cut short
+    (:func:`_cut`: an observation block of this decision's ``fence`` that the cut leaves open is
+    closed). When not even that fits, no request is made (``context``)."""
     fitted = list(messages)
 
+    def weight(text: str) -> int:
+        return weighted_size(text, chars_per_token)
+
     def size() -> int:
-        return sum(len(message.text) for message in fitted)
+        return sum(weight(message.text) for message in fitted)
 
     dropped = False
     while size() > limit and len(fitted) > 4:
@@ -1026,10 +1131,46 @@ def _fit(messages: Sequence[ModelMessage], limit: int) -> list[ModelMessage]:
         )
     if size() > limit:
         last = fitted[-1]
-        fitted[-1] = ModelMessage(
-            last.role, clip(last.text, max(limit - size() + len(last.text), 0))
-        )
+        cut = _cut(last.text, limit - size() + weight(last.text), fence, chars_per_token)
+        if cut is None:
+            raise DeciderBudgetExhausted(
+                "context",
+                "the decision's earlier messages leave no room for its next turn within the "
+                "model's context; give the model a larger context",
+            )
+        fitted[-1] = ModelMessage(last.role, cut)
     return fitted
+
+
+_CUT: Final = "…"
+
+
+def _cut(text: str, room: int, fence: str, chars_per_token: float) -> str | None:
+    """``text`` cut to weigh at most ``room``, ending in "…" where it was cut. When the cut
+    leaves an observation block of ``fence`` open (a read result, for example), its closing
+    line follows, so the data never runs on into what comes after it. ``None`` when not even
+    the marks fit."""
+    close = f"\n{_CLOSE_PREFIX} {fence}>>>" if fence else ""
+    reserve = weighted_size(_CUT + close, chars_per_token)
+    if room < reserve:
+        return None
+    head = _head(text, room - reserve, chars_per_token)
+    if fence and head.count(f"{_OPEN} {fence} ") > head.count(f"{_CLOSE_PREFIX} {fence}>>>"):
+        return head + _CUT + close
+    return head + _CUT
+
+
+def _head(text: str, room: int, chars_per_token: float) -> str:
+    """The longest start of ``text`` that weighs at most ``room``."""
+    if text.isascii():
+        return text[: max(room, 0)]
+    used, end = 0.0, 0
+    for char in text:
+        used += 1 if char.isascii() else chars_per_token
+        if used > room:
+            break
+        end += 1
+    return text[:end]
 
 
 # --- text ---------------------------------------------------------------------------------

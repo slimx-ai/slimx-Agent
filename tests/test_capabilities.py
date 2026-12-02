@@ -567,7 +567,7 @@ def test_the_command_pack_runs_through_the_runner_under_the_effective_mandate(ws
     class Runner:
         def run(self, workspace_, request, *, writes_allowed):
             mandates.append(writes_allowed(["ok.txt"]))
-            return command.CommandResult(0, False, "done", 4, changed=("ok.txt",), applied=True)
+            return command.CommandResult(0, False, "done", 4, changed=("src/ok.txt",), applied=True)
 
     mandate = Mandate(
         brief_digest="sha256:b",

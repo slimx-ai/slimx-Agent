@@ -69,8 +69,10 @@ Rules for coding agents and contributors working in this repository.
   a shared, versioned limit contract.
 - **This package executes no command.** Execution is an action whose effect class the mandate
   governs and whose isolation the host must attest. Do not reintroduce a runner here.
-  `tests/test_package.py` scans the package source for anything that could start a process;
-  the example host runner lives in `examples/` and never ships in the wheel.
+  `tests/test_package.py` scans the package source as a guard against reintroducing a runner by
+  accident, not a proof: it rejects direct imports of the modules that start processes
+  (aliased, or imported by a literal name) and direct uses of the `os` functions that do. The
+  example host runner lives in `examples/` and never ships in the wheel.
 
 ## Workflow
 
