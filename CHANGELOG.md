@@ -263,6 +263,13 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   (`RunnerContractViolation`, an error starting `host runner fault`) that fails the step, is
   never treated as applied, and pauses the reference host's run (`host_error`). When the person
   interrupts the process while a command runs, the package calls the runner's `interrupt()`.
+  The bounded wait calls the runner on a thread of the pack's own; a host whose runner enforces
+  its own deadline and must not be called from another thread (a database session in `run`)
+  builds the pack with `command.pack(..., bounded=False)`, and the runner is called inline on
+  the drive's thread (`run_inline`): no thread, no wait bound, no grace, no "runner busy" state,
+  and a runner that never returns hangs the drive (the host's deadline to enforce). The shape
+  check, the clipping, the change check against the mandate and `interrupt()` stay. Only the
+  host chooses it, where it builds the pack; the reference host always waits bounded.
 - **The host runner comes from outside the workspace and belongs to the run.** `--runner`
   refuses a file inside the workspace, or a module (or a package above it) that the import
   system would load from there, before any of it runs: the module is located without importing
@@ -270,9 +277,11 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   runner's reference is stored with the run (`run.json` `runner`, covered by the journaled
   digest). `slimx-agent run --resume` of a run that has a runner must name it with `--runner`,
   resolving to the same file or module as the stored reference (compared by identity, as the
-  workspace check is), so the code the CLI runs comes from what the person typed and never from
-  the stored reference alone; otherwise it is refused, naming the stored reference and
-  `revise --runner`, which records a change (`agent.mandate.revised`, `runner OLD -> NEW`). A
+  workspace check is: the file each resolves to now, not its content), so the code the CLI runs
+  comes from what the person typed and never from the stored reference alone; otherwise it is
+  refused, naming the stored reference (as the run's record has it, which the person checks
+  before naming it) and `revise --runner`, which records a change (`agent.mandate.revised`,
+  `runner OLD -> NEW`). A
   library host passes its runner object and is unaffected. What the runner attests is
   journaled on `agent.run.created` and every `agent.run.resumed` (`runner`,
   `runner_attests_isolation`); a runner that attested no isolation when the run started and
@@ -332,7 +341,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - **A reason with every action.** On the native path every action's input gains a required
   short `reason`, which the strategy records as the decision's rationale (with the reply's own
   text) and strips before proposing: it never reaches a handler, and an action whose own input
-  has a `reason` keeps it.
+  has a `reason` keeps it. A `reason` given to the strategy's own actions (`update_notes`,
+  `read_observation`, `describe_action`, `finish`, `ask_member`) is taken the same way, never
+  a reply to repair.
 - **Outcomes from evidence.** The reference host renders what happened from the run's records
   (files changed with their sizes now, the finish check and its result, actions refused, model
   calls and tokens used) and shows the model's summary separately, labelled as its own words.
@@ -386,24 +397,57 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   strategy-supplied text makes the engine's bookkeeping raise out of `execute_run` or leave a
   run `running` (tested with a lone surrogate in observation text, a step title, a rationale
   and a finish summary, over the in-memory and JSON-lines stores).
-- **A working set that drops what the run knows may be stale.** `DecisionContext.first_of_drive`
-  (also on the HTTP wire) tells the strategy a drive began; the strategy drops its working set
-  then, after any command on a runner without isolation, and whenever a command's change list
-  is unknown or cut: `run_command` and `finish_check` refs carry `workspace_changed: "listed"`
-  (with `changed_count` / `deleted_count`) or `"unknown"`. A file changed outside the run while
-  a drive is going on is not seen: the working set can then be stale until it is read again.
+- **A working set that follows what the run knows.** `DecisionContext.first_of_drive` (also on
+  the HTTP wire) tells the strategy a drive began. The working set follows a command's report,
+  never what its runner attests: `run_command` and `finish_check` refs carry `direct` (the
+  changes the runner saw made directly, bounded) and `workspace_changed: "listed"` (with
+  `changed_count` / `deleted_count`, the changes kept, 0 when discarded, and `direct_count`)
+  when the report is complete, or `"unknown"` when the runner reports `changes_listed=False` or
+  a list is cut. The strategy drops exactly the files a complete report names, drops them all
+  after an incomplete one, and keeps them all after a complete report that names no change.
+  The example runner reports its direct changes and reports `changes_listed=False` when its
+  bounded snapshot cannot cover the workspace (or a change could not be kept). At the start of
+  a drive, and after an incomplete report, a strategy given a workspace probe
+  (`NativeDecider(workspace=...)`, returning a `WorkspaceView`: the host's fingerprint and a
+  digest per file; the reference host gives one) keeps the files whose content is unchanged
+  (`read_file` refs carry the whole file's `sha256`), and drops every file without one. A
+  runner that reports fewer changes than it made, or a file changed outside the run while a
+  drive is going on, is not seen: the working set can then be stale until it is read again.
+- **Finishing on evidence.** Every request states, near its end and from the run's own
+  records, the files the run changed, the last result of each distinct command and whether it
+  ran on the current content, and, when the finish check passed on the current content, that
+  the agent may finish. The reference host keeps a `CommandMemory` (its own workspace
+  fingerprint before and after each command): a command identical to one that ran to its end
+  and left the workspace unchanged (argv or line, `cwd`, `env`, `apply`, `wall_seconds`; never
+  one with egress), asked again on the same fingerprint, is answered with the earlier
+  observation and `same_as` (`objective.SAME_AS_REF`) naming the earlier step, without running;
+  the engine leaves `same_as` out of outcomes, so the answer is no progress. The host's finish
+  check always runs. A reply may batch up to `max_reads_per_turn` (8) fixed-L0 reads beside
+  `max_actions_per_turn` (4) other actions, and the strategy's own reads asked beside other
+  actions are answered in the next request instead of costing a turn of their own.
 - **Stall detection that sees loops that repeat an outcome.** In the derived progress
   signature, only a read carries the epoch it was observed in. A new epoch opens only when a
   world-changing action settles with an outcome this run had not seen (type, arguments, status,
   references, content), and at a pause, an ask or a new drive; never for a skip or a refusal, a
-  fixed-L0 action, or a command that reports `workspace_changed: "listed"` with nothing changed
-  or deleted. A read repeated after a real change is progress; a write, edit, command, refused
-  action or note repeated with the same outcome never is, so such loops pause within four
-  actions (`repeated_action` or `no_progress`) and a resume of a stalled run is ended again by
-  the stall rule, not by the engine ceiling. A loop whose outcome differs every time (a write
-  with a counter, a command that prints the time) is new each time and is not a stall: the
-  run's budgets bound it. `record_note` keeps a note identical to an existing one only once and
-  answers with the existing note's reference.
+  fixed-L0 action, or a command that reports `workspace_changed: "listed"` with nothing changed,
+  deleted or changed directly. A read repeated after a real change is progress; a write, edit,
+  command, refused action or note repeated with the same outcome never is, so such loops pause
+  within four actions (`repeated_action` or `no_progress`) and a resume of a stalled run is
+  ended again by the stall rule, not by the engine ceiling. A loop whose outcome differs every
+  time (a write with a counter) is new each time and is not a stall: the run's budgets bound it;
+  a command that prints the time on an unchanged workspace is answered from the reference
+  host's command memory, so it stalls too. `record_note` keeps a note identical to an existing
+  one only once and answers with the existing note's reference.
+- **One reflection turn before a stall pauses.** Before a `no_progress` or `repeated_action`
+  pause, the decider gets one reflection turn: `DecisionContext.reflection` (also on the HTTP
+  wire) names the stall, the native strategy's request (purpose `reflect`) says what stalled and
+  asks it to finish if the objective is met, take a different action or ask a member, and the
+  decision is recorded with `reflection`. For `repeated_action`, the actions proposed again are
+  not run (`agent.step.skipped`, `reason_code: "repeated_action"`, left out of the progress
+  signature; the decision records `repeated: true`). If the reflection decision changes nothing
+  (an unchanged signature again, or only actions that already ran in the run), the run pauses.
+  One reflection per stall, counted as a decision and a model call; the engine restores it from
+  the decision log on resume. A stall now costs at most one more model call than before.
 - **Unknown outcomes a member can settle.** `slimx-agent pending` lists an action left
   `running`; `slimx-agent resolve STEP --happened | --did-not-happen` settles it (completed or
   failed, with a step event), recorded as **`agent.outcome.resolved`** with who decided (the
@@ -413,7 +457,12 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   process while a command runs, the package calls the runner's `interrupt()` (when it has one)
   and sets its `interrupted`; a runner with `interrupted` set (the example runner ends the
   command's process group and settles its step as failed) makes the reference host stop the
-  drive once that step is recorded (the host's `check_lease`); the CLI exits 3 on Ctrl-C.
+  drive once that step is recorded (the host's `check_lease`); the CLI exits 3 on Ctrl-C. The
+  reference host records every interrupt on the run (`agent.run.paused`, `reason_code:
+  "interrupted"`, `objective.PAUSE_INTERRUPTED`, with `running_action_ids` for an action left
+  in progress), during a command or outside one. Outside a command nothing else is told: an
+  action under way is left in progress (an unknown outcome a member settles), and a model call
+  under way is abandoned, not cancelled, and not counted.
 - **One supported, recorded way to change a mandate.** `slimx-agent run --resume` refuses
   `--scope`, `--protect`, `--allow-command`, every budget flag and a different `--check`,
   naming `revise`; it keeps the stored grants (no command grant is added or dropped by
@@ -470,9 +519,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   of 1,000, 3,000 and 200 characters, the closing lines, and one action counted at the size of
   the largest offered); when they alone do not fit, no request is made and the run pauses
   (`DeciderBudgetExhausted("context")`, `budget_exhausted`). The rest is granted in priority
-  order from one remaining counter: guidance, new observations, the working set, more actions,
-  the index of the others, notes, the log, the rest of the objective and summary, the actions
-  not available now. The first request of a decision leaves an eighth of the budget for its
+  order from one remaining counter: guidance, the standing evidence, new observations, reads
+  asked beside the last actions, the working set, more actions, the index of the others, notes,
+  the log, the rest of the objective and summary, the actions not available now. The first request of a decision leaves an eighth of the budget for its
   later turns, and each later request is fitted to the whole budget (earlier turns dropped
   first; a cut of the newest one that leaves an observation block of the decision open closes
   it after the cut, and when not even that fits, no request is made). A property test checks

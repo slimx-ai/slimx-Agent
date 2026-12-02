@@ -26,6 +26,14 @@ reports changed in the workspace (kept, or changed directly) against the mandate
 verdict: a change there the mandate refuses (or changes kept without ``apply``) is a host fault
 (:class:`RunnerContractViolation`) that fails the step loudly and is never treated as applied.
 
+The bounded wait calls the runner on a thread of its own. A host whose runner enforces its own
+deadline and must not be called from another thread (its ``run`` uses state bound to the
+calling thread, such as a database session) builds the pack with ``bounded=False``: the runner
+is then called inline (:func:`run_inline`), with no wait bound, no grace and no "runner busy"
+state, and a runner that never returns hangs the drive (that deadline is the host's). Everything
+else above still applies. It is the host's choice where it builds its pack, never the runner's,
+the model's or the mandate's; the reference host always waits bounded.
+
 ``examples/local_runner.py`` in the source repository is an example of a host's runner for
 disposable environments only (it runs commands on the machine with no isolation); it is not part
 of this package.
@@ -34,6 +42,7 @@ of this package.
 from __future__ import annotations
 
 import ctypes
+import json
 import shlex
 import sys
 import threading
@@ -51,6 +60,7 @@ from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observ
 from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.contracts import BUILTIN_ACTIONS
 from slimx_agent.mandate import Mandate
+from slimx_agent.objective import SAME_AS_REF
 from slimx_agent.tools import StepExecutionError, StepOutcomeUnknown
 
 
@@ -161,7 +171,14 @@ class CommandRunner(Protocol):
 
     The package cannot ensure any of these. It checks the result's shape, clips the output,
     bounds how long it waits, and checks every change reported in the workspace, kept or
-    direct, against the mandate (see the module docstring)."""
+    direct, against the mandate (see the module docstring).
+
+    By default ``run`` is called on a thread of the pack's own, which it stops waiting for
+    after the command's wall limit plus :data:`RUNNER_GRACE_SECONDS`; the call then goes on
+    unwatched beside the drive. A host that builds the pack with ``bounded=False`` has ``run``
+    called inline, on the drive's thread, and takes on what the bound did: a ``run`` that never
+    returns hangs the drive, so the runner (or the host around it) must enforce its own
+    deadline."""
 
     def run(
         self,
@@ -325,6 +342,35 @@ def run_bounded(
     return result
 
 
+def run_inline(
+    runner: CommandRunner,
+    workspace: Workspace,
+    request: CommandRequest,
+    writes_allowed: Callable[[Sequence[str]], str | None],
+) -> CommandResult:
+    """Ask ``runner`` to run ``request`` on the calling thread, waiting as long as it takes: for
+    a host whose runner enforces its own deadline and must not be called from another thread
+    (the pack's ``bounded=False``). No thread, no wait bound, no grace, no "runner busy" state:
+    a runner that never returns hangs the drive, and that deadline is the host's.
+
+    When the person interrupts the process while it runs, the interrupt arrives inside the
+    runner's ``run`` and ends it there, so no result comes back; the pack still asks the runner
+    to stop (its ``interrupt()``, when it has one, so it can end what it started elsewhere),
+    marks it ``interrupted`` when it can, and lets the interrupt go on: the step is left in
+    progress, an unknown outcome a member settles."""
+    try:
+        return runner.run(workspace, request, writes_allowed=writes_allowed)
+    except KeyboardInterrupt:
+        stop = getattr(runner, "interrupt", None)
+        if callable(stop):
+            try:
+                stop()
+                setattr(runner, "interrupted", True)  # noqa: B010 - the port's own attribute
+            except Exception:  # noqa: BLE001, S110 - the person's interrupt goes on regardless
+                pass
+        raise
+
+
 # The shape of a CommandResult, checked before anything in it is used.
 _TEXT_FIELDS: Final = ("output", "not_applied")
 _FLAG_FIELDS: Final = ("timed_out", "applied", "output_overflow", "changes_listed")
@@ -421,12 +467,143 @@ def checked_result(
     return result
 
 
+@dataclass(frozen=True)
+class _Remembered:
+    fingerprint: str
+    step_id: str
+    text: str
+    refs: Mapping[str, Any]
+
+
+class CommandMemory:
+    """What commands that left the workspace as they found it reported, by exact request, with
+    the workspace's fingerprint: ``fingerprint()`` is a digest of the whole workspace the host
+    computes itself (the reference host's workspace digest), never the runner's word.
+
+    A request identical to one remembered, made while the workspace has that same fingerprint,
+    is answered from memory: the command is not run again, and the observation is the earlier
+    one, marked :data:`SAME_AS_REF` with the earlier step (the engine leaves that reference out
+    of an outcome, so the answer counts as no progress, like an unchanged read). Only a command
+    that ran to its end (not timed out, not stopped at its output cap) on a workspace it left
+    unchanged is remembered; a command with egress (``network`` other than ``none``) never is,
+    since its result depends on the outside."""
+
+    def __init__(self, fingerprint: Callable[[], str]) -> None:
+        self._fingerprint = fingerprint
+        self._results: dict[str, _Remembered] = {}
+
+    def fingerprint(self) -> str | None:
+        """The workspace's fingerprint now (``None`` when it cannot be computed)."""
+        try:
+            return self._fingerprint()
+        except Exception:  # noqa: BLE001 - a fingerprint that fails means nothing is reused
+            return None
+
+    @staticmethod
+    def _key(request: CommandRequest) -> str | None:
+        if request.network != "none":
+            return None
+        return json.dumps(
+            [
+                list(request.argv),
+                request.cwd,
+                sorted((request.env or {}).items()),
+                request.apply,
+                request.wall_seconds,
+            ]
+        )
+
+    def recall(self, request: CommandRequest, fingerprint: str | None) -> _Remembered | None:
+        """The remembered answer to ``request`` on a workspace with ``fingerprint``, if any."""
+        key = self._key(request)
+        earlier = self._results.get(key) if key is not None and fingerprint else None
+        return earlier if earlier is not None and earlier.fingerprint == fingerprint else None
+
+    def remember(
+        self,
+        request: CommandRequest,
+        result: CommandResult,
+        before: str | None,
+        after: str | None,
+        step_id: str,
+        text: str,
+        refs: Mapping[str, Any],
+    ) -> None:
+        """Keep ``result`` when the command left the workspace as it found it."""
+        key = self._key(request)
+        if key is None or not before or before != after:
+            self._results.pop(key or "", None)
+            return
+        if result.timed_out or result.output_overflow:
+            return
+        self._results[key] = _Remembered(after, step_id, text, dict(refs))
+
+
+# The output reference holding the workspace's fingerprint after a command (when the host
+# computes one): which content the result belongs to.
+WORKSPACE_REF: Final = "workspace"
+
+
+def command_refs(result: CommandResult) -> dict[str, Any]:
+    """The output references of one command: exit code, the changes it reported (bounded) and
+    whether they were kept, and what is known about the workspace (:func:`workspace_change`)."""
+    return {
+        "exit_code": result.exit_code,
+        "timed_out": result.timed_out,
+        "changed": list(result.changed[:MAX_LISTED]),
+        "deleted": list(result.deleted[:MAX_LISTED]),
+        "direct": list(result.direct_changes[:MAX_LISTED]),
+        "applied": result.applied,
+        **workspace_change(result),
+    }
+
+
+def run_observed(
+    runner: CommandRunner,
+    workspace: Workspace,
+    request: CommandRequest,
+    writes_allowed: Callable[[Sequence[str]], str | None],
+    sink: ObservationSink,
+    step: Any,
+    *,
+    remaining: Callable[[], float | None],
+    memory: CommandMemory | None,
+    reuse: bool,
+    bounded: bool = True,
+) -> dict[str, Any]:
+    """Run ``request`` through ``runner`` (bounded, or inline when not ``bounded``: see
+    :func:`run_inline`; checked either way) and record what it observed; with ``memory``,
+    record the workspace's fingerprint after it, and (when ``reuse``) answer an identical
+    request on an unchanged workspace from memory instead of running it."""
+    before = memory.fingerprint() if memory is not None else None
+    if memory is not None and reuse:
+        earlier = memory.recall(request, before)
+        if earlier is not None:
+            return observe(sink, earlier.text, **earlier.refs, **{SAME_AS_REF: earlier.step_id})
+    if bounded:
+        result = run_bounded(runner, workspace, request, writes_allowed, remaining=remaining)
+    else:
+        result = run_inline(runner, workspace, request, writes_allowed)
+    result = checked_result(request, result, writes_allowed)
+    refs = command_refs(result)
+    after = memory.fingerprint() if memory is not None else None
+    if after:
+        refs[WORKSPACE_REF] = after
+    text = describe(request, result)
+    observed = observe(sink, text, **refs)
+    if memory is not None:
+        memory.remember(request, result, before, after, str(getattr(step, "id", "")), text, refs)
+    return observed
+
+
 def _handler(
     workspace: Workspace,
     runner: CommandRunner,
     mandate_for: Callable[[Any], Mandate],
     sink: ObservationSink,
     remaining: Callable[[], float | None],
+    memory: CommandMemory | None,
+    bounded: bool,
 ) -> Handler:
     def handle(context: Any, run: Any, step: Any, profile: Any, /) -> dict[str, Any] | None:
         arguments = getattr(step, "arguments", None)
@@ -434,17 +611,17 @@ def _handler(
             raise CommandRefused("the action carries no arguments")
         request = command_request(arguments)
         verdict = mandate_for(run).write_verdict
-        result = run_bounded(runner, workspace, request, verdict, remaining=remaining)
-        result = checked_result(request, result, verdict)
-        return observe(
+        return run_observed(
+            runner,
+            workspace,
+            request,
+            verdict,
             sink,
-            describe(request, result),
-            exit_code=result.exit_code,
-            timed_out=result.timed_out,
-            changed=list(result.changed[:MAX_LISTED]),
-            deleted=list(result.deleted[:MAX_LISTED]),
-            applied=result.applied,
-            **workspace_change(runner, result),
+            step,
+            remaining=remaining,
+            memory=memory,
+            reuse=True,
+            bounded=bounded,
         )
 
     return handle
@@ -457,36 +634,50 @@ def pack(
     observations: ObservationSink,
     *,
     remaining: Callable[[], float | None] = lambda: None,
+    memory: CommandMemory | None = None,
+    bounded: bool = True,
 ) -> Pack:
     """The command pack: ``run_command`` through ``runner``. ``mandate_for(run)`` returns the
     run's effective mandate, whose file rule decides which of a command's changes are kept.
     ``remaining()`` is what is left of the run's wall budget (it bounds the wait for the
-    runner)."""
+    runner). With ``memory``, an identical command on an unchanged workspace is answered from
+    the earlier result (:class:`CommandMemory`).
+
+    ``bounded`` (default ``True``): the runner is called on a thread of the pack's own and
+    waited for no longer than the command's wall limit plus :data:`RUNNER_GRACE_SECONDS` (or
+    ``remaining()``), as :func:`run_bounded` says. ``False`` is for a host whose runner enforces
+    its own deadline and must be called on the drive's thread (:func:`run_inline`): no thread,
+    no wait bound (``remaining`` is not used), no grace and no "runner busy" state, and a runner
+    that never returns hangs the drive. The shape check, the clipping, the check of every
+    reported change against the mandate and the interrupt stay. It is the host's decision,
+    stated here; nothing a model, a mandate or the runner says changes it."""
     descriptor = RUN_COMMAND if runs_isolated(runner) else UNISOLATED_RUN_COMMAND
-    handler = _handler(workspace, runner, mandate_for, observations, remaining)
+    handler = _handler(workspace, runner, mandate_for, observations, remaining, memory, bounded)
     return Pack((descriptor,), {"run_command": handler})
 
 
-# Structured output references a decider may rely on: "workspace_changed" is "unknown" when
-# what changed cannot be listed completely (a runner without isolation may change the workspace
-# directly; a kept change listed only in part), else "listed" with the complete counts.
+# Structured output references a decider may rely on: "workspace_changed" is "listed" when the
+# runner's report of what the command changed in the workspace is complete (with the counts),
+# "unknown" otherwise. It follows the report, never what the runner attests.
 WORKSPACE_CHANGED: Final = "workspace_changed"
 
 
-def workspace_change(runner: object, result: CommandResult) -> dict[str, Any]:
-    """What a decider can know about how a command changed the workspace."""
-    complete = len(result.changed) <= MAX_LISTED and len(result.deleted) <= MAX_LISTED
-    if (
-        not runs_isolated(runner)
-        or not result.changes_listed
-        or result.direct_changes
-        or (result.applied and not complete)
-    ):
+def workspace_change(result: CommandResult) -> dict[str, Any]:
+    """What a decider can know about how a command changed the workspace, from the runner's
+    report: ``listed`` when the report is complete (``changes_listed``, and no list cut at
+    :data:`MAX_LISTED`), with the number of files the command changed there: its changes when
+    they were kept (``changed_count``, ``deleted_count``; 0 when they were discarded) and the
+    changes made directly (``direct_count``). ``unknown`` otherwise. Whether the runner isolates
+    is a different question: a command that ran on a copy and kept nothing changed nothing,
+    whoever ran it. A runner that under-reports cannot be detected here."""
+    lists = (result.changed, result.deleted, result.direct_changes)
+    if not result.changes_listed or any(len(paths) > MAX_LISTED for paths in lists):
         return {WORKSPACE_CHANGED: "unknown"}
     return {
         WORKSPACE_CHANGED: "listed",
-        "changed_count": len(result.changed),
-        "deleted_count": len(result.deleted),
+        "changed_count": len(result.changed) if result.applied else 0,
+        "deleted_count": len(result.deleted) if result.applied else 0,
+        "direct_count": len(result.direct_changes),
     }
 
 

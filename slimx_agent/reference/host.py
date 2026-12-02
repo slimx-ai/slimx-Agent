@@ -23,21 +23,19 @@ from typing import Any, Final
 
 from slimx_agent import contracts
 from slimx_agent.actions import WRITE, ActionDescriptor, EffectLevel, Idempotency
-from slimx_agent.capabilities.base import ObservationSink, Pack, observe
+from slimx_agent.capabilities.base import ObservationSink, Pack
 from slimx_agent.capabilities.command import (
     DEFAULT_WALL_SECONDS,
     RUNNER_FAULT,
+    CommandMemory,
     CommandRequest,
     CommandRunner,
-    checked_result,
-    describe,
-    run_bounded,
+    run_observed,
     runs_isolated,
-    workspace_change,
 )
 from slimx_agent.capabilities.workspace import SKIPPED_DIRECTORIES, Workspace
 from slimx_agent.mandate import Mandate
-from slimx_agent.native.ports import OBSERVATION_REF, ObservationReader
+from slimx_agent.native.ports import OBSERVATION_REF, ObservationReader, WorkspaceView
 from slimx_agent.objective import (
     MAX_OBSERVATION_TEXT,
     BaseObjectiveHost,
@@ -79,6 +77,43 @@ def workspace_digest(workspace: Workspace) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+def workspace_view(workspace: Workspace) -> WorkspaceView:
+    """The workspace as it is now, for the strategy and the command memory: the content digest
+    of every file outside the metadata directories (``sha256:<hex>``, as ``read_file`` reports
+    it), and a fingerprint of the whole: those digests, plus each file's size and modification
+    time inside the metadata directories (``.git`` and the like, too large to hash every time),
+    so a command whose result depends on them is not answered from memory after they change."""
+    files: dict[str, str] = {}
+    digest = hashlib.sha256()
+    for current, directories, names in os.walk(workspace.root, followlinks=False):
+        directories.sort()
+        inner = Path(current).relative_to(workspace.root).parts
+        skipped = any(part in SKIPPED_DIRECTORIES for part in inner)
+        for name in sorted(names):
+            path = Path(current) / name
+            relative = path.relative_to(workspace.root).as_posix()
+            digest.update(os.fsencode(relative) + b"\x00")
+            try:
+                if path.is_symlink():
+                    digest.update(b"link:" + os.fsencode(os.readlink(path)))
+                elif skipped:
+                    found = path.lstat()
+                    digest.update(f"stat:{found.st_size}:{found.st_mtime_ns}".encode())
+                elif path.is_file():
+                    content = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+                    files[relative] = content
+                    digest.update(content.encode())
+            except OSError:
+                digest.update(b"unreadable")
+            digest.update(b"\x00")
+    return WorkspaceView("sha256:" + digest.hexdigest(), files)
+
+
+def workspace_fingerprint(workspace: Workspace) -> str:
+    """The fingerprint of :func:`workspace_view`."""
+    return workspace_view(workspace).fingerprint
+
+
 def check_line(check: Sequence[str]) -> str:
     """The check as people read it."""
     return shlex.join(check)
@@ -92,11 +127,14 @@ def finish_check_pack(
     *,
     wall_seconds: int = DEFAULT_WALL_SECONDS,
     remaining: Callable[[], float | None] = lambda: None,
+    memory: CommandMemory | None = None,
 ) -> Pack:
     """The host's own ``finish_check`` action: the runner runs exactly the configured command
     (no arguments, so nothing can be appended to it) and keeps no file change. Only the host
     proposes it; the decider is told it is not available. The wait for the runner is bounded
-    and its report checked as for ``run_command``."""
+    and its report checked as for ``run_command``. The check always runs; with ``memory`` its
+    result is remembered, so the agent running the same command line on the same workspace is
+    answered from it (:class:`~slimx_agent.capabilities.command.CommandMemory`)."""
     argv = tuple(check)
     descriptor = ActionDescriptor(
         name=FINISH_CHECK,
@@ -119,14 +157,16 @@ def finish_check_pack(
         def keeps_nothing(paths: Sequence[str]) -> str:
             return "the finish check keeps no change"
 
-        result = run_bounded(runner, workspace, request, keeps_nothing, remaining=remaining)
-        result = checked_result(request, result, keeps_nothing)
-        return observe(
+        return run_observed(
+            runner,
+            workspace,
+            request,
+            keeps_nothing,
             observations,
-            describe(request, result),
-            exit_code=result.exit_code,
-            timed_out=result.timed_out,
-            **workspace_change(runner, result),
+            step,
+            remaining=remaining,
+            memory=memory,
+            reuse=False,
         )
 
     return Pack((descriptor,), {FINISH_CHECK: handle})

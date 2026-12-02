@@ -110,7 +110,7 @@ def test_a_refused_action_repeated_stops_and_every_resume_stops_again(ws, tmp_pa
     mandate = reference_mandate(OBJECTIVE, budgets=Budgets(max_actions=24, max_decisions=None))
     outcome = run_objective(OBJECTIVE, workspace=ws, model=model, mandate=mandate, state_dir=state)
     assert (outcome.reason_code, outcome.actions) == ("no_progress", 0)
-    assert model.n <= 4
+    assert model.n <= 5  # four, and the one reflection turn (round 8)
     # A resume is not a fresh allowance up to the engine ceiling: the stall rule ends it at once.
     for _ in range(2):
         before = model.n
@@ -119,9 +119,9 @@ def test_a_refused_action_repeated_stops_and_every_resume_stops_again(ws, tmp_pa
 
 
 def test_a_command_that_changed_nothing_does_not_make_a_re_read_new(ws):
-    # On an isolated runner a command reports the files it changed: none here, so reading the
-    # same file again afterwards is a repeat (three actions), where a command on a runner that
-    # cannot tell lets the re-read count once (four).
+    # A command whose report is complete names the files it changed: none here, so reading the
+    # same file again afterwards is a repeat (three actions), whatever the runner attests; a
+    # command whose runner cannot tell lets the re-read count once (four).
     def loop(runner: Any) -> int:
         model = Cycle([READ_A, ("run_command", {"argv": ["echo", "hi"]}), READ_A, READ_A])
         outcome = run_objective(
@@ -131,11 +131,13 @@ def test_a_command_that_changed_nothing_does_not_make_a_re_read_new(ws):
             mandate=reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("echo",)),
             runner=runner,
         )
-        assert outcome.reason_code == "repeated_action"
+        assert outcome.reason_code in ("repeated_action", "no_progress")
         return outcome.actions
 
     assert loop(ScriptedRunner(COMMANDS, isolated=True)) == 3
-    assert loop(ScriptedRunner(COMMANDS)) == 4
+    assert loop(ScriptedRunner(COMMANDS)) == 3  # round 8: the report, not the attestation
+    cannot_tell = {**COMMANDS, "echo hi": {**COMMANDS["echo hi"], "listed": False}}
+    assert loop(ScriptedRunner(cannot_tell)) == 4
 
 
 def test_a_re_read_after_a_real_change_is_still_progress(ws):

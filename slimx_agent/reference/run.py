@@ -37,11 +37,14 @@ from slimx_agent.native import MemoryCheckpoints, MemoryObservations, NativeDeci
 from slimx_agent.native.decider import StrategySettings
 from slimx_agent.native.ports import CheckpointStore, ObservationReader
 from slimx_agent.native.render import arguments_text
+from slimx_agent.objective import PAUSE_INTERRUPTED, LeaseLost
 from slimx_agent.reference.host import (
     FINISH_CHECK,
     ReferenceHost,
     StoreSink,
     finish_check_pack,
+    workspace_fingerprint,
+    workspace_view,
 )
 from slimx_agent.reference.state import (
     DEFAULT_CALL_SECONDS,
@@ -509,13 +512,25 @@ def _run(
         workspace_pack.pack(root, state.observations),
         notes_pack.pack(state.notebook),
     ]
+    # Commands that left the workspace as they found it, by the host's own fingerprint of the
+    # workspace: the same command on the same workspace is answered from its earlier result.
+    memory = command_pack.CommandMemory(lambda: workspace_fingerprint(root))
     if runner is not None:
         packs.append(
-            command_pack.pack(root, runner, mandate_for, state.observations, remaining=remaining)
+            command_pack.pack(
+                root, runner, mandate_for, state.observations, remaining=remaining, memory=memory
+            )
         )
         if check_argv is not None:
             packs.append(
-                finish_check_pack(root, runner, check_argv, state.observations, remaining=remaining)
+                finish_check_pack(
+                    root,
+                    runner,
+                    check_argv,
+                    state.observations,
+                    remaining=remaining,
+                    memory=memory,
+                )
             )
     registry: ToolRegistry[Any, RunRecord, Any, Any] = ToolRegistry()
     for item in packs:
@@ -561,6 +576,8 @@ def _run(
         checkpoints=state.checkpoints,
         observations=state.observations,
         settings=settings,
+        check=check_argv,
+        workspace=lambda: workspace_view(root),
     )
     host = ReferenceHost(
         state.store,
@@ -584,9 +601,14 @@ def _run(
                 enforced_budgets=("tokens", "cost"),
             )
         )
-    final = engine.execute_run(
-        state.store, registry, run, profile=None, decider=decider, host=host, catalog=catalog
-    )
+    try:
+        final = engine.execute_run(
+            state.store, registry, run, profile=None, decider=decider, host=host, catalog=catalog
+        )
+    except (KeyboardInterrupt, LeaseLost) as stopped:
+        if isinstance(stopped, KeyboardInterrupt) or getattr(runner, "interrupted", False):
+            _record_interrupt(state.store, run.id)
+        raise
     outcome = _outcome(state, final, host)
     evidence = (*notices, *_evidence(state, final, root, meter, check_argv))
     if outcome.resumable:
@@ -660,6 +682,29 @@ def _evidence(
         f"{meter.calls} model call(s){tokens}"
     )
     return tuple(lines)
+
+
+def _record_interrupt(store: InMemoryRunStore, run_id: str) -> None:
+    """The person interrupted the drive (SIGINT): the run is paused, and the journal says so
+    on the run itself (``agent.run.paused``, ``interrupted``), naming any action left in
+    progress (its outcome is unknown: ``slimx-agent pending`` lists it)."""
+    try:
+        run = store.get_run(run_id)
+        if run is None or run.status in engine.TERMINAL_RUN_STATUSES:
+            return
+        running = [step.id for step in store.get_steps(run_id) if step.status == "running"]
+        store.set_run_status(run, "paused")
+        store.append_event(
+            run_id,
+            contracts.RUN_PAUSED,
+            payload={
+                "reason": "Interrupted by the person (SIGINT); continue with --resume.",
+                "reason_code": PAUSE_INTERRUPTED,
+                **({"running_action_ids": running[:20]} if running else {}),
+            },
+        )
+    except (KeyboardInterrupt, OSError):  # a second interrupt, or a disk that refuses: best effort
+        return
 
 
 def _outcome(state: _State, run: RunRecord, host: ReferenceHost) -> RunOutcome:

@@ -21,7 +21,12 @@ the workspace, with an explicit minimal environment (never this process's; crede
 and interpreter variables refused), a wall-clock limit that kills its process group, and output
 read as it streams (head and tail kept in memory, never a file) with the process group killed
 past a hard cap. Only with ``apply: true`` are the changes in the copy written back, and only
-the ones the mandate's file rule allows (``writes_allowed``). Ctrl-C while a command runs makes
+the ones the mandate's file rule allows (``writes_allowed``). It reports every change it can
+see completely: the files the command changed in its copy, whether they were kept, and every
+file in the workspace that differs after the command from before it (``direct_changes``: the
+command's, or another process's); when its bounded snapshot cannot cover the copy or the
+workspace, or keeping the changes stopped part way, it says it cannot list them
+(``changes_listed=False``). Ctrl-C while a command runs makes
 the package call ``interrupt()``, which ends the command's process group; the step settles as
 failed (``interrupted`` tells the host to stop).
 
@@ -140,6 +145,14 @@ def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry
             else:
                 entries[relative] = ("other", "")
     return entries
+
+
+def _bounded_snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry] | None:
+    """:func:`_snapshot`, or ``None`` when ``root`` holds more than it can cover."""
+    try:
+        return _snapshot(root, max_files=max_files, max_bytes=max_bytes)
+    except CommandRefused:
+        return None
 
 
 class _KeptOutput:
@@ -273,18 +286,39 @@ class UnisolatedLocalRunner:
                 raise CommandRefused(f"cwd {request.cwd!r} is not a directory in the workspace")
             env = self.environment(request, scratch)
             exit_code, timed_out, output, size, overflow = self._execute(request, cwd, env)
+            # What changed, compared with the snapshot taken before the command: in its copy
+            # (its own changes) and in the workspace itself (changes made directly). A snapshot
+            # that cannot cover the copy or the workspace within its bounds lists nothing, and
+            # the report says so (``changes_listed=False``) instead of listing part of it.
             limits = {"max_files": self.max_files * 2, "max_bytes": self.max_bytes * 2}
-            after = _snapshot(copy, **limits)
-            changed = tuple(sorted(p for p, entry in after.items() if before.get(p) != entry))
-            deleted = tuple(sorted(p for p in before if p not in after))
-            now = _snapshot(workspace.root, **limits)
-            direct = tuple(sorted(p for p in {*before, *now} if before.get(p) != now.get(p)))
+            after = _bounded_snapshot(copy, **limits)
+            now = _bounded_snapshot(workspace.root, **limits)
+            listed = after is not None and now is not None
+            changed: tuple[str, ...] = ()
+            deleted: tuple[str, ...] = ()
+            direct: tuple[str, ...] = ()
+            if after is not None:
+                changed = tuple(sorted(p for p, entry in after.items() if before.get(p) != entry))
+                deleted = tuple(sorted(p for p in before if p not in after))
+            if now is not None:
+                direct = tuple(sorted(p for p in {*before, *now} if before.get(p) != now.get(p)))
             applied, why = False, ""
-            if request.apply and (changed or deleted):
-                why = self._apply(
-                    workspace, copy, after, changed, deleted, timed_out or overflow, writes_allowed
+            if request.apply and after is None:
+                why = "the command's changes could not all be listed, so none was kept"
+            elif request.apply and (changed or deleted):
+                why, partial = self._apply(
+                    workspace,
+                    copy,
+                    after or {},
+                    changed,
+                    deleted,
+                    timed_out or overflow,
+                    writes_allowed,
                 )
                 applied = not why
+                # Some files were written before keeping stopped: what the workspace holds
+                # now is not what this report lists.
+                listed = listed and not partial
             return CommandResult(
                 exit_code,
                 timed_out,
@@ -296,6 +330,7 @@ class UnisolatedLocalRunner:
                 why,
                 direct,
                 output_overflow=overflow,
+                changes_listed=listed,
             )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -364,20 +399,22 @@ class UnisolatedLocalRunner:
         deleted: Sequence[str],
         timed_out: bool,
         writes_allowed: Callable[[Sequence[str]], str | None],
-    ) -> str:
-        """Keep the command's changes when allowed; why not, otherwise ("" when kept)."""
+    ) -> tuple[str, bool]:
+        """Keep the command's changes when allowed: why not ("" when kept), and whether some
+        were kept before keeping stopped."""
         if timed_out:
             return (
                 "the command was stopped (it timed out or its output passed the cap), so its "
                 "changes were discarded"
-            )
+            ), False
         special = [p for p in changed if after[p][0] != "file"]
         if special:
-            return "the command created links or special files (" + ", ".join(special[:5]) + ")"
+            special_list = ", ".join(special[:5])
+            return f"the command created links or special files ({special_list})", False
         for relative in [*changed, *deleted]:
             reason = writes_allowed([relative])
             if reason is not None:
-                return f"{relative}: {reason_text(reason)} ({reason})"
+                return f"{relative}: {reason_text(reason)} ({reason})", False
         done = 0
         try:
             for relative in changed:
@@ -396,8 +433,8 @@ class UnisolatedLocalRunner:
                 done += 1
         except (OSError, StepExecutionError) as exc:
             total = len(changed) + len(deleted)
-            return f"keeping the changes stopped after {done} of {total} files: {exc}"
-        return ""
+            return f"keeping the changes stopped after {done} of {total} files: {exc}", done > 0
+        return "", False
 
 
 def make_runner(workspace_root: Path) -> UnisolatedLocalRunner:

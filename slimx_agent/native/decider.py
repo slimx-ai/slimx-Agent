@@ -31,13 +31,15 @@ import hashlib
 import json
 import re
 import secrets
-from collections.abc import Mapping, Sequence
+import shlex
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-from slimx_agent.actions import ActionCatalog, ActionDescriptor, schema_error
+from slimx_agent.actions import READ, ActionCatalog, ActionDescriptor, EffectLevel, schema_error
 from slimx_agent.model import (
     PURPOSE_DECIDE,
+    PURPOSE_REFLECT,
     PURPOSE_REPAIR,
     ROLE_ASSISTANT,
     ROLE_SYSTEM,
@@ -59,7 +61,12 @@ from slimx_agent.native.parse import (
     ReplyProblem,
     parse_reply,
 )
-from slimx_agent.native.ports import OBSERVATION_REF, CheckpointStore, ObservationReader
+from slimx_agent.native.ports import (
+    OBSERVATION_REF,
+    CheckpointStore,
+    ObservationReader,
+    WorkspaceView,
+)
 from slimx_agent.native.render import (
     ASK_MEMBER,
     DESCRIBE_ACTION,
@@ -86,6 +93,8 @@ from slimx_agent.objective import (
     BLOCKED,
     FINISH,
     MAX_RATIONALE_CHARS,
+    PAUSE_REPEATED_ACTION,
+    SAME_AS_REF,
     DeciderBudgetExhausted,
     Decision,
     DecisionContext,
@@ -105,6 +114,19 @@ _MAX_FILES: Final = 30
 # A structured output reference: "unknown" when an action may have changed files it does not
 # list completely ("listed" with complete counts otherwise). The command pack sets it.
 WORKSPACE_CHANGED: Final = "workspace_changed"
+# The output reference holding the workspace's fingerprint after a command (the command pack
+# sets it when the host computes one), and the content digest a read reports.
+WORKSPACE_REF: Final = "workspace"
+_CONTENT_REF: Final = "sha256"
+# Output references a log line leaves out (digests, and the earlier action an answer reused).
+_UNSHOWN_REFS: Final = frozenset({WORKSPACE_REF, _CONTENT_REF, SAME_AS_REF})
+# The actions whose results are command results (their last result per command is evidence).
+_COMMANDS: Final = frozenset({"run_command", "finish_check"})
+_CHECK_KEY: Final = "check"
+_EVIDENCE_HEADING: Final = "## Where the work stands (from the run's own records)"
+_MAX_COMMANDS: Final = 20
+_MAX_CHANGED: Final = 50
+_MIN_EVIDENCE_LINE: Final = 20
 _FILES_HEADING: Final = (
     "## Files you have read (their latest content; a file the run changes leaves this list "
     "until you read it again)"
@@ -144,13 +166,16 @@ _NOTES_HEADING = (
 class StrategySettings:
     """Bounds on the strategy's own work. ``max_model_turns``: model calls per decision
     (internal reads and the repair turn included). ``max_actions_per_turn``: proposals per
-    decision (one on the fenced path). ``notes_chars``/``observation_chars``: the largest
-    working notes and observation excerpt. ``log_entries``: log lines kept verbatim (older ones
-    are folded into counts). ``chars_per_token``: the conservative size estimate the context
-    budget uses for ASCII text (a character outside ASCII counts as a whole token)."""
+    decision that are not reads (one action in all on the fenced path);
+    ``max_reads_per_turn``: read actions (fixed L0 reads, such as ``read_file``) per decision
+    besides those. ``notes_chars``/``observation_chars``: the largest working notes and
+    observation excerpt. ``log_entries``: log lines kept verbatim (older ones are folded into
+    counts). ``chars_per_token``: the conservative size estimate the context budget uses for
+    ASCII text (a character outside ASCII counts as a whole token)."""
 
     max_model_turns: int = 6
     max_actions_per_turn: int = 4
+    max_reads_per_turn: int = 8
     notes_chars: int = 4_000
     observation_chars: int = 6_000
     log_entries: int = 60
@@ -193,11 +218,25 @@ class _State:
     # Actions the model asked about (described, or named in a call it got wrong), most recent
     # first: declared in full on the following requests.
     described: list[str] = field(default_factory=list)
+    # The standing evidence. ``content``: a counter of the workspace changes the run knows of
+    # (each one, and each it cannot rule out, advances it), so a result recorded at the current
+    # count is on the current content. ``commands``: the last result of each distinct command
+    # (the host's finish check, and the agent running exactly that line, under one key).
+    # ``changed``: the files the run changed (path -> log number). ``fingerprint``: the host's
+    # last fingerprint of the workspace (after a command) and the count it was taken at.
+    content: int = 0
+    commands: dict[str, dict[str, Any]] = field(default_factory=dict)
+    changed: dict[str, int] = field(default_factory=dict)
+    fingerprint: list[Any] = field(default_factory=list)
+    # Reads the model asked for beside actions (their requests only): answered with the next
+    # decision's request.
+    reads: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def restore(cls, saved: Mapping[str, Any] | None, mode: str) -> _State:
         if not saved or saved.get("version") != STATE_VERSION:
             return cls(mode=mode)
+        fingerprint = saved.get("fingerprint")
         restored = cls(
             mode=str(saved.get("mode", mode)),
             notes=str(saved.get("notes", "")),
@@ -211,6 +250,11 @@ class _State:
             finishing=str(saved.get("finishing", "")),
             files=dict(saved.get("files", {})),
             described=[str(name) for name in saved.get("described", [])][:_MAX_DESCRIBED],
+            content=int(saved.get("content", 0)),
+            commands=dict(saved.get("commands", {})),
+            changed={str(k): int(v) for k, v in dict(saved.get("changed", {})).items()},
+            fingerprint=list(fingerprint) if isinstance(fingerprint, list) else [],
+            reads=[dict(item) for item in saved.get("reads", []) if isinstance(item, dict)][:8],
         )
         # A capability downgrade persists; an unknown or stronger saved mode does not.
         if restored.mode not in MODES or MODES.index(restored.mode) < MODES.index(mode):
@@ -232,6 +276,11 @@ class _State:
             "finishing": self.finishing,
             "files": self.files,
             "described": self.described,
+            "content": self.content,
+            "commands": self.commands,
+            "changed": self.changed,
+            "fingerprint": self.fingerprint,
+            "reads": self.reads,
         }
 
 
@@ -252,7 +301,12 @@ class NativeDecider[RunT, StepT]:
     ``objective``: the member's objective in their words. ``catalog``: the descriptors of every
     action the host offers (the engine says which are available each turn). ``sink``: persists
     proposals as steps. ``checkpoints``: keeps the strategy's state. ``observations``: optional
-    reader for more of an observation than its bounded text."""
+    reader for more of an observation than its bounded text. ``check``: the host's finish check
+    (its argv), when it has one: its last result on the current content is stated as such.
+    ``workspace``: an optional probe of the workspace as it is now (:class:`WorkspaceView`):
+    with it, the files read in an earlier drive (or before a command whose report of its changes
+    was not complete) stay in the working set when their content is unchanged; without it they
+    are dropped."""
 
     def __init__(
         self,
@@ -264,6 +318,8 @@ class NativeDecider[RunT, StepT]:
         checkpoints: CheckpointStore,
         observations: ObservationReader | None = None,
         settings: StrategySettings | None = None,
+        check: Sequence[str] | None = None,
+        workspace: Callable[[], WorkspaceView] | None = None,
     ) -> None:
         if not objective.strip():
             raise ValueError("a native decider needs an objective")
@@ -274,6 +330,13 @@ class NativeDecider[RunT, StepT]:
         self._checkpoints = checkpoints
         self._observations = observations
         self._settings = settings or StrategySettings()
+        self._check = list(check) if check else None
+        self._probe = workspace
+        # The probe's answer for the current decision (taken at most once per decision, and
+        # only when needed: a drive began, or a command's report of its changes was incomplete).
+        self._view: WorkspaceView | None = None
+        # The reads asked for beside the last decision's actions, answered in this one.
+        self._pending: list[dict[str, Any]] = []
         self._fence = secrets.token_hex(6)
         # The share of the budget the current decision's declared actions take (set when its
         # first request is assembled; its later requests declare their tools within it).
@@ -287,11 +350,22 @@ class NativeDecider[RunT, StepT]:
         # was written before the tag existed, so it cannot close its own fence.
         self._fence = secrets.token_hex(6)
         state = _State.restore(self._checkpoints.load(key), self._strongest_mode())
+        self._view = None
         if context.first_of_drive:
             # Files may have changed between drives (edits outside the run): nothing read in an
-            # earlier drive is shown as the latest content.
-            state.files.clear()
+            # earlier drive is shown as the latest content unless the host's view of the
+            # workspace shows it unchanged.
+            self._recheck_files(state)
         new = self._ingest(state, context.observations)
+        if context.first_of_drive:
+            # No command result counts as current unless the workspace is as the host's last
+            # fingerprint saw it, with no change the run knows of since.
+            view = self._current_view()
+            fingerprint = view.fingerprint if view is not None else None
+            if not (fingerprint and state.fingerprint == [fingerprint, state.content]):
+                state.content += 1
+            if fingerprint:
+                state.fingerprint = [fingerprint, state.content]
         for item in context.guidance:
             state.guidance.append(clip(item.text, 2_000))
         offered = [
@@ -319,8 +393,12 @@ class NativeDecider[RunT, StepT]:
     ) -> Decision[StepT]:
         decision_id = f"d{context.iteration}"
         by_name = {descriptor.name: descriptor for descriptor in offered}
+        # Reads the model asked for beside its last actions: answered in this decision's request.
+        self._pending, state.reads = state.reads, []
         messages = self._messages(context, state, new, offered)
-        purpose = PURPOSE_DECIDE
+        # A reflection turn's requests say so (``reflect``), so a host can tell them apart.
+        asking = PURPOSE_REFLECT if context.reflection else PURPOSE_DECIDE
+        purpose = asking
         repaired = False
         for _turn in range(self._settings.max_model_turns):
             try:
@@ -351,10 +429,10 @@ class NativeDecider[RunT, StepT]:
                     raise DecisionFailed(
                         f"the model's replies could not be used ({problem})"
                     ) from None
-                state.mode, repaired, purpose = lower, False, PURPOSE_DECIDE
+                state.mode, repaired, purpose = lower, False, asking
                 messages = self._messages(context, state, new, offered)
                 continue
-            purpose = PURPOSE_DECIDE
+            purpose = asking
             for call in calls:
                 if call.name == UPDATE_NOTES:
                     state.notes = clip(str(call.arguments["notes"]), self._settings.notes_chars)
@@ -370,6 +448,12 @@ class NativeDecider[RunT, StepT]:
                         if call.name == DESCRIBE_ACTION and str(call.arguments["name"]) in by_name
                     ],
                 )
+            if reads and any(call.name not in INTERNAL_ACTIONS for call in calls):
+                # The model chose its actions with these reads in the same reply: the actions
+                # are proposed now (another turn would only repeat them), and what the reads
+                # return is shown with the next decision's observations.
+                state.reads = self._read_items(reads, by_name)
+            elif reads:
                 messages = [
                     *messages,
                     ModelMessage(ROLE_ASSISTANT, _calls_text(rationale, calls, state.mode)),
@@ -418,6 +502,7 @@ class NativeDecider[RunT, StepT]:
                     "name": proposal.type,
                     "arguments": arguments_text(proposal.arguments),
                     **({"path": path} if isinstance(path, str) else {}),
+                    **self._command_identity(proposal),
                 }
             return Decision(ACT, decision_id, steps, rationale=clip(rationale, MAX_RATIONALE_CHARS))
         raise DecisionFailed(f"no decision within {self._settings.max_model_turns} model turns")
@@ -469,7 +554,10 @@ class NativeDecider[RunT, StepT]:
         reasons: list[str] = []
         for call in parsed.calls:
             descriptor = by_name.get(call.name)
-            if descriptor is not None and not takes_reason(descriptor):
+            # A reason given to one of the strategy's own actions too (models add it to every
+            # call by analogy): recorded like the others, never a reply to repair.
+            own = call.name in internal and REASON_ARGUMENT in call.arguments
+            if own or (descriptor is not None and not takes_reason(descriptor)):
                 # The strategy's own "reason": recorded as the rationale, never handed on.
                 arguments = dict(call.arguments)
                 reason = arguments.pop(REASON_ARGUMENT, None)
@@ -497,14 +585,53 @@ class NativeDecider[RunT, StepT]:
         external = [name for name in names if name not in INTERNAL_ACTIONS]
         if len(terminal) > 1 or (terminal and external):
             raise ReplyProblem("finish or ask_member must be the only call in a reply")
-        limit = 1 if mode == MODE_FENCED else self._settings.max_actions_per_turn
-        if len(external) > limit:
-            raise ReplyProblem(f"propose at most {limit} action(s) per reply")
+        if mode == MODE_FENCED:
+            if len(external) > 1:
+                raise ReplyProblem("propose at most 1 action(s) per reply")
+        else:
+            # Reads are cheap and change nothing: a reply may batch more of them.
+            reads = [name for name in external if _reads(by_name.get(name))]
+            limit, read_limit = (
+                self._settings.max_actions_per_turn,
+                self._settings.max_reads_per_turn,
+            )
+            if len(external) - len(reads) > limit or len(reads) > read_limit:
+                raise ReplyProblem(
+                    f"propose at most {limit} action(s) and {read_limit} read(s) per reply"
+                )
         meaningful = [name for name in names if name != UPDATE_NOTES]
         if not meaningful:
             raise ReplyProblem("call an action, finish, or ask_member")
         # Every decision carries a short reason: the reply's own text, or the actions' reasons.
         return tuple(calls), parsed.rationale.strip() or "; ".join(reasons)
+
+    def _read_items(
+        self, calls: Sequence[ActionCall], by_name: Mapping[str, ActionDescriptor]
+    ) -> list[dict[str, Any]]:
+        """Reads to answer with the next decision (their requests, never their content: the
+        checkpoint holds no observation content)."""
+        return [{"name": call.name, **dict(call.arguments)} for call in calls][:8]
+
+    def _pending_reads(self, budget: int) -> list[str]:
+        """The results of the reads the model asked for beside its last actions, within
+        ``budget`` characters (named only when they do not fit)."""
+        items = self._pending
+        if not items or budget < 200:
+            return []
+        calls = [
+            ActionCall(str(item["name"]), {k: v for k, v in item.items() if k != "name"})
+            for item in items
+        ]
+        by_name = {descriptor.name: descriptor for descriptor in self._catalog.descriptors}
+        body = self._read_results(calls, by_name).split("\n", 1)[-1]
+        text = "Results of the reads you asked for with your last actions:\n" + body
+        if len(text) + len(_SEPARATOR) > budget:
+            text = clip(
+                "Results of the reads you asked for with your last actions: not shown to fit "
+                "the context (read them again if you still need them).",
+                budget - len(_SEPARATOR),
+            )
+        return [text]
 
     def _read_results(
         self, calls: Sequence[ActionCall], by_name: Mapping[str, ActionDescriptor]
@@ -573,17 +700,29 @@ class NativeDecider[RunT, StepT]:
             ref = refs.pop(OBSERVATION_REF, None)
             ref = ref if isinstance(ref, str) else None
             size = self._size(ref)
+            shown = {
+                k: v
+                for k, v in refs.items()
+                if k not in _UNSHOWN_REFS
+                and v is not False
+                and v not in ([], None)
+                and not (k.endswith("_count") and v == 0)
+            }
             entry = {
                 "n": state.counter,
+                "id": key,
                 "name": str(call.get("name", observation.action_type)),
                 "arguments": call.get("arguments"),
                 "status": observation.status,
                 "detail": clip(observation.detail, 300),
                 "reason_code": observation.reason_code,
-                "refs": clip(_json(refs), 200) if refs else "",
+                "refs": clip(_json(shown), 200) if shown else "",
                 "ref": ref,
                 "size": size,
             }
+            same = _number_of(state, refs.get(SAME_AS_REF))
+            if same is not None:
+                entry["same"] = same
             state.counter += 1
             state.log.append(entry)
             text = observation.text.text if observation.text is not None else ""
@@ -604,24 +743,28 @@ class NativeDecider[RunT, StepT]:
         refs: Mapping[str, Any],
         text: str,
     ) -> str:
-        """Keep the working set current with one observation; where its content is shown
-        instead of in the observation block ("" when the block shows it)."""
+        """Keep the working set and the standing evidence current with one observation; where
+        its content is shown instead of in the observation block ("" when the block shows it).
+
+        The working set follows facts, never what a runner attests: a write or an edit drops its
+        file; a command whose report of its changes is complete (``workspace_changed: listed``)
+        drops exactly the files it names (its changes when they were kept, and the changes made
+        directly), and keeps everything else, so a command that ran on a copy and kept nothing
+        changes nothing here; a report that is not complete (or a command that failed) drops
+        the files whose content the host's workspace view no longer shows, or every file when
+        there is no such view."""
         path = call.get("path")
         name, completed = entry["name"], entry["status"] == "completed"
         if name in _CHANGES_PATH and isinstance(path, str):
             state.files.pop(path, None)  # the run changed it: its old content is stale
-        if refs.get("applied") is True or WORKSPACE_CHANGED in refs:
-            # A command's changes, from structured references only: the complete list, or
-            # (unknown or cut) the whole working set goes.
-            listed = (
-                refs.get(WORKSPACE_CHANGED) == "listed"
-                and refs.get("changed_count") == len(_paths(refs.get("changed")))
-                and refs.get("deleted_count") == len(_paths(refs.get("deleted")))
-            )
-            if not listed:
-                state.files.clear()
-            for changed in (*_paths(refs.get("changed")), *_paths(refs.get("deleted"))):
-                state.files.pop(changed, None)
+            if completed:
+                state.content += 1
+                _changed(state, [path], int(entry["n"]))
+        command = name in _COMMANDS or refs.get("applied") is True or WORKSPACE_CHANGED in refs
+        if command and entry["status"] in ("completed", "failed"):
+            shown = self._track_command(state, call, entry, refs, text)
+            if shown:
+                return shown
         if name != _READ_FILE or not completed or not isinstance(path, str) or not text:
             return ""
         digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
@@ -632,10 +775,119 @@ class NativeDecider[RunT, StepT]:
                 "above: do not read it again)"
             )
         state.files[path] = {"n": entry["n"], "ref": entry.get("ref"), "digest": digest}
+        content = refs.get(_CONTENT_REF)
+        if isinstance(content, str):
+            state.files[path]["sha"] = content
         while len(state.files) > _MAX_FILES:
             oldest = min(state.files, key=lambda key: int(state.files[key].get("n", 0)))
             state.files.pop(oldest)
         return "(its content is under 'Files you have read' above)"
+
+    def _track_command(
+        self,
+        state: _State,
+        call: Mapping[str, Any],
+        entry: Mapping[str, Any],
+        refs: Mapping[str, Any],
+        text: str,
+    ) -> str:
+        """One command's result: what it changed (see :meth:`_track`), and its last result per
+        command for the standing evidence. What to show instead of its output ("" for none)."""
+        number = int(entry["n"])
+        before = state.content
+        after_print = refs.get(WORKSPACE_REF)
+        after_print = after_print if isinstance(after_print, str) else None
+        if entry["status"] == "completed" and refs.get(WORKSPACE_CHANGED) == "listed":
+            kept = refs.get("applied") is True
+            touched = [
+                *(_paths(refs.get("changed")) if kept else []),
+                *(_paths(refs.get("deleted")) if kept else []),
+                *_paths(refs.get("direct")),
+            ]
+            for changed in touched:
+                state.files.pop(changed, None)
+            if touched:
+                state.content += 1
+                _changed(state, touched, number)
+        elif not (
+            # An incomplete report, but the host's fingerprint shows the workspace exactly as
+            # the last one did, with no change the run knows of in between: nothing changed.
+            entry["status"] == "completed"
+            and after_print is not None
+            and state.fingerprint == [after_print, state.content]
+        ):
+            state.content += 1
+            self._recheck_files(state)
+        if after_print is not None:
+            state.fingerprint = [after_print, state.content]
+        line = str(call.get("command") or "")
+        key = _CHECK_KEY if call.get("check") or entry["name"] == "finish_check" else line
+        if entry["name"] == "finish_check" and self._check is not None:
+            line = shlex.join(self._check)
+        if not key or not line:
+            return ""
+        exit_code = refs.get("exit_code")
+        state.commands[key] = {
+            "n": number,
+            "line": clip(line, 200),
+            "status": entry["status"],
+            "exit": exit_code if isinstance(exit_code, int) else None,
+            "timed_out": refs.get("timed_out") is True,
+            "content": before,
+            "tail": _output_tail(text),
+        }
+        if len(state.commands) > _MAX_COMMANDS:
+            oldest = min(state.commands, key=lambda k: int(state.commands[k].get("n", 0)))
+            state.commands.pop(oldest)
+        same = entry.get("same")
+        if same is not None:
+            return (
+                f"(not run again: this exact command already ran as #{same} on the workspace "
+                f"as it is now; its result stands: exit code {exit_code})"
+            )
+        return ""
+
+    def _current_view(self) -> WorkspaceView | None:
+        """The host's view of the workspace now (taken once per decision), or ``None``."""
+        if self._view is None and self._probe is not None:
+            try:
+                self._view = self._probe()
+            except Exception:  # noqa: BLE001 - a probe that fails means the view is unknown
+                self._view = None
+        return self._view
+
+    def _recheck_files(self, state: _State) -> None:
+        """Keep only the working-set files whose content the host's view shows unchanged (every
+        file goes without a view)."""
+        view = self._current_view()
+        if view is None:
+            state.files.clear()
+            return
+        for path in list(state.files):
+            sha = state.files[path].get("sha")
+            if not isinstance(sha, str) or view.files.get(path) != sha:
+                state.files.pop(path)
+
+    def _command_identity(self, proposal: Proposal) -> dict[str, Any]:
+        """How a proposed command is known in the standing evidence: its command line, and
+        whether it is exactly the host's finish check (no working directory, environment or
+        ``apply`` of its own)."""
+        if proposal.type != "run_command":
+            return {}
+        arguments = proposal.arguments
+        argv = arguments.get("argv")
+        if isinstance(argv, list) and argv and all(isinstance(each, str) for each in argv):
+            line = shlex.join(argv)
+        else:
+            line = str(arguments.get("command") or "")
+        extras = [
+            f"{name}={arguments[name]}"
+            for name in ("cwd", "env", "apply", "network", "wall_seconds")
+            if arguments.get(name) not in (None, False, ".", "none", {})
+        ]
+        exact = self._check is not None and argv == self._check and not extras
+        shown = line + (f" ({', '.join(extras)})" if extras else "")
+        return {"command": clip(shown, 300), **({"check": True} if exact else {})}
 
     def _working_set(self, state: _State, budget: int) -> list[str]:
         """The latest content of every file the run has read, newest first, within ``budget``
@@ -761,8 +1013,10 @@ class NativeDecider[RunT, StepT]:
         and one action. When they alone do not fit, no request is made: the run pauses
         (:class:`~slimx_agent.objective.DeciderBudgetExhausted` ``context``). The rest is granted
         from one remaining counter in priority order, each part also within its own cap: member
-        guidance, new observations, the working set (the latest content of files read: a read's
-        observation points there), more actions declared in full, the index of the others, the
+        guidance, the standing evidence (:func:`_evidence_parts`, shown near the end), new
+        observations, the reads asked beside the last actions, the working set (the latest
+        content of files read: a read's observation points there), more actions declared in
+        full, the index of the others, the
         working notes, the progress log, the objective and the summary beyond their floors, and
         the actions not available now.
 
@@ -882,8 +1136,12 @@ class NativeDecider[RunT, StepT]:
             remaining,
         )
         remaining -= _size(guidance)
+        evidence = _evidence_parts(state, room(budget // 8))
+        remaining -= _size(evidence)
         observations = self._observation_parts(new, room(budget * 3 // 10))
         remaining -= _size(observations)
+        pending = self._pending_reads(room(budget // 5))
+        remaining -= _size(pending)
         working = self._working_set(state, room(budget * 2 // 5))
         remaining -= _size(working)
         full, indexed = self._menu(ordered, first + room(budget // 3 - first), mode)
@@ -927,6 +1185,8 @@ class NativeDecider[RunT, StepT]:
             *log,
             *working,
             *observations,
+            *pending,
+            *evidence,
             *closing,
         ]
         specs = (
@@ -959,6 +1219,21 @@ class NativeDecider[RunT, StepT]:
                 "Your last finish was not accepted: the host verifies a finish (for example by "
                 "running a check, whose result appears above as an observation). Act on what "
                 "it shows, or finish again when it passed."
+            )
+        if context.reflection:
+            why = (
+                "you proposed again actions that already ran, with nothing changed since; they "
+                "were not run"
+                if context.reflection == PAUSE_REPEATED_ACTION
+                else "the last decisions changed nothing"
+            )
+            lines.append(
+                f"Reflect before you act ({why}). Weigh what the run has shown: the files it "
+                "changed and the last result of each command (under 'Where the work stands'), "
+                "and the objective. Then do exactly one of: finish, if the objective is met; "
+                "take an action different from those that already ran, if something specific "
+                "is still wrong; or ask a member (ask_member), saying what blocks you. This is "
+                "the one reflection for this stall: if nothing changes again, the run pauses."
             )
         lines.append("Decide the next step.")
         return lines
@@ -1039,6 +1314,113 @@ class NativeDecider[RunT, StepT]:
         if not state.log and not state.earlier and budget >= 20:
             lines = ["(no actions yet)"]
         return lines
+
+
+def _reads(descriptor: ActionDescriptor | None) -> bool:
+    """An action that only reads (``read`` capability, L0 whatever its arguments)."""
+    return (
+        descriptor is not None
+        and descriptor.capability == READ
+        and descriptor.level == EffectLevel.L0
+        and descriptor.derive is None
+    )
+
+
+def _changed(state: _State, paths: Sequence[str], number: int) -> None:
+    """Record that the run changed ``paths`` at log entry ``number`` (the latest kept)."""
+    for path in paths:
+        state.changed.pop(path, None)
+        state.changed[path] = number
+    while len(state.changed) > _MAX_CHANGED:
+        state.changed.pop(next(iter(state.changed)))
+
+
+def _number_of(state: _State, step_id: object) -> int | None:
+    """The log number of the action with ``step_id`` (``None`` when unknown)."""
+    if not isinstance(step_id, str):
+        return None
+    for entry in reversed(state.log):
+        if entry.get("id") == step_id:
+            return int(entry.get("n", 0))
+    return None
+
+
+def _output_tail(text: str) -> str:
+    """The last lines of a command's output, as its observation shows them (bounded)."""
+    output = text.rsplit("--- output", 1)[-1].split("---\n", 1)[-1] if "--- output" in text else ""
+    lines = [line.strip() for line in output.splitlines() if line.strip() and set(line) != {"-"}]
+    return _neutral(clip(" | ".join(lines[-3:]), 240))
+
+
+def _result_text(record: Mapping[str, Any]) -> str:
+    if record.get("status") == "failed":
+        return "failed to run"
+    if record.get("timed_out"):
+        return "timed out"
+    exit_code = record.get("exit")
+    return f"exit {exit_code}" if exit_code is not None else "stopped"
+
+
+def _evidence_parts(state: _State, budget: int) -> list[str]:
+    """Where the work stands, from the run's own records, within ``budget`` characters: the
+    files the run changed, the last result of each distinct command (and whether it is on the
+    current content), and, when the host's finish check passed on the current content, that it
+    did. Older command results go first when it does not all fit."""
+    lines: list[str] = []
+    if state.changed:
+        changed = sorted(state.changed.items(), key=lambda pair: -pair[1])
+        lines.append(
+            "Files this run changed (newest first): "
+            + ", ".join(f"{path} (#{n})" for path, n in changed)
+        )
+    records = sorted(state.commands.values(), key=lambda record: int(record.get("n", 0)))
+    results = []
+    for record in records:
+        current = record.get("content") == state.content
+        where = "on the current content (current)" if current else "before a later change"
+        line = f"- `{record.get('line')}`: {_result_text(record)} at #{record.get('n')}, {where}"
+        if current and record.get("tail"):
+            line += f"; output ends: {record['tail']}"
+        results.append(line)
+    if results:
+        lines.append("Last result of each command:")
+        lines.extend(results)
+    check = state.commands.get(_CHECK_KEY)
+    passed = ""
+    if (
+        check is not None
+        and check.get("content") == state.content
+        and check.get("status") == "completed"
+        and check.get("exit") == 0
+    ):
+        passed = (
+            f"The host's finish check (`{check.get('line')}`) passed on the current content "
+            f"(#{check.get('n')}): finish now if nothing else in the objective or the member's "
+            "guidance is left to do. Running it again would show the same."
+        )
+    # The check line has room first; then the oldest command results go, and what is left is
+    # cut to fit (the files line keeps its newest files).
+    room = budget - _size([_EVIDENCE_HEADING])
+    last: list[str] = []
+    if passed and len(part := clip(passed, room - len(_SEPARATOR))) >= _MIN_EVIDENCE_LINE:
+        last = [part]
+        room -= _size(last)
+    while _size(lines) > room:
+        index = next((i for i, line in enumerate(lines) if line.startswith("- `")), None)
+        if index is None:
+            break
+        lines.pop(index)
+        if not any(line.startswith("- `") for line in lines):
+            lines = [line for line in lines if line != "Last result of each command:"]
+    kept: list[str] = []
+    for line in lines:
+        part = clip(line, room - len(_SEPARATOR))
+        if len(part) < _MIN_EVIDENCE_LINE:
+            break
+        kept.append(part)
+        room -= len(part) + len(_SEPARATOR)
+    shown = [*kept, *last]
+    return [_EVIDENCE_HEADING, *shown] if shown else []
 
 
 def _unavailable_parts(context: DecisionContext, budget: int) -> list[str]:
@@ -1251,6 +1633,8 @@ def _log_line(entry: Mapping[str, Any]) -> str:
         line += f": {clip(_neutral(str(entry['detail'])), 200)}"
     if entry.get("refs"):
         line += f" {entry['refs']}"
+    if entry.get("same") is not None:
+        line += f" (same as #{entry['same']}: not run again)"
     if entry.get("ref"):
         size = entry.get("size")
         line += f" [ref {entry['ref']}" + (f", {size} chars]" if size is not None else "]")

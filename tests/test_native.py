@@ -682,9 +682,11 @@ class MinimalHost(BaseObjectiveHost[Any, Any]):
 
 def test_a_minimal_host_runs_with_defaults_and_a_derived_progress_signature():
     store = Store(Run())
-    script = iter([("model_call", {"n": 1}), ("model_call", {"n": 1}), ("model_call", {"n": 1})])
+    script = iter([("model_call", {"n": 1})] * 4)
+    reflections: list[str] = []
 
     def decide(run, context):
+        reflections.append(context.reflection)
         name, arguments = next(script)
         step = Step(f"a{len(store.steps) + 1}", name, arguments=arguments)
         store.steps.append(step)
@@ -692,8 +694,12 @@ def test_a_minimal_host_runs_with_defaults_and_a_derived_progress_signature():
 
     decider = type("D", (), {"decide": staticmethod(decide)})()
     _drive(store, MinimalHost([]), decider, _registry(model_call=lambda *a: {"same": True}))
-    # The same action with the same outcome is a repeat under the derived signature.
+    # The same action with the same outcome is a repeat under the derived signature: the repeat
+    # is not run and the decider gets one reflection turn; repeating again pauses.
     assert _paused_on(store)["reason_code"] == "repeated_action"
+    assert reflections == ["", "", "", "repeated_action"]
+    # The last repeat stays as proposed (the pause leaves it to a member), never run.
+    assert [step.status for step in store.steps] == ["completed", "completed", "skipped", "pending"]
     host = MinimalHost([])
     assert host.pending_guidance(store.run) == () and host.usage(store.run) is None
     assert (
@@ -772,7 +778,7 @@ def test_a_host_without_observation_text_still_gets_a_derived_signature():
             return None
 
     store = Store(Run())
-    script = iter([{"n": 1}, {"n": 1}, {"n": 1}])
+    script = iter([{"n": 1}] * 4)  # the fourth answers the reflection turn
 
     def decide(run, context):
         step = Step(f"a{len(store.steps) + 1}", "model_call", arguments=next(script))

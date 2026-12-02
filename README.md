@@ -117,9 +117,11 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   runner states what it attests: one that attests no isolation (the example) is labelled "(no
   isolation)" in the mandate summary and the action menu, and its commands are never replayed.
   The runner is the run's: it is stored with the run, and a resume must name it again with
-  `--runner`, resolving to the same file or module (compared by identity, not spelling), so the
-  code the CLI runs always comes from what you typed; anything else is refused, naming the
-  stored reference and `revise --runner`, which records a change. What it attests is recorded
+  `--runner`, resolving to the same file or module (compared by identity, not spelling: the
+  file each one resolves to now, whatever its content is now), so the code the CLI runs always
+  comes from what you typed; anything else is refused, naming the stored reference (it comes
+  from the run's record, so check it before you name it) and `revise --runner`, which records a
+  change. What it attests is recorded
   when the run starts and at every resume; a runner that attested no isolation when the run
   started cannot claim isolation later unless a member revised the run. Whatever the runner, the
   package checks the shape of what it returns (a result of the wrong type is a host fault),
@@ -130,9 +132,10 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   fault and pause the run (`host_error`).
   The command line makes itself non-dumpable before it loads a runner, so a command the runner
   starts cannot read the CLI's environment (your provider key) through `/proc`. Ctrl-C ends the
-  run resumably (exit 3); the package asks a runner that can be asked (`interrupt()`) to stop,
-  and the example runner then ends the running command's process group and settles its step as
-  failed.
+  run resumably (exit 3) and records the pause on the run (`agent.run.paused`, reason
+  `interrupted`, naming any action left in progress); the package asks a runner that can be
+  asked (`interrupt()`) to stop, and the example runner then ends the running command's process
+  group and settles its step as failed.
 - **The finish check.** With `--check`, a finish is verified by having the runner run exactly
   that one command on the workspace as it is: the host queues its own `finish_check` action,
   the first finish on a new workspace state is deferred until it has run, and the run completes
@@ -193,20 +196,38 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   run. An allowed command prefix also matches an argv whose arguments needed quoting
   (`python -m inventory.report --currency 'kr '`); a command line with real shell syntax still
   needs `'*'`, which only a runner that attests isolation can be given.
-- **The working set.** Files the agent read stay in its context unless the run knows they may
-  have changed. They are dropped when a command's changes are not fully listed, after any
-  command on a runner without isolation, and at the start of every drive (files may change
-  between drives). A change made outside the run while a drive is going on is not seen, so the
-  working set can then be stale until the file is read again.
+- **The working set.** Files the agent read stay in its context while the run's records show
+  them unchanged. It follows what a command reports, not what its runner attests: the files a
+  complete report names (changes it kept, changes it saw made directly) are dropped, a report
+  that is not complete (the runner says it could not list them all, or a list is cut) drops
+  them all, and a complete report that names no change keeps them all. The example runner
+  reports its changes that way, and says its report is not complete when its bounded snapshot
+  cannot cover the workspace. At the start of a drive, the reference host shows the strategy a
+  digest of each file as it is, and only files whose content still matches what the agent read
+  stay. A runner that reports fewer changes than it made, or a change made outside the run while
+  a drive is going on, is not seen, so the working set can then be stale until the file is read
+  again.
+- **Finishing on evidence.** Near the end of every request the strategy states where the work
+  stands, from the run's own records: the files the run changed, the last result of each
+  distinct command and whether it ran on the current content, and, when the finish check passed
+  on the current content, that the agent may finish. A command identical to one that already
+  ran (same words, directory, environment, `apply` and wall limit, no network), on a workspace
+  the reference host fingerprints as unchanged since that run left it unchanged, is not run
+  again: its earlier result is returned, naming that step (`same_as`), and it counts as no
+  progress (so a command whose result depends on something outside the workspace, such as the
+  time, gets its earlier result while the workspace is unchanged). The host's own finish check
+  always runs. A reply may batch up to eight reads beside
+  its four other actions, and reads asked beside other actions are answered in the next
+  request.
 - **Requests that fit the model.** Every request the native strategy sends is assembled
   against one budget (the model's context less its output reserve), counting its system and
   user text and, with native action calls, its tool schemas, at three characters per token
   with every character outside ASCII counted as a whole token. The rules, the reply format, the
   objective and mandate summary down to fixed floors, the notes and one action are mandatory;
   when they alone do not fit, no request is made and the run pauses (`budget_exhausted`,
-  `context`). The rest is granted in priority order (guidance, new observations, the working
-  set, more actions, the index of the others, notes, the log, then the rest of the objective
-  and summary). An action the model describes, or names in a call it gets wrong, is declared as
+  `context`). The rest is granted in priority order (guidance, where the work stands, new
+  observations, reads asked beside the last actions, the working set, more actions, the index
+  of the others, notes, the log, then the rest of the objective and summary). An action the model describes, or names in a call it gets wrong, is declared as
   a tool on the following requests, so a provider that accepts only declared tools can call it.
   A later turn of a decision that must be cut to fit keeps an observation it cuts fenced: the
   block's closing line follows the cut.
@@ -218,6 +239,11 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   an outcome (of writes, edits, commands or refusals) pauses (`repeated_action` or
   `no_progress`) within a few actions; a loop whose outcome differs every time (a write with a
   counter, a command that prints the time) is new each time, and the run's budgets bound it.
+  Before such a pause the agent gets one reflection turn: its request (purpose `reflect`) says
+  what stalled and asks it to finish if the objective is met, take a different action, or ask a
+  member; actions it repeats at that point are not run (skipped, `repeated_action`). If nothing
+  changes in that turn, the run pauses. It is one turn per stall, counted as a decision and a
+  model call, so a stall costs at most one more call than without it.
   A resume of a stalled run gets no new allowance: the stall rule ends it again within a few
   decisions, and the run's budgets (actions, decisions, model calls) count across resumes.
 - **Names and bytes.** A file name that is not valid UTF-8 is listed escaped and marked, and
@@ -244,10 +270,18 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
     the gap between the check and the import.
   - A runner call abandoned after its wall limit plus the grace is not cancelled: it can still
     change the workspace, and the process's exit can cut it off in the middle of a change.
-  - A runner that reports fewer changes than it made cannot be detected by the package.
+  - A runner that reports fewer changes than it made cannot be detected by the package; the
+    working set and the command memory then trust a report that is wrong.
   - What the runner does is the runner's: the example runner's commands can start their own
     session (`setsid`) and outlive its kill, read any file you can, and cross mount points in
     its copy.
+  - The example runner does not block the network: a command's `network: "none"` is a request
+    it does not enforce, so a command can reach the network whatever the mandate says.
+  - Ctrl-C outside a command (during a model call, or while a file is being written) is not
+    passed to anything: the process stops where it is. An action that had started is left in
+    progress, with an unknown outcome a member settles (`slimx-agent resolve`), and a model call
+    it cuts off is not cancelled (it may still complete, and be billed, at the provider) and is
+    not counted against the model-call budget.
   - An allowed command prefix admits any options and settings after it (`python -m pytest -p
     ...` loads a plugin; an added environment variable such as `PYTEST_ADDOPTS`, another
     working directory), while an `=` entry admits only those words with no added environment
@@ -331,7 +365,8 @@ same with any `ModelPort`, and returns a `RunOutcome`.
 - **Objective runs.** Before any write the drive checks the lease, reads the mandate and restores
   its loop state from the run's events. The loop checks its stop conditions (typed budgets and
   engine ceilings; the host's progress signature — two unchanged in a row pause, as does
-  re-proposing actions that already ran under the same signature; three rejected finishes),
+  re-proposing actions that already ran under the same signature, each after one reflection
+  turn (`DecisionContext.reflection`); three rejected finishes),
   takes pending member guidance (which resets the stall state), asks the decider, records the
   decision, then evaluates, admits (the host binds its receipt to the verdict's mandate and
   action digests), invokes and observes each proposed action, one at a time. The lease is

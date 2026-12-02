@@ -59,17 +59,68 @@ def test_files_read_stay_in_context_and_an_unchanged_re_read_says_so(pkg):
     assert "ALPHA" not in working and "BETA = 2" in working
 
 
-def test_a_resumed_run_starts_with_an_empty_working_set(pkg, tmp_path):
-    # Files can change between drives (outside the run), so nothing read in an earlier drive is
-    # shown as current: the model reads again.
+def test_a_resumed_run_keeps_only_the_files_the_host_shows_unchanged(pkg, tmp_path):
+    # Files can change between drives (outside the run): a file read in an earlier drive is
+    # shown as current only when the host's view of the workspace shows its content unchanged.
     from slimx_agent.model import ModelRefused
 
     state = tmp_path / "state"
-    first = ScriptedModel([say("actions", read("a.py")), ModelRefused("pause")], MODES["actions"])
+    first = ScriptedModel(
+        [say("actions", read("a.py"), read("b.py")), ModelRefused("pause")], MODES["actions"]
+    )
     run_objective(OBJECTIVE, workspace=pkg, model=first, state_dir=state)
+    (pkg / "b.py").write_text("BETA = 3\n")  # changed outside the run, between drives
     resumed = ScriptedModel([finish("actions")], MODES["actions"])
     run_objective(OBJECTIVE, workspace=pkg, model=resumed, state_dir=state, resume=True)
-    assert "## Files you have read" not in _user(resumed.requests[0])
+    working = _user(resumed.requests[0]).split("## Files you have read", 1)[1]
+    assert "ALPHA = 1" in working and "BETA" not in working.split("## ", 1)[0]
+
+
+def test_without_a_workspace_view_a_new_drive_shows_no_file_as_current(pkg, tmp_path):
+    from slimx_agent.native import MemoryCheckpoints, MemoryObservations, NativeDecider
+    from slimx_agent.objective import DecisionContext, Observation
+
+    observations, checkpoints = MemoryObservations(), MemoryCheckpoints()
+    requests: list[Any] = []
+
+    class Model:
+        capabilities = MODES["actions"]
+
+        def complete(self, request: Any) -> ModelReply:
+            requests.append(request)
+            return finish("actions")
+
+    def decider() -> NativeDecider[Any, Any]:
+        from slimx_agent.actions import ActionCatalog
+        from slimx_agent.contracts import GRANTABLE_TOOLS
+
+        return NativeDecider(
+            objective=OBJECTIVE,
+            model=Model(),
+            catalog=ActionCatalog(GRANTABLE_TOOLS, ()),
+            sink=None,  # type: ignore[arg-type]
+            checkpoints=checkpoints,
+            observations=observations,
+        )
+
+    ref = observations.put("a.py (10 bytes, 1 lines)\n     1| ALPHA = 1")
+    read_a = Observation("s1", "read_file", "completed", {"observation": ref})
+    checkpoints.save(
+        "r",
+        {
+            "version": 1,
+            "mode": "actions",
+            "proposed": {"s1": {"name": "read_file", "path": "a.py"}},
+        },
+    )
+    decider().decide(
+        "run", DecisionContext(run_id="r", iteration=1, mandate_digest="m", observations=(read_a,))
+    )
+    assert "ALPHA = 1" in _user(requests[-1]).split("## Files you have read", 1)[1]
+    decider().decide(
+        "run", DecisionContext(run_id="r", iteration=2, mandate_digest="m", first_of_drive=True)
+    )
+    assert "## Files you have read" not in _user(requests[-1])
 
 
 def test_a_verified_deferred_finish_completes_without_another_model_call(pkg, tmp_path):

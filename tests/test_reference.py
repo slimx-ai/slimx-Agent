@@ -442,7 +442,8 @@ def test_identical_re_reads_are_no_progress_and_stop_the_run(greet):
     )
     outcome = run_objective(OBJECTIVE, workspace=greet, model=model)
     assert (outcome.status, outcome.reason_code) == ("paused", "repeated_action")
-    assert outcome.actions <= 3 and len(model.replies) >= 9
+    # One more model call than before: the reflection turn, whose repeat is not run either.
+    assert outcome.actions <= 3 and len(model.replies) >= 8
 
 
 def test_re_reading_a_file_that_changed_is_progress(greet):

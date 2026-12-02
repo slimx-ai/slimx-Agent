@@ -264,6 +264,9 @@ def test_a_failure_while_keeping_changes_is_reported_not_hidden(ws, monkeypatch)
     )
     assert not result.applied
     assert "stopped after 1 of 2 files: disk full" in result.not_applied
+    # One file was kept before keeping stopped: the report cannot list what the workspace
+    # holds now, and says so.
+    assert not result.changes_listed
 
 
 def test_writes_that_bypass_the_copy_are_reported(ws):
@@ -273,7 +276,23 @@ def test_writes_that_bypass_the_copy_are_reported(ws):
         writes_allowed=_allow_all,
     )
     assert result.direct_changes == ("direct.txt",)
+    assert result.changes_listed  # the report is complete: one direct change
     assert "outside its copy: direct.txt" in describe(_python("x"), result)
+
+
+def test_a_command_that_kept_nothing_reports_a_complete_empty_change_list(ws):
+    result = runner().run(Workspace(ws), _python("print('hi')"), writes_allowed=_allow_all)
+    assert result.changes_listed and not result.applied
+    assert (result.changed, result.deleted, result.direct_changes) == ((), (), ())
+
+
+def test_changes_its_bounded_snapshot_cannot_cover_are_reported_as_not_listed(ws):
+    many = "for n in range(40):\n    open(f'f{n}.txt', 'w').write('x')\n"
+    local = runner(max_files=10)
+    result = local.run(Workspace(ws), _python(many, apply=True), writes_allowed=_allow_all)
+    assert not result.changes_listed and not result.applied
+    assert "could not all be listed" in result.not_applied
+    assert not (ws / "f0.txt").exists()  # nothing was kept
 
 
 def test_special_files_are_never_copied_or_kept(ws):

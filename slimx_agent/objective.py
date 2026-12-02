@@ -60,6 +60,9 @@ PAUSE_OPEN_ACTIONS: Final = "open_actions"
 PAUSE_FINISH_DEFERRED: Final = "finish_deferred"
 # A decision carried actions the host's proposal sink did not create as new pending steps.
 PAUSE_UNPERSISTED_ACTIONS: Final = "unpersisted_actions"
+# The person interrupted the drive (SIGINT): recorded by a host that stops on it (the reference
+# host does), with any action left in progress named.
+PAUSE_INTERRUPTED: Final = "interrupted"
 
 
 class DriveConfigurationError(RuntimeError):
@@ -244,6 +247,15 @@ MAX_OBSERVATION_TEXT: Final = 16_000
 # Such a reference is new on every run of an action, so the derived progress signature leaves
 # it out and digests the host's observation text instead.
 OBSERVATION_REF: Final = "observation"
+# The output-reference key under which a handler that answered an action from an identical
+# earlier one, on a world it knows has not changed since (a command on an unchanged workspace),
+# names that earlier action. The engine leaves it out of an outcome too, so such an answer is the
+# earlier outcome again: no progress, like reading an unchanged file.
+SAME_AS_REF: Final = "same_as"
+# The reason code of an action the engine did not run because the decider proposed it again
+# with nothing changed since it ran (the decider is asked to reflect instead: see
+# ``DecisionContext.reflection``).
+REASON_NOT_RUN_REPEATED: Final = "repeated_action"
 
 
 @dataclass(frozen=True)
@@ -300,6 +312,12 @@ class DecisionContext:
     # The first decision of this drive: what a decider remembers from earlier drives may be
     # stale (the world may have changed between drives).
     first_of_drive: bool = False
+    # A reflection turn: the stall it answers (``no_progress``: nothing changed over the last
+    # decisions; ``repeated_action``: the decider proposed again what already ran, and the
+    # engine did not run it), empty otherwise. The decider should weigh what the run has shown
+    # and finish, take a different action, or say what blocks it: one reflection per stall, and
+    # a further stall pauses the run.
+    reflection: str = ""
 
 
 @dataclass(frozen=True)

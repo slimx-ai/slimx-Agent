@@ -107,6 +107,8 @@ from slimx_agent.objective import (
     PAUSE_OUTCOME_UNKNOWN,
     PAUSE_REPEATED_ACTION,
     PAUSE_UNPERSISTED_ACTIONS,
+    REASON_NOT_RUN_REPEATED,
+    SAME_AS_REF,
     AdmissionRefused,
     Decider,
     DeciderBudgetExhausted,
@@ -162,9 +164,17 @@ _SETTLED_EVENTS: Final[dict[str, str]] = {
 }
 # The longest failure or skip detail an observation carries.
 _MAX_DETAIL_CHARS: Final = 2_000
-# An output reference a command reports: ``"listed"`` with ``changed_count`` and
-# ``deleted_count`` when it knows every file it changed in the workspace, else ``"unknown"``.
+# An output reference a command reports: ``"listed"`` with ``changed_count``, ``deleted_count``
+# and ``direct_count`` (the files it changed in the workspace, kept or directly) when its report
+# is complete, else ``"unknown"``.
 WORKSPACE_CHANGED: Final = "workspace_changed"
+# Output references left out of an outcome: new on every run of an action (the stored
+# observation), or naming the identical earlier action an answer was taken from.
+_NOT_OUTCOME: Final = frozenset({OBSERVATION_REF, SAME_AS_REF})
+_NOT_RUN_REASON: Final = (
+    "Not run: the same action already ran and nothing has changed since; the decider is asked "
+    "to reflect instead."
+)
 
 
 def _fixed_l0(descriptor: ActionDescriptor) -> bool:
@@ -676,6 +686,16 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # The host's reason for not accepting the last finish, shown to the decider next.
         self.finish_verdict = ""
         self.ran: set[str] = set()
+        # The reflection turn (``DecisionContext.reflection``): whether the current stall already
+        # had one (a further stall pauses), the one owed to the next decision, and the actions
+        # the engine did not run because they repeated what already ran (they change nothing and
+        # are left out of the progress signature).
+        self.reflected = False
+        self.reflect_next = ""
+        self.unrun: set[str] = set()
+        # The digests of every action that ran in this run (any signature): a reflection turn
+        # that proposes only those again pauses at once, without running them.
+        self.ran_digests: set[str] = set()
         self.proposed: dict[str, tuple[str, str]] = {}
         self.retried: set[str] = set()
         self.retried_this_drive: set[str] = set()
@@ -736,6 +756,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 self.generation.pop(str(step_id), None)
             elif (
                 kind == contracts.STEP_SKIPPED
+                and payload.get("reason_code") == REASON_NOT_RUN_REPEATED
+            ):
+                self.unrun.add(str(step_id))
+            elif (
+                kind == contracts.STEP_SKIPPED
                 and payload.get("reason_code") == SUPERSEDED_BY_GUIDANCE
             ):
                 # A superseded step keeps no binding: an approval written on it later is stale.
@@ -785,10 +810,18 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     self.proposed[str(action_id)] = (signature, digest)
                     if status.get(str(action_id)) in ("completed", "failed"):
                         self.ran.add(f"{signature}|{digest}")
+                        self.ran_digests.add(digest)
         unchanged = payload.get("unchanged")
         self.unchanged = unchanged if isinstance(unchanged, int) else 0
+        # A reflection given (or owed after repeated actions the engine did not run) holds until
+        # the run makes progress again.
+        if payload.get("reflection") or payload.get("repeated") is True:
+            self.reflected = True
+        elif self.unchanged == 0:
+            self.reflected = False
         if payload.get("guidance_applied") is True:
             self.ran = set()
+            self.reflected = False
         if payload.get("kind") == FINISH and payload.get("deferred") is True:
             self.deferred_finishes += 1
         elif payload.get("kind") == FINISH and payload.get("accepted") is False:
@@ -867,7 +900,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         repeating it with the same outcome is no progress, whatever happened in between."""
         self._advance_epochs(run, steps)
         seen: set[str] = set()
-        for step in (each for each in steps if each.status in _SETTLED_OBJECTIVE):
+        settled = (
+            each
+            for each in steps
+            if each.status in _SETTLED_OBJECTIVE and str(each.id) not in self.unrun
+        )
+        for step in settled:
             entry = self._entry(run, step)
             if self._observes(step):
                 entry.append(self.epochs.get(str(step.id), 0))
@@ -876,10 +914,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
 
     def _entry(self, run: RunT, step: StepT) -> list[Any]:
         """One settled action's outcome: type, arguments digest, status, output references
-        without the fresh observation reference, and the digest of what it observed."""
+        without the fresh observation reference (or the earlier action an answer was taken
+        from), and the digest of what it observed."""
         refs = getattr(step, "output_refs", None)
         kept = (
-            {key: value for key, value in refs.items() if key != OBSERVATION_REF}
+            {key: value for key, value in refs.items() if key not in _NOT_OUTCOME}
             if isinstance(refs, dict)
             else refs
         )
@@ -905,7 +944,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
     def _changes_world(self, step: StepT) -> bool:
         """Whether a settled action may have changed what a read shows: never a skip or a
         refusal, never a fixed-L0 action, never a command that reports it changed nothing
-        (``workspace_changed: listed`` with no file changed or deleted)."""
+        (``workspace_changed: listed`` with no file changed, deleted or changed directly)."""
         if step.status == "skipped":
             return False
         descriptor = self.catalog.get(step.type)
@@ -917,6 +956,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             and refs.get(WORKSPACE_CHANGED) == "listed"
             and refs.get("changed_count") == 0
             and refs.get("deleted_count") == 0
+            and refs.get("direct_count", 0) == 0
         )
 
     def _advance_epochs(self, run: RunT, steps: Sequence[StepT]) -> None:
@@ -1128,18 +1168,31 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             # its verdict on the same finish now, without asking the decider to finish again.
             return self._reverify(run, *self.pending_finish)
         self.pending_finish = None
+        # A reflection turn owed (the decider proposed again what already ran, and it was not
+        # run) comes first; it is the stall's one reflection.
+        reflection, self.reflect_next = self.reflect_next, ""
         if guidance:
             # Guidance is new input: it resets the stall state, so it can clear a no-progress
             # pause and lets the decider repeat an action on the member's word.
             unchanged = 0
+            reflection = ""
+            self.reflected = False
         else:
             unchanged = (
                 self.unchanged + 1
                 if self.last_signature is not None and signature == self.last_signature
                 else 0
             )
-            if unchanged >= mandate.budgets.no_progress_limit:
-                return self._no_progress_pause(run, PAUSE_NO_PROGRESS, unchanged)
+            if unchanged == 0 and not reflection:
+                self.reflected = False  # progress: a later stall gets its own reflection
+            if unchanged >= mandate.budgets.no_progress_limit and not reflection:
+                if self.reflected:
+                    return self._no_progress_pause(run, PAUSE_NO_PROGRESS, unchanged)
+                # Before pausing, one reflection turn: the decider weighs what the run has
+                # shown and finishes, changes approach or says what blocks it.
+                reflection = PAUSE_NO_PROGRESS
+        if reflection:
+            self.reflected = True
         available, unavailable = self._availability(run, mandate)
         context = DecisionContext(
             run_id=run.id,
@@ -1155,6 +1208,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             unavailable_actions=unavailable,
             finish_verdict=self.finish_verdict,
             first_of_drive=self.drive_decisions == 0,
+            reflection=reflection,
             mandate_summary=describe_mandate(
                 mandate,
                 [d for d in self.catalog.descriptors if d.name in available],
@@ -1213,6 +1267,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         digests = [action_digest(a.type, policies.step_arguments(a)) for a in decision.actions]
         keys = {f"{signature}|{digest}" for digest in digests}
         repeated = not guidance and bool(keys) and keys <= self.ran
+        # A reflection turn answered only with actions that already ran (whatever changed in
+        # between) is a repeat too: the reflection was the stall's one more chance.
+        repeated = repeated or (
+            bool(reflection) and bool(digests) and set(digests) <= self.ran_digests
+        )
         payload: dict[str, object] = {
             "decision_id": decision.decision_id,
             "iteration": self.decisions + 1,
@@ -1225,6 +1284,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             "independent": decision.independent,
             "guidance_applied": bool(guidance),
         }
+        if reflection:
+            payload["reflection"] = reflection
+        if decision.kind == ACT and repeated:
+            payload["repeated"] = True
         rationale = getattr(decision, "rationale", "")
         if isinstance(rationale, str) and rationale.strip():
             payload["rationale"] = rationale.strip()[:MAX_RATIONALE_CHARS]
@@ -1277,7 +1340,13 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     run, PAUSE_NO_ACTION, "The decider proposed no action and did not finish."
                 )
             if repeated:
-                return self._no_progress_pause(run, PAUSE_REPEATED_ACTION, unchanged)
+                if self.reflected:
+                    return self._no_progress_pause(run, PAUSE_REPEATED_ACTION, unchanged)
+                # The stall's one reflection: these actions are not run (they would change
+                # nothing), and the next decision is asked to reflect instead.
+                self._not_run(run, decision.actions)
+                self.reflected = True
+                self.reflect_next = PAUSE_REPEATED_ACTION
             return _Control.CONTINUE
         if decision.kind == FINISH:
             if accepted:
@@ -1449,6 +1518,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             proposed = self.proposed.get(str(ran.id))
             if proposed is not None:
                 self.ran.add(f"{proposed[0]}|{proposed[1]}")
+                self.ran_digests.add(proposed[1])
         if ran.status in ("completed", "failed", "skipped"):
             self.generation.pop(str(ran.id), None)
             refs = getattr(ran, "output_refs", None)
@@ -1533,6 +1603,24 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return descriptor.profile(arguments).idempotency == Idempotency.REPLAY_SAFE
         except Exception:  # noqa: BLE001 - a faulty descriptor is never replay-safe
             return False
+
+    def _not_run(self, run: RunT, steps: Sequence[StepT]) -> None:
+        """Close the actions a decision proposed again with nothing changed since they ran: they
+        are skipped without running (``repeated_action``), the decider sees why, and they are
+        left out of the progress signature (they changed nothing)."""
+        for step in steps:
+            self.store.set_step_state(step.id, "skipped", error=_NOT_RUN_REASON)
+            self.store.append_event(
+                run.id,
+                contracts.STEP_SKIPPED,
+                step_id=step.id,
+                payload={
+                    "type": step.type,
+                    "reason": _NOT_RUN_REASON,
+                    "reason_code": REASON_NOT_RUN_REPEATED,
+                },
+            )
+            self.unrun.add(str(step.id))
 
     def _supersede(self, run: RunT, steps: Sequence[StepT]) -> None:
         """Close every action that has not started; a parked ask or an approval closes with it

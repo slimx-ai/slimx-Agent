@@ -215,16 +215,22 @@ effective mandate (`Mandate.effective(policy).digest()`).
 - `finish_verdict`: the host's reason for not accepting the last finish (rejected or queued),
   until the next decision that is not a finish; empty otherwise.
 - `first_of_drive`: `true` on the first decision of a drive. Files may have changed between
-  drives, so a decider drops anything it remembers of file contents then.
+  drives, so a decider keeps only what it can show is unchanged then (the native strategy
+  rechecks each file it remembers against the host's `WorkspaceView`, by content digest, and
+  drops everything without one).
+- `reflection`: `""`, or the stall a reflection turn answers (`no_progress` or
+  `repeated_action`; below).
 - The derived progress signature (when the host reports none) includes, for each read that ran
   (fixed L0, `read` capability), the epoch it was observed in. An epoch ends only when an action
   that may change the world (not skipped or refused, not fixed at L0, not a command whose
-  output references say `workspace_changed: "listed"` with `changed_count` and `deleted_count`
-  of 0) settles with an outcome the run had not seen before, and at a pause, an ask and the
-  start of a drive. So a read repeated after a real change is progress, while a write, an
-  edit, a command or a refused action repeated with the same outcome never is. This sees loops
-  that repeat an outcome; a loop whose outcome differs every time is new each time, and the
-  run's budgets bound it.
+  output references say `workspace_changed: "listed"` with `changed_count`, `deleted_count` and
+  `direct_count` of 0) settles with an outcome the run had not seen before, and at a pause, an
+  ask and the start of a drive. So a read repeated after a real change is progress, while a
+  write, an edit, a command or a refused action repeated with the same outcome never is. An
+  answer from a host's command memory (output reference `same_as`, `objective.SAME_AS_REF`) is
+  the earlier outcome again, and a step the engine did not run (skipped with `reason_code:
+  "repeated_action"`) is left out. This sees loops that repeat an outcome; a loop whose outcome
+  differs every time is new each time, and the run's budgets bound it.
 - `mandate_summary`: the effective mandate in plain language, generated from the mandate by one
   function (`slimx_agent.mandate.describe_mandate`); it never comes from model output or
   observations. It says only what `evaluate` enforces: one line per available action with its
@@ -368,7 +374,22 @@ reason), `decider_failed`, `decider_error`, `decision_unobserved`, `unpersisted_
 `host_error` (with `callback` and the error's type: any objective callback above other than
 `/decide` failed after the drive started — a 5xx, a transport failure, an answer outside its
 shape), `outcome_unknown` (with `step_id` and `type`), `open_actions` (with `action_ids`: an
-accepted finish while proposed actions had not run). An action the mandate asks about parks at
+accepted finish while proposed actions had not run); and, recorded by a host that stops on it
+(the reference host does), `interrupted` (with `running_action_ids` when an action was left in
+progress: the person interrupted the process).
+
+**Stalls and the reflection turn.** Before a `no_progress` or `repeated_action` pause the
+decider gets one reflection turn: the next decision context carries `reflection` naming the
+stall, and the decision is recorded with it (`agent.decision.made` `reflection`). For
+`repeated_action`, the actions proposed again are not run: each is skipped with
+`agent.step.skipped` (`reason_code: "repeated_action"`) and the decision is recorded with
+`repeated: true`. If the reflection decision changes nothing (its signature is unchanged again,
+or it proposes only actions that already ran in this run), the run pauses. A stall gets one
+reflection, counted as a decision (and, for the native strategy, as model calls); progress or
+guidance resets it, and a resumed drive restores it from the decision log. A drive is a new
+epoch, so repeats after a resume are a new stall with its own one reflection: each drive of a
+stalled run still ends by the stall rule within a few decisions. An action
+the mandate asks about parks at
 `awaiting_approval` with `agent.mandate.asked`, which records the mandate and action digests; a
 member's approval binds to them, and an approval or admission whose digests no longer match —
 the mandate changed, the arguments changed, or an indirect write's resolved claims changed — is
@@ -411,7 +432,7 @@ seams have no wire form; the HTTP host above keeps its callbacks.
 - **`LeaseLost`** may be subclassed by a host to carry its own lease details; the engine catches
   the base class.
 - **The model port** (`slimx_agent.model`): `ModelPort.complete(ModelRequest) -> ModelReply`, with
-  `ModelRequest.purpose` (`decide`, `repair`, `reflect`, `compress`), declared
+  `ModelRequest.purpose` (`decide`, `repair`, `reflect` for a reflection turn, `compress`), declared
   `ModelCapabilities` (native action calls, JSON mode, context size) and `ModelReply.usage`, whose
   `None` fields mean "not reported", never zero. A port that refuses a call (a per-run cost or
   decision cap, a policy) raises `ModelRefused(reason)`; the native strategy turns it into a
@@ -435,9 +456,27 @@ seams have no wire form; the HTTP host above keeps its callbacks.
 - **Capability packs** (`slimx_agent.capabilities`) are descriptors plus handlers a host can
   register: `workspace` (list, read, search, write, edit; every path confined to one directory
   by walking directory descriptors without following links, exact spelling only, regular
-  files only, writes renamed into place), `command` (`run_command` through a `CommandRunner` port
-  the host supplies; the descriptor is the contract's own) and `notes` (`record_note`). A handler
-  stores what it observed, redacted, and names it under the `observation` output reference.
+  files only, writes renamed into place; a whole-file read reports its `sha256`), `command`
+  (`run_command` through a `CommandRunner` port the host supplies; the descriptor is the
+  contract's own) and `notes` (`record_note`). A handler stores what it observed, redacted, and
+  names it under the `observation` output reference. A command's output references are
+  `exit_code`, `timed_out`, `changed`, `deleted` and `direct` (the runner's lists, bounded),
+  `applied`, and `workspace_changed`: `"listed"` when the runner's report is complete, with
+  `changed_count` and `deleted_count` (the changes kept: 0 when they were discarded) and
+  `direct_count` (changes it saw made directly), or `"unknown"` when the runner says it could
+  not list them all or a list is cut. With a `CommandMemory` (the host's own workspace
+  fingerprint), a command that ran to its end without changing the workspace is remembered, and
+  an identical request (argv or line, `cwd`, `env`, `apply`, `wall_seconds`; never one with
+  egress) on the same fingerprint is answered with the earlier observation and `same_as`
+  naming the earlier step, without running; `workspace` then carries the fingerprint after a
+  command. The native strategy follows these reports: the files a complete report names leave
+  its working set, an incomplete report empties it, and a complete report that names no change
+  keeps it. It states the standing evidence near the end of each request (the files the run
+  changed, the last result of each distinct command and whether it ran on the current content,
+  and a finish check that passed on the current content), and a host may give it a
+  `WorkspaceView` probe (`slimx_agent.native.ports`: a fingerprint and a digest per file) that
+  it uses at the start of a drive and after an incomplete report to keep the files whose
+  content is unchanged.
 - **The reference host** (`slimx_agent.reference`: `run_objective`, the `slimx-agent` command
   line) runs an objective on one directory without a host application; commands run only
   through a runner its caller supplies. Its finish check is a deferred verdict: it queues the
@@ -495,7 +534,10 @@ A runner MUST:
   made there directly (`direct_changes`), or report `changes_listed=False`;
 - return a `CommandResult` whose fields have the declared types.
 
-The package cannot ensure any of these, and checks what it cheaply can. It checks the shape of
+The package cannot ensure any of these, and checks what it cheaply can. It cannot tell a runner
+that lists fewer changes than it made: the native strategy's working set then trusts that report
+(the reference host's command memory does not: it fingerprints the workspace itself). It checks
+the shape of
 what a runner returns before anything else: a `CommandResult` whose text fields are `str`, whose
 change lists are lists or tuples of `str` (never a `str`), whose numbers are `int` (not
 `bool`) and whose flags are `bool`; anything else is a host fault (below), never an unknown
@@ -504,19 +546,37 @@ It waits for the runner no longer than the command's wall limit plus `RUNNER_GRA
 (30), or what remains of the run's wall budget when less;
 past that the outcome is unknown (`StepOutcomeUnknown`: the run pauses resumably), the call is
 not cancelled, and no other command goes through that runner in the process until it returns.
+To bound the wait it calls the runner on a thread of its own, which goes on unwatched once the
+wait ends. A host whose runner enforces its own deadline and must not be called from another
+thread (its `run` uses state bound to the calling thread, such as a database session) builds the
+pack with `command.pack(..., bounded=False)`: the runner is then called inline, on the drive's
+thread (`run_inline`), with no wait bound, no grace and no "runner busy" state. The host takes
+on what the bound did: a runner that never returns hangs the drive, so enforcing a deadline is
+the host's. The shape check, the clipping, the check of every reported change against the
+mandate and the interrupt below still apply; an interrupt then arrives inside the runner's
+`run`, so the step is left in progress (an unknown outcome) after the runner is asked to stop.
+The choice is made where the host builds its pack, never by a model, a mandate or the runner;
+the reference host always waits bounded. (The reference host's model deadline, `DeadlineModel`,
+is its own wrapper: the native strategy calls a model port on the drive's thread, and a host
+whose port enforces its own deadline does not wrap it.)
 It checks every path a runner reports changed in the workspace against the mandate's write
 verdict: a change the mandate refuses, kept or made directly, or changes kept without `apply`,
 is a host fault (`RunnerContractViolation`, an error starting `host runner fault`) that fails
 the step loudly and is never treated as applied; the reference host then pauses the run
 (`host_error`). When the person interrupts the process while a command runs, the package calls
-the runner's `interrupt()`, when it has one, and sets its `interrupted`.
+the runner's `interrupt()`, when it has one, and sets its `interrupted`. The reference host
+records any interrupt on the run (`agent.run.paused`, `reason_code: "interrupted"`, with
+`running_action_ids`); one outside a command reaches nothing else, so an action under way is
+left in progress (an unknown outcome) and a model call under way is abandoned, not cancelled.
 
 The reference host stores the runner's reference with the run (`run.json`, journaled with the
 rest of the configuration), and only a member's revision (`slimx-agent revise --runner`,
 recorded) changes it. The runner is code the command line runs in its own process, so a resume
 there must name it with `--runner`, resolving to the same file or module as the stored
-reference (compared by identity, not spelling): the code comes from what the person typed,
-never from the stored reference alone; anything else is refused, naming the stored reference.
+reference (compared by identity, not spelling: the file each resolves to now, not its content,
+which may have changed since): the code comes from what the person typed, never from the stored
+reference alone; anything else is refused, naming the stored reference as the run's record has
+it (the state directory: the person checks it before naming it).
 A library host passes its runner object to `run_objective`, which refuses a `runner_ref`
 different from the stored one. What the runner attests is journaled when the run is created
 and at every resume; a runner that attested no isolation when the run started may not claim
