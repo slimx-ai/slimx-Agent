@@ -879,9 +879,14 @@ class NativeDecider[RunT, StepT]:
             if name in _CHANGES_PATH:
                 # The workspace pack's write and edit change exactly their file, and a failed
                 # one changed nothing (the file is replaced whole, or not at all).
-                if completed and isinstance(path, str):
+                if completed:
                     state.content += 1
-                    _changed(state, [path], int(entry["n"]))
+                    if isinstance(path, str):
+                        _changed(state, [path], int(entry["n"]))
+                    else:
+                        # The step can persist before its proposal checkpoint. Its successful
+                        # write is still a change, but without that path its extent is unknown.
+                        self._recheck_files(state)
             else:
                 # What else it changed is not known: nothing is current, and only the files the
                 # host's view shows unchanged stay.

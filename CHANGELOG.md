@@ -419,6 +419,10 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   reaches `checked_result` and fails closed. A partial apply reports only the kept paths with
   `applied=True`, names the failure and unkept paths in `not_applied`, and remains incomplete;
   the strategy retains those known changes in its evidence.
+  A completed write/edit recovered without its proposal's checkpoint path is also a change of
+  unknown extent: earlier command/check evidence becomes stale, and only files the optional
+  workspace view shows unchanged stay (none without a view). The strategy invents no changed
+  path; a failed or skipped write/edit still does not count as a content change.
   A strategy given a workspace probe (`NativeDecider(workspace=...)`,
   returning a `WorkspaceView`: the host's fingerprint and a digest per file; the reference host
   gives one) takes it once per decision: at the start of a drive, and whenever the fingerprint

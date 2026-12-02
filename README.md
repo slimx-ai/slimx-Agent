@@ -209,6 +209,9 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   reports its changes that way, and says its report is not complete when its bounded snapshot
   cannot cover the workspace or applying changes fails. A partial apply lists the paths kept
   before failure, names those not kept, and retains the known paths in the run's evidence.
+  A completed write or edit whose proposal checkpoint lost its path is a change of unknown
+  extent: earlier command/check results become stale, and only files the host still shows
+  unchanged stay (none without a view). No changed path is invented.
   The snapshot includes the root as `.`, counting it against the entry bound; a root change
   is refused by the mandate's canonical file-path rule. Any other action that may change the
   workspace (anything not

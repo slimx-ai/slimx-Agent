@@ -512,7 +512,11 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   set (a listed change without `applied: false` counts as kept, and counts that disagree with
   their lists make the report incomplete), an incomplete report retains explicitly reported
   kept/direct paths in the evidence and keeps only other files the host's view shows unchanged,
-  and a complete report that names no change keeps it. Any other settled action
+  and a complete report that names no change keeps it. A completed `write_file` or `edit_file`
+  with no path in its proposal checkpoint counts as a change of unknown extent: earlier
+  command/check evidence is stale, and only files the optional view shows unchanged stay
+  (none without a view); no changed path is inferred from its observation text. A failed or
+  skipped write/edit does not count as a content change. Any other settled action
   not fixed at L0 counts as a change of unknown extent. It states the standing evidence near the
   end of each request: the files the run changed and each command line as JSON strings, the last
   result of each distinct command (exit code, step, whether the workspace has changed since),
