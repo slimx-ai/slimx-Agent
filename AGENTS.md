@@ -55,7 +55,8 @@ Rules for coding agents and contributors working in this repository.
   - the read-only (fixed L1 per-use) pre-approval allowlist;
   - no terminal step state without an authoritative outcome (objective mode: an undeclared
     exception from an action is an unknown outcome);
-  - no automatic retry, except one recorded retry per `replay_safe` objective action;
+  - no automatic retry, except one recorded retry per `replay_safe` objective action (an L0
+    read: once per drive);
   - plan mode stays byte-compatible (`tests/test_plan_equivalence.py`) and keeps the 0.21.0
     vocabulary;
   - per-request lease fencing, and in objective mode the lease checked before every store write
@@ -68,6 +69,10 @@ Rules for coding agents and contributors working in this repository.
   a shared, versioned limit contract.
 - **This package executes no command.** Execution is an action whose effect class the mandate
   governs and whose isolation the host must attest. Do not reintroduce a runner here.
+  `tests/test_package.py` scans the package source as a guard against reintroducing a runner by
+  accident, not a proof: it rejects direct imports of the modules that start processes
+  (aliased, or imported by a literal name) and direct uses of the `os` functions that do. The
+  example host runner lives in `examples/` and never ships in the wheel.
 
 ## Workflow
 

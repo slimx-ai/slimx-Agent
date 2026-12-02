@@ -88,6 +88,18 @@ class StepSnapshot:
             raw=dict(data),
         )
 
+    @property
+    def output_refs(self) -> dict[str, Any] | None:
+        """The step's output references as the host reported them (``output_refs_json``)."""
+        refs = self.raw.get("output_refs_json")
+        return refs if isinstance(refs, dict) else None
+
+    @property
+    def error(self) -> str | None:
+        """The step's recorded error, if the host reported one."""
+        error = self.raw.get("error")
+        return error if isinstance(error, str) else None
+
 
 class HttpRunStore:
     """RunStore implementation for the standalone service (host persistence over HTTP)."""

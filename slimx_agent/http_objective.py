@@ -67,6 +67,22 @@ class RemoteDecider:
             "unchanged_signatures": context.unchanged_signatures,
             "executed_actions": context.executed_actions,
             "superseded_action_ids": [str(item) for item in context.superseded_action_ids],
+            "observations": [
+                {
+                    "action_id": str(item.action_id),
+                    "type": item.action_type,
+                    "status": item.status,
+                    "reason_code": item.reason_code,
+                }
+                for item in context.observations
+            ],
+            "available_actions": list(context.available_actions),
+            "unavailable_actions": [
+                {"name": name, "reason": reason} for name, reason in context.unavailable_actions
+            ],
+            "mandate_summary": context.mandate_summary,
+            "finish_verdict": context.finish_verdict,
+            "first_of_drive": context.first_of_drive,
         }
         try:
             data = self._client.decide(run.id, wire, self._profile)
@@ -162,10 +178,12 @@ class RemoteObjectiveHost:
 
     def verify_finish(self, run: RunSnapshot, decision: Decision[StepSnapshot], /) -> FinishVerdict:
         data = self._client.finish(run.id, decision.decision_id)
-        accepted = data.get("accepted")
+        accepted, deferred = data.get("accepted"), data.get("deferred", False)
         if not isinstance(accepted, bool):
             raise HostProtocolError("the finish verdict needs a boolean 'accepted'")
-        return FinishVerdict(accepted, _text(data.get("reason"), ""))
+        if not isinstance(deferred, bool) or (accepted and deferred):
+            raise HostProtocolError("'deferred' must be a boolean and never set with 'accepted'")
+        return FinishVerdict(accepted, _text(data.get("reason"), ""), deferred=deferred)
 
     def admit(self, run: RunSnapshot, step: StepSnapshot, verdict: Verdict, /) -> None:
         try:
@@ -219,6 +237,7 @@ def _decision(data: Mapping[str, Any]) -> Decision[StepSnapshot]:
         actions=tuple(StepSnapshot.from_wire(item) for item in actions),
         reason=_text(data.get("reason"), ""),
         independent=independent,
+        rationale=_text(data.get("rationale"), ""),
     )
 
 

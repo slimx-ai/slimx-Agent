@@ -48,6 +48,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from slimx_agent.actions import (
+    EXACT_COMMAND,
     ActionDescriptor,
     ActionProfile,
     ArgumentMap,
@@ -183,7 +184,8 @@ class Budgets:
     ``engine.ENGINE_MAX_DECISIONS_PER_DRIVE``) still apply.
 
     ``max_actions`` counts executed actions (completed or failed; honest skips are free);
-    ``max_wall_seconds`` bounds one drive; ``max_decisions`` counts decider turns;
+    ``max_wall_seconds`` bounds one drive (each execution starts its own clock; it is not a
+    lifetime limit for the run); ``max_decisions`` counts decider turns;
     ``max_tokens``/``max_cost`` apply when the host reports usage; ``no_progress_limit`` is how
     many consecutive unchanged progress signatures pause the run.
     """
@@ -193,7 +195,7 @@ class Budgets:
     max_wall_seconds: int | None = 1800
     max_tokens: int | None = None
     max_cost: float | None = None
-    no_progress_limit: int = 2
+    no_progress_limit: int = 3
 
     def __post_init__(self) -> None:
         for name in ("max_actions", "max_decisions", "max_wall_seconds", "max_tokens"):
@@ -396,6 +398,192 @@ def reason_text(reason_code: str) -> str:
     return _REASON_TEXT.get(reason_code, reason_code)
 
 
+LEVEL_MEANINGS: Mapping[EffectLevel, str] = {
+    EffectLevel.L0: "reads and reasoning that stay inside this run",
+    EffectLevel.L1: "reads of configured or remote sources, and computation",
+    EffectLevel.L2: "draft writes to this run's own working copy and artifacts",
+    EffectLevel.L3: "changes other people see, external preparations, unclassified effects",
+    EffectLevel.L4: "changes to external systems or devices",
+    EffectLevel.L5: "autonomous repeated external changes",
+}
+
+# The budgets a host can enforce only when it reports usage.
+USAGE_BUDGETS: Final = frozenset({"tokens", "cost"})
+
+# What :func:`describe_mandate` says about one action, by the category its rule falls in. The
+# property tests check every category against :func:`evaluate`.
+RULE_REFUSED: Final = "refused"
+RULE_ASKED: Final = "always asked"
+RULE_CONSENT: Final = "asked each use"
+RULE_FREE: Final = "runs without asking"
+RULE_SCOPED: Final = "runs without asking when in scope"
+RULE_DERIVED: Final = "depends on its arguments"
+RULE_HOST_CLAIMS: Final = "depends on what the host resolves"
+
+
+def _listed(names: Iterable[str], none: str) -> str:
+    items = sorted(names)
+    return ", ".join(items) if items else none
+
+
+def action_rule(
+    descriptor: ActionDescriptor, mandate: Mandate, *, run_grants: Iterable[str] | None = None
+) -> tuple[str, str]:
+    """The category and the sentence :func:`describe_mandate` gives one action under ``mandate``
+    (valid arguments, no review mark): the same order of rules as :func:`evaluate`."""
+    grants = set(mandate.grants) if run_grants is None else set(run_grants) & mandate.grants
+    if descriptor.grant is not None and descriptor.grant not in grants:
+        return RULE_REFUSED, f"refused: it needs the {descriptor.grant} grant"
+    auto = mandate.auto_level
+    if descriptor.host_claims:
+        if auto is None or descriptor.level >= EffectLevel.L3 or descriptor.level > auto:
+            return RULE_ASKED, "always asked"
+        sentence = (
+            "runs without asking only when the host can tell what it writes and that is in "
+            "scope; otherwise asked"
+        )
+        return RULE_HOST_CLAIMS, sentence
+    if descriptor.derive is not None:
+        if auto is None:
+            return RULE_ASKED, "always asked"
+        sentence = (
+            f"its level depends on its arguments (up to L{int(descriptor.level)}): it runs "
+            f"without asking only when that level is at most L{int(auto)} and what it writes, "
+            "runs or reaches is in scope; otherwise asked"
+        )
+        return RULE_DERIVED, sentence
+    if auto is None or descriptor.level >= EffectLevel.L3:
+        return RULE_ASKED, f"always asked (L{int(descriptor.level)})"
+    code = level_gate(
+        descriptor.level,
+        auto_level=auto,
+        per_use_consent=descriptor.per_use_consent,
+        consented=(
+            descriptor.preapprovable
+            and descriptor.level == EffectLevel.L1
+            and descriptor.name in mandate.consented
+        ),
+        review_mark=False,
+    )
+    if code == REASON_CONSENT_REQUIRED:
+        return RULE_CONSENT, "asked each use (it needs consent and is not pre-approved)"
+    if code is not None:
+        return (
+            RULE_ASKED,
+            f"always asked (L{int(descriptor.level)} is above your automatic level)",
+        )
+    if descriptor.declares_claims:
+        sentence = (
+            "runs without asking when what it writes, runs or reaches is in scope (below); "
+            "otherwise asked"
+        )
+        return RULE_SCOPED, sentence
+    return RULE_FREE, "runs without asking"
+
+
+def describe_mandate(
+    mandate: Mandate,
+    actions: Iterable[ActionDescriptor] = (),
+    *,
+    run_grants: Iterable[str] | None = None,
+    enforced_budgets: Iterable[str] = (),
+) -> str:
+    """The mandate in plain language, for the decider and for people: what runs without asking,
+    what is asked, what is refused. Generated from the mandate's own fields and the host's
+    actions by this one function, saying only what :func:`evaluate` enforces (each action's rule
+    follows :func:`action_rule`). ``enforced_budgets`` names the usage budgets (``tokens``,
+    ``cost``) the host can enforce: the others are not listed, because they would not hold.
+    Pass the effective mandate (:meth:`Mandate.effective`)."""
+    lines = [f"You act under a mandate given by {mandate.actor}."]
+    level = mandate.auto_level
+    if level is None:
+        lines.append("Every action is asked of a member before it runs.")
+    else:
+        lines.append(
+            f"Your automatic level is L{int(level)}: an action runs without asking only when its "
+            f"effect level is at most L{int(level)} and everything it writes, runs or reaches is "
+            "in the scope below; some reads also need consent each use. L3 and above are always "
+            "asked."
+        )
+        lines.append(
+            "Levels: "
+            + "; ".join(f"L{int(each)} {LEVEL_MEANINGS[each]}" for each in EffectLevel)
+            + "."
+        )
+    described = sorted(actions, key=lambda descriptor: descriptor.name)
+    if described:
+        lines.append("Actions:")
+        lines.extend(
+            f"- {d.name} ({d.label}): {action_rule(d, mandate, run_grants=run_grants)[1]}"
+            for d in described
+        )
+    lines.append(
+        f"Grants: {_listed(mandate.grants, 'none')}. An action needing another grant is refused."
+    )
+    scope = mandate.scope
+    lines.append(
+        "Files you may change without asking: "
+        + _listed(scope.file_globs, "none (every write is asked)")
+        + "."
+    )
+    if scope.protected_paths:
+        lines.append(
+            "Protected (always asked, directories above them included for staged trees): "
+            + _listed(scope.protected_paths, "")
+            + "."
+        )
+    if "*" in scope.allowed_commands:
+        lines.append("Commands: the mandate allows any command line without asking.")
+    else:
+        prefixes = [c for c in scope.allowed_commands if not c.startswith(EXACT_COMMAND)]
+        exact = [
+            c[len(EXACT_COMMAND) :] for c in scope.allowed_commands if c.startswith(EXACT_COMMAND)
+        ]
+        allowed = []
+        if prefixes:
+            allowed.append("those whose first words are " + _listed(prefixes, ""))
+        if exact:
+            allowed.append(
+                "exactly "
+                + _listed(exact, "")
+                + " (nothing appended, no added environment, run from the workspace root; the "
+                "files it changes are still judged by the file scope above)"
+            )
+        lines.append(
+            "Commands without asking: "
+            + ("; ".join(allowed) if allowed else "nothing (every command is asked)")
+            + " (arguments may be single-quoted); a command line with other shell syntax "
+            "(pipes, ;, &&, $, globs, double quotes) is asked."
+        )
+    lines.append(
+        "Off-machine destinations without asking: " + _listed(scope.destinations, "none") + "."
+    )
+    if mandate.consented:
+        lines.append(f"Pre-approved reads: {_listed(mandate.consented, '')}.")
+    if mandate.honor_review_marks:
+        lines.append("A step marked for review is asked of a member.")
+    lines.append(
+        "Arguments that do not match an action's schema, or name a path in a form other than "
+        "its exact one, are refused."
+    )
+    budgets = mandate.budgets
+    enforced = set(enforced_budgets)
+    limits = [
+        f"{value} {label}"
+        for value, label in (
+            (budgets.max_actions, "actions"),
+            (budgets.max_decisions, "decisions"),
+            (budgets.max_wall_seconds, "seconds per execution"),
+            (budgets.max_tokens if "tokens" in enforced else None, "tokens"),
+        )
+        if value is not None
+    ]
+    if budgets.max_cost is not None and "cost" in enforced:
+        limits.append(f"a cost of {budgets.max_cost:g}")
+    lines.append("Budgets: " + (", ".join(limits) if limits else "no mandate limit") + ".")
+    return "\n".join(lines)
+
+
 def level_gate(
     level: EffectLevel,
     *,
@@ -552,7 +740,10 @@ def _scope_reason(claims: ResourceClaims, scope: ResourceScope) -> str | None:
     reason = _file_reason(claims.writes, scope) or _tree_reason(claims.trees, scope)
     if reason is not None:
         return reason
-    if any(not command_allowed(command, scope.allowed_commands) for command in claims.commands):
+    if any(
+        not command_allowed(command, scope.allowed_commands, settings=claims.command_settings)
+        for command in claims.commands
+    ):
         return REASON_COMMAND_NOT_IN_SCOPE
     if any(destination not in scope.destinations for destination in claims.destinations):
         return REASON_DESTINATION_NOT_IN_SCOPE

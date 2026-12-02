@@ -665,15 +665,18 @@ def test_unchanged_progress_signatures_pause_with_no_progress():
     host.frozen_signature = True
     _drive(store, host, decider)
     assert store.run.status == "paused"
-    assert store.payloads(contracts.NO_PROGRESS) == [{"reason_code": "no_progress", "unchanged": 2}]
+    # The default limit is three unchanged signatures in a row.
+    assert Budgets().no_progress_limit == 3
+    assert store.payloads(contracts.NO_PROGRESS) == [{"reason_code": "no_progress", "unchanged": 3}]
     assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "no_progress"
-    assert len(decider.contexts) == 2
+    assert len(decider.contexts) == 3
 
 
 def test_guidance_clears_a_no_progress_pause():
     script = [("act", [("model_call", {"n": n})]) for n in range(5)]
     store, host, decider = _setup(script)
     host.frozen_signature = True
+    host.mandate_value = _mandate(budgets=Budgets(no_progress_limit=2))
     _drive(store, host, decider)
     assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "no_progress"
     host.guidance = [Guidance("g1", "try a different approach")]
@@ -720,6 +723,7 @@ def test_a_superseded_action_proposed_again_is_not_a_repeat():
 def test_loop_state_survives_a_resume_through_the_decision_log():
     store, host, decider = _setup([("act", [("model_call", {"n": 1})]), ("blocked",)])
     host.frozen_signature = True
+    host.mandate_value = _mandate(budgets=Budgets(no_progress_limit=2))
     _drive(store, host, decider)
     assert store.payloads(contracts.RUN_PAUSED)[-1]["reason_code"] == "decider_blocked"
     store.run.status = "planned"

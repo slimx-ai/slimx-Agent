@@ -56,6 +56,10 @@ PAUSE_HOST_ERROR: Final = "host_error"
 PAUSE_OUTCOME_UNKNOWN: Final = "outcome_unknown"
 # The host accepted a finish while proposed actions had not run: the run is not completed.
 PAUSE_OPEN_ACTIONS: Final = "open_actions"
+# The host deferred its verification of a finish too many times in a row.
+PAUSE_FINISH_DEFERRED: Final = "finish_deferred"
+# A decision carried actions the host's proposal sink did not create as new pending steps.
+PAUSE_UNPERSISTED_ACTIONS: Final = "unpersisted_actions"
 
 
 class DriveConfigurationError(RuntimeError):
@@ -80,13 +84,26 @@ class DecisionOutcomeUnknown(Exception):
     gates them like every other action."""
 
 
+class DeciderBudgetExhausted(Exception):
+    """A budget the decider itself consumes ran out or cannot be enforced (model calls, tokens,
+    cost). The engine pauses exactly like its own budgets: ``agent.run.budget_exhausted`` and
+    ``budget_exhausted`` with ``limit`` naming the budget; raising it changes nothing else."""
+
+    def __init__(self, limit: str, reason: str) -> None:
+        super().__init__(reason)
+        self.limit = limit
+        self.reason = reason
+
+
 class AdmissionRefused(Exception):
     """The host refused to admit an action automatically. The engine parks it for a member."""
 
 
 class LeaseLost(Exception):
     """This worker no longer owns the execution attempt. The objective drive checks the lease
-    before every store write and host call, so after this the drive writes nothing more."""
+    before every store write and host call, so after this the drive writes nothing more. A host
+    may raise a subclass (for example one that also derives from its own lease exception): the
+    engine handles any subclass exactly as this class."""
 
 
 @dataclass(frozen=True)
@@ -109,13 +126,18 @@ class Guidance:
 @dataclass(frozen=True)
 class Observation:
     """What one action produced, as the engine saw it: references only. ``text`` is the host's
-    bounded observation (for example a command's output), typed as untrusted."""
+    bounded observation (for example a command's output), typed as untrusted. ``detail`` is the
+    engine's own account of a failure or skip (the step's error, or the refusal or supersession
+    reason) and ``reason_code`` its code, when there is one. Content lives behind
+    ``output_refs`` (by convention an ``observation`` reference a strategy can read back)."""
 
     action_id: HostId
     action_type: str
     status: str
     output_refs: OutputRefs | None = None
     text: UntrustedText | None = None
+    detail: str = ""
+    reason_code: str = ""
 
 
 @dataclass(frozen=True)
@@ -194,21 +216,71 @@ class Usage:
 
 @dataclass(frozen=True)
 class FinishVerdict:
-    """The host's verification of a finish request. Not accepted: the loop continues (the host
-    may have appended verification actions, or the decider sees why on its next turn); after
-    :data:`MAX_REJECTED_FINISHES` rejections in a row the run pauses with ``finish_rejected``."""
+    """The host's verification of a finish request.
+
+    Accepted: the run completes. Rejected: the loop continues (the decider sees why on its next
+    turn); after :data:`MAX_REJECTED_FINISHES` rejections in a row the run pauses with
+    ``finish_rejected``. ``deferred``: the host has queued verification (for example it just added
+    a packaging or check action that must run first); neither accepted nor rejected, it does not
+    count toward the rejections and the loop continues with the host's actions — but after
+    :data:`MAX_DEFERRED_FINISHES` deferrals in a row the run pauses with ``finish_deferred``."""
 
     accepted: bool
     reason: str = ""
+    deferred: bool = False
+
+    def __post_init__(self) -> None:
+        if self.accepted and self.deferred:
+            raise ValueError("a finish verdict is accepted or deferred, never both")
 
 
 MAX_REJECTED_FINISHES: Final = 3
+MAX_DEFERRED_FINISHES: Final = 3
+# The longest decision rationale the engine records.
+MAX_RATIONALE_CHARS: Final = 280
+# The longest observation text the engine hands a decider (the host bounds it first).
+MAX_OBSERVATION_TEXT: Final = 16_000
+# The output-reference key under which a handler names the stored content of what it observed.
+# Such a reference is new on every run of an action, so the derived progress signature leaves
+# it out and digests the host's observation text instead.
+OBSERVATION_REF: Final = "observation"
+
+
+@dataclass(frozen=True)
+class Proposal:
+    """One action a strategy proposes: its type (an action name), exact arguments, a title and
+    the strategy's reason for it. A :class:`ProposalSink` persists it as a step."""
+
+    type: str
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+    title: str = ""
+    rationale: str = ""
+
+
+class ProposalSink[RunT, StepT](Protocol):
+    """The one way a package-owned strategy's proposals become actions: the host persists them,
+    in order, as new ``pending`` step rows tied to ``decision_id`` and returns those rows, which
+    the ``act`` decision then carries. The engine refuses a decision carrying any action that is
+    not such a new pending row (``unpersisted_actions``)."""
+
+    def propose(
+        self, run: RunT, decision_id: str, proposals: Sequence[Proposal], /
+    ) -> Sequence[StepT]: ...
 
 
 @dataclass(frozen=True)
 class DecisionContext:
-    """What the engine hands the decider for one turn. The decider reads the transcript (the
-    run's durable action log) from its own host records; this carries the loop's state."""
+    """What the engine hands the decider for one turn: the loop's state, plus what a decider
+    needs without host records of its own.
+
+    ``observations``: what every action settled since the previous recorded decision produced
+    (completed, failed or skipped, refusals and supersessions included), rebuilt from the run's
+    log so a resumed drive loses none. ``available_actions``: the action names the decider may
+    propose now (registered, granted by the run and the mandate, and not withheld by the host);
+    ``unavailable_actions``: the others, each with its reason. ``mandate_summary``: the effective
+    mandate in plain language, generated from the mandate by
+    :func:`slimx_agent.mandate.describe_mandate`, so what the decider is told it may do is what
+    the policy enforces."""
 
     run_id: HostId
     iteration: int
@@ -218,6 +290,16 @@ class DecisionContext:
     unchanged_signatures: int = 0
     executed_actions: int = 0
     superseded_action_ids: tuple[HostId, ...] = ()
+    observations: tuple[Observation, ...] = ()
+    available_actions: tuple[str, ...] = ()
+    unavailable_actions: tuple[tuple[str, str], ...] = ()
+    mandate_summary: str = ""
+    # The host's reason for not accepting the last finish (rejected, or verification queued),
+    # until the next decision that is not a finish; empty otherwise.
+    finish_verdict: str = ""
+    # The first decision of this drive: what a decider remembers from earlier drives may be
+    # stale (the world may have changed between drives).
+    first_of_drive: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,7 +311,9 @@ class Decision[StepT]:
     run for a member. Only ``act`` may carry actions: a ``finish`` or ``blocked`` decision with
     actions is refused here (:func:`decision_problem`), on the wire, and again by the engine.
     ``independent`` marks a batch whose actions could run in parallel: it is recorded, but this
-    release runs every batch one action at a time.
+    release runs every batch one action at a time. ``rationale`` is the decider's short account
+    of why, for people following the work: untrusted text, recorded clipped to
+    :data:`MAX_RATIONALE_CHARS`.
     """
 
     kind: str
@@ -238,6 +322,7 @@ class Decision[StepT]:
     reason: str = ""
     independent: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    rationale: str = ""
 
     def __post_init__(self) -> None:
         problem = decision_problem(self.kind, self.actions)
@@ -280,6 +365,15 @@ class ObjectiveHost[RunT, StepT](Protocol):
     Any other exception from a seam pauses the run with ``host_error`` (the payload names the
     callback), except while the drive starts: a mandate that cannot be read then ends the drive
     before anything is written.
+
+    ``progress_signature`` may answer ``None``: the engine then derives one from the run's own
+    log (the distinct actions that settled, with their outcomes). Two optional seams:
+    ``available_actions(run) -> Mapping[str, str | None]`` withholds actions from the decider
+    (name to reason; ``None`` or an absent name means available), and
+    ``observation_text(run, step) -> str | None`` is the transcript source: the host's bounded,
+    redacted text of what a settled step produced, which the engine hands the decider as
+    untrusted :class:`Observation` text (clipped to :data:`MAX_OBSERVATION_TEXT`). Hosts that need
+    only the essentials subclass :class:`BaseObjectiveHost`, which defaults every other seam.
     """
 
     def mandate(self, run: RunT, /) -> Mandate: ...
@@ -290,7 +384,7 @@ class ObjectiveHost[RunT, StepT](Protocol):
         self, run: RunT, guidance_ids: Sequence[str], decision_id: str, /
     ) -> None: ...
 
-    def progress_signature(self, run: RunT, /) -> ProgressSignature: ...
+    def progress_signature(self, run: RunT, /) -> ProgressSignature | None: ...
 
     def usage(self, run: RunT, /) -> Usage | None: ...
 
@@ -305,3 +399,53 @@ class ObjectiveHost[RunT, StepT](Protocol):
     def retry(self, run: RunT, step: StepT, /) -> StepT: ...
 
     def check_lease(self) -> None: ...
+
+
+class BaseObjectiveHost[RunT, StepT]:
+    """An :class:`ObjectiveHost` with defaults for every seam but the two a host must own: its
+    ``mandate`` and its ``verify_finish``.
+
+    Defaults: no guidance; no usage report; progress derived by the engine from the run's log;
+    indirect writes unresolved (so they ask); admission accepted without a receipt; observations
+    not recorded and no observation text; no replay-safe retry (the attempt pauses with
+    ``host_error``); a lease that is never lost; every action available. Override what the host
+    actually has."""
+
+    def mandate(self, run: RunT, /) -> Mandate:
+        raise NotImplementedError("an objective host must supply the run's mandate")
+
+    def verify_finish(self, run: RunT, decision: Decision[StepT], /) -> FinishVerdict:
+        raise NotImplementedError("an objective host must verify a finish itself")
+
+    def pending_guidance(self, run: RunT, /) -> Sequence[Guidance]:
+        return ()
+
+    def guidance_applied(self, run: RunT, guidance_ids: Sequence[str], decision_id: str, /) -> None:
+        return None
+
+    def progress_signature(self, run: RunT, /) -> ProgressSignature | None:
+        return None
+
+    def usage(self, run: RunT, /) -> Usage | None:
+        return None
+
+    def resolve_claims(self, run: RunT, step: StepT, /) -> ResourceClaims | None:
+        return None
+
+    def admit(self, run: RunT, step: StepT, verdict: Verdict, /) -> None:
+        return None
+
+    def observe(self, run: RunT, step: StepT, observation: Observation, /) -> None:
+        return None
+
+    def retry(self, run: RunT, step: StepT, /) -> StepT:
+        raise NotImplementedError("this host cannot open a retry generation")
+
+    def check_lease(self) -> None:
+        return None
+
+    def available_actions(self, run: RunT, /) -> Mapping[str, str | None]:
+        return {}
+
+    def observation_text(self, run: RunT, step: StepT, /) -> str | None:
+        return None

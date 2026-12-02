@@ -157,12 +157,19 @@ class ResourceClaims:
     ``trees`` are paths that may be **directories** whose contents change (staging ``tests``, for
     example). The two follow different scope rules (:func:`file_protected`,
     :func:`tree_protected`, :func:`tree_in_scope`). The ``writes`` claim kind is satisfied by
-    either."""
+    either.
+
+    ``command_settings`` says what the action sets around its command lines besides their words:
+    an added environment variable (``env NAME``) or a working directory other than the sandbox
+    root (``cwd PATH``). An exact allowed command (:func:`exact_command`) admits a command only
+    without any; a prefix entry ignores them. It is not a claim kind and not part of an action
+    digest."""
 
     writes: tuple[str, ...] = ()
     commands: tuple[str, ...] = ()
     destinations: tuple[str, ...] = ()
     trees: tuple[str, ...] = ()
+    command_settings: tuple[str, ...] = ()
 
     def lacks(self, kinds: Iterable[str]) -> bool:
         """Whether any of the required claim kinds is empty (``writes``: no file and no tree)."""
@@ -221,6 +228,17 @@ class ActionDescriptor:
     host_claims: bool = False
     # A rule the schema subset cannot express (for example "exactly one of argv or command").
     extra_check: Callable[[ArgumentMap], str | None] | None = None
+    # What a decider is shown about the action, beside its schema and its effect: what it is for,
+    # what it returns, and its operational limits (sizes, time). Plain text; empty means "not
+    # described" (a decider then falls back to the label).
+    description: str = ""
+    returns: str = ""
+    limits: str = ""
+
+    @property
+    def summary(self) -> str:
+        """What the action is for: its description, or its label when it has none."""
+        return self.description.strip() or self.label
 
     @property
     def declares_claims(self) -> bool:
@@ -322,6 +340,9 @@ def _incompleteness(descriptor: ActionDescriptor, grants: frozenset[str]) -> str
         return "the name must be a lower-case identifier"
     if not isinstance(descriptor.label, str) or not descriptor.label.strip():
         return "a display label is required"
+    texts: tuple[object, ...] = (descriptor.description, descriptor.returns, descriptor.limits)
+    if not all(isinstance(text, str) for text in texts):
+        return "description, returns and limits must be text"
     if not isinstance(descriptor.family, str) or not descriptor.family.strip():
         return "a family is required"
     if descriptor.capability not in CAPABILITY_CLASSES:
@@ -756,25 +777,61 @@ def tree_in_scope(path: str, globs: Sequence[str]) -> bool:
     return False
 
 
-def command_allowed(command: str, allowed: Sequence[str]) -> bool:
+def _quoted_argv(command: str) -> list[str] | None:
+    """The tokens of ``command`` when it is exactly ``shlex.join`` of them, else ``None``."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    return tokens if tokens and shlex.join(tokens) == command else None
+
+
+EXACT_COMMAND: Final = "="
+
+
+def exact_command(argv: Sequence[str]) -> str:
+    """The allowed-command entry that admits exactly ``argv`` and nothing appended to it."""
+    return EXACT_COMMAND + shlex.join(argv)
+
+
+def command_allowed(command: str, allowed: Sequence[str], *, settings: Sequence[str] = ()) -> bool:
     """Whether one claimed command line is inside the allowed command prefixes.
 
     ``"*"`` admits any command (the host's attested isolated runner, not the list, is then the
     boundary). Otherwise a line without shell syntax must start with the tokens of one allowed
     entry; a line with shell syntax (``;``, ``&&``, pipes, substitutions, quotes, globs …) is a
-    shell program and only ``"*"`` admits it, because it can chain anything after a prefix.
+    shell program and only ``"*"`` admits it, because it can chain anything after a prefix —
+    except a line that is exactly the shell-quoted form of an argv (``shlex.join``, so every
+    special character sits inside single quotes), which is matched by its tokens. An entry that
+    starts with ``=`` (:func:`exact_command`) admits exactly its tokens, with nothing appended,
+    and only when the action sets nothing around them (``settings``: no added environment, the
+    default working directory): the exact invocation.
     """
     if "*" in allowed:
         return True
-    if not isinstance(command, str) or not command.strip() or _SHELL_CHARS & set(command):
+    if not isinstance(command, str) or not command.strip():
         return False
-    tokens = command.split()
+    if _SHELL_CHARS & set(command):
+        # One exception: a line that is exactly the shell-quoted form of an argv (what
+        # ``shlex.join`` writes for ``argv`` with a space or quote in an argument). Single
+        # quotes disable every expansion, so it runs as those tokens and nothing else.
+        quoted = _quoted_argv(command)
+        if quoted is None:
+            return False
+        tokens = quoted
+    else:
+        tokens = command.split()
     for entry in allowed:
+        exact = entry.startswith(EXACT_COMMAND)
         try:
-            prefix = shlex.split(entry)
+            words = shlex.split(entry[len(EXACT_COMMAND) :] if exact else entry)
         except ValueError:
             continue
-        if prefix and tokens[: len(prefix)] == prefix:
+        if not words:
+            continue
+        if exact and tokens == words and not settings:
+            return True
+        if not exact and tokens[: len(words)] == words:
             return True
     return False
 
@@ -874,7 +931,18 @@ def run_command_profile(arguments: ArgumentMap | None) -> ActionProfile:
     else:
         effect = SANDBOX_COMPUTE
     idempotency = Idempotency.REPLAY_SAFE if effect == SANDBOX_COMPUTE else Idempotency.MANUAL
-    claims = ResourceClaims(commands=(shown,), destinations=(PACKAGE_REGISTRIES,) if fetch else ())
+    # What it sets around its words: an exact allowed command admits none of these.
+    env, cwd = arguments.get("env"), arguments.get("cwd")
+    settings: tuple[str, ...] = ()
+    if isinstance(env, Mapping):
+        settings += tuple(f"env {name}" for name in sorted(env))
+    if isinstance(cwd, str) and cwd != ".":
+        settings += (f"cwd {cwd}",)
+    claims = ResourceClaims(
+        commands=(shown,),
+        destinations=(PACKAGE_REGISTRIES,) if fetch else (),
+        command_settings=settings,
+    )
     return ActionProfile(level, idempotency, claims, effect, established=bool(shown.strip()))
 
 

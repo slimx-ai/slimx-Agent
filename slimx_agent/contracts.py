@@ -39,6 +39,7 @@ from slimx_agent.actions import (
     CLAIM_WRITES,
     EXTERNAL,
     HARD_GATED,
+    MAX_COMMAND_WALL_SECONDS,
     MODEL,
     ORCHESTRATION,
     PERSISTENT,
@@ -490,6 +491,13 @@ _BUILTIN: tuple[ActionDescriptor, ...] = (
         derive=run_command_profile,
         claim_kinds=frozenset({CLAIM_COMMANDS}),
         extra_check=run_command_arguments_error,
+        description="Run one command in the host's command runner, from the workspace root or "
+        "cwd. Give argv (preferred) or a command line. Without apply: true the command's file "
+        "changes are discarded; with it they are kept when the mandate allows those files.",
+        returns="the exit code, whether it timed out, the files it changed and whether they were "
+        "kept, and its combined output",
+        limits=f"wall time up to {MAX_COMMAND_WALL_SECONDS} s (the runner may cap it lower); "
+        "output is capped; env takes plain variables, never credentials",
     ),
 )
 
@@ -614,6 +622,9 @@ RUN_RECLAIMED = "agent.run.reclaimed"
 # member's mandate revision (host-emitted). NO_PROGRESS: the progress signature stayed unchanged
 # or an action that already ran was proposed again, and the run paused. ACTION_RETRIED: a
 # replay-safe action whose outcome was not observed was retried (once per action).
+# BUDGET_REVISED: the host recorded a member's change to the run's budgets, which are outside
+# the mandate digest (old and new values; host-emitted). OUTCOME_RESOLVED: a member said
+# whether an action whose outcome was unknown happened (host-emitted, with who decided).
 DECISION_MADE = "agent.decision.made"
 GUIDANCE_APPLIED = "agent.guidance.applied"
 MANDATE_ASKED = "agent.mandate.asked"
@@ -621,6 +632,8 @@ MANDATE_REFUSED = "agent.mandate.refused"
 MANDATE_REVISED = "agent.mandate.revised"
 NO_PROGRESS = "agent.run.no_progress"
 ACTION_RETRIED = "agent.action.retried"
+BUDGET_REVISED = "agent.budget.revised"
+OUTCOME_RESOLVED = "agent.outcome.resolved"
 
 EVENT_TYPES: tuple[str, ...] = (
     RUN_CREATED,
@@ -658,4 +671,6 @@ EVENT_TYPES: tuple[str, ...] = (
     MANDATE_REVISED,
     NO_PROGRESS,
     ACTION_RETRIED,
+    BUDGET_REVISED,
+    OUTCOME_RESOLVED,
 )

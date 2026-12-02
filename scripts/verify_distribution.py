@@ -2,12 +2,15 @@
 
 1. Build both distributions with ``python -m build`` into a temporary directory.
 2. Inspect them: metadata version equals the source ``__version__``; ``py.typed``, the license
-   file, and every package module ship; nothing from ``tests/`` or ``scripts/`` does; the core
-   dependency is unconditional and the service dependencies sit behind the ``service`` extra.
+   file, and every package module ship; nothing from ``tests/``, ``scripts/`` or ``examples/``
+   does (the example host runner, which runs processes, is never in the wheel); the core
+   dependency is unconditional, the service dependencies sit behind the ``service`` extra and the
+   model library behind the ``slimx`` extra; the ``slimx-agent`` console script is declared.
 3. Core-only install: a fresh virtual environment with the wheel and no extras. From a temporary
    working directory and in isolated mode (``python -I``: no current directory on ``sys.path``,
    no ``PYTHONPATH``, no user site), import every core module, confirm each resolves inside that
-   environment, confirm the service extra is genuinely absent, and drive one in-memory run.
+   environment, confirm the extras are genuinely absent and the console script is installed,
+   drive one in-memory plan run, and run one standalone objective with a scripted model.
 4. Service install: another fresh environment with ``wheel[service]``; ``GET /health`` must
    report the installed metadata version.
 
@@ -35,13 +38,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_version import source_version
 
 CORE_MODULES = (
+    "adapters.slimx_model",
+    "capabilities.command",
+    "capabilities.notes",
+    "capabilities.workspace",
     "contracts",
     "engine",
     "host_client",
     "http_store",
     "http_tools",
+    "model",
+    "native",
+    "objective",
     "planning",
     "policies",
+    "reference",
+    "reference.cli",
     "runtime",
     "store",
     "tools",
@@ -55,13 +67,15 @@ prefix = pathlib.Path(sys.prefix).resolve()
 assert prefix in package.parents, f"imported from {package}, not the test environment {prefix}"
 for name in MODULES:
     module = importlib.import_module("slimx_agent." + name)
-    assert pathlib.Path(module.__file__).resolve().parent == package, name
+    assert package in pathlib.Path(module.__file__).resolve().parents, name
 assert importlib.metadata.version("slimx-agent") == slimx_agent.__version__
 assert (package / "py.typed").is_file()
 for name in slimx_agent.__all__:
     getattr(slimx_agent, name)
-for extra in ("fastapi", "httpx", "uvicorn"):
+for extra in ("fastapi", "httpx", "uvicorn", "slimx"):
     assert importlib.util.find_spec(extra) is None, f"{extra} is installed without the extra"
+script = pathlib.Path(sys.prefix) / "bin" / "slimx-agent"
+assert script.is_file(), "the slimx-agent console script is not installed"
 try:
     import slimx_agent.service
 except ImportError:
@@ -114,6 +128,26 @@ registry.register("model_call", lambda context, run, step, profile: {"ref": step
 store = Store()
 final = engine.execute_run(store, registry, store.run, profile=RunProfile("ollama", "qwen3:8b"))
 assert final.status == "completed", final.status
+
+# A standalone objective run from the installed package, with a scripted model.
+import tempfile
+from slimx_agent.model import ActionCall, ModelCapabilities, ModelReply
+from slimx_agent.reference import run_objective
+
+class Scripted:
+    capabilities = ModelCapabilities(native_actions=True)
+    def __init__(self):
+        self.replies = [
+            ModelReply("write", (ActionCall("write_file", {"path": "out.txt", "content": "ok"}),)),
+            ModelReply("done", (ActionCall("finish", {"summary": "wrote out.txt"}),)),
+        ]
+    def complete(self, request):
+        return self.replies.pop(0)
+
+with tempfile.TemporaryDirectory() as root:
+    outcome = run_objective("Write out.txt.", workspace=root, model=Scripted())
+    assert outcome.status == "completed", outcome
+    assert (pathlib.Path(root) / "out.txt").read_text() == "ok"
 print(json.dumps({"version": slimx_agent.__version__, "package": str(package)}))
 """
 
@@ -131,7 +165,9 @@ print(json.dumps(body))
 
 
 def source_modules(root: Path = ROOT) -> set[str]:
-    return {path.name for path in (root / "slimx_agent").glob("*.py")}
+    """Every module of the package, subpackages included, relative to ``slimx_agent/``."""
+    package = root / "slimx_agent"
+    return {path.relative_to(package).as_posix() for path in package.rglob("*.py")}
 
 
 def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
@@ -143,6 +179,11 @@ def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
         if f"{dist_info}/METADATA" not in names:
             return [f"{wheel.name} has no {dist_info}/METADATA (version drift?)"]
         metadata = Parser().parsestr(archive.read(f"{dist_info}/METADATA").decode("utf-8"))
+        entry_points = (
+            archive.read(f"{dist_info}/entry_points.txt").decode("utf-8")
+            if f"{dist_info}/entry_points.txt" in names
+            else None
+        )
     if metadata["Version"] != version:
         found.append(f"wheel metadata version {metadata['Version']} != source {version}")
     if metadata["License-Expression"] != "MIT":
@@ -155,8 +196,11 @@ def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
     for module in sorted(modules - shipped):
         found.append(f"wheel is missing slimx_agent/{module}")
     for name in sorted(names):
-        if name.startswith(("tests/", "scripts/")) or "/tests/" in name:
+        if name.startswith(("tests/", "scripts/", "examples/")) or "/tests/" in name:
             found.append(f"wheel ships a non-package path: {name}")
+        if "local_runner" in name:
+            # The example host runner runs processes: it is never part of the package.
+            found.append(f"wheel ships the example runner: {name}")
     requirements = metadata.get_all("Requires-Dist") or []
     if not any(req.startswith("pydantic") and "extra ==" not in req for req in requirements):
         found.append("pydantic is not an unconditional requirement")
@@ -167,6 +211,11 @@ def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
             found.append(f"{service_dependency} is not declared by the service extra")
         if any("extra ==" not in req for req in matching):
             found.append(f"{service_dependency} is not confined to an extra (core would need it)")
+    slimx = [req for req in requirements if req.split(";")[0].strip().startswith("slimx")]
+    if not slimx or any('extra == "slimx"' not in req for req in slimx):
+        found.append("slimx is not declared by, and confined to, the slimx extra")
+    if "slimx_agent.reference.cli:main" not in (entry_points or ""):
+        found.append("the wheel does not declare the slimx-agent console script")
     return found
 
 

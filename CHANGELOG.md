@@ -129,8 +129,8 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   malformed answer, and the engine checks the report again, so either path pauses with
   `host_error` (callback `usage`). One helper (`actions.finite_number`) owns the numeric check,
   so a mandate's `max_cost` and a schema's `minimum`/`maximum` refuse an oversized integer the
-  same way (an invalid mandate; an incomplete descriptor). Two unchanged
-  progress signatures in a row pause with `no_progress`; a decision that only proposes actions
+  same way (an invalid mandate; an incomplete descriptor). Unchanged progress signatures up to
+  the no-progress limit (default 3) pause with `no_progress`; a decision that only proposes actions
   that already ran under the same signature pauses with `repeated_action`; three rejected finishes
   in a row pause with `finish_rejected`; an accepted finish over actions that have not run pauses
   with `open_actions`. A decider exception pauses with `decider_failed`,
@@ -162,6 +162,338 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   carry `drive_mode`; step snapshots may carry `arguments`. A host without the objective
   callbacks makes an objective drive fail closed with `ProtocolMismatch` (409) before any write.
   `/health` reports `protocol`.
+- **Model port** (`slimx_agent.model`, core, no dependency): `ModelPort` with
+  `ModelCapabilities` (native action calls, JSON mode, context and output size),
+  `ModelRequest` (a `purpose`: `decide`, `repair`, `reflect`, `compress`; messages; offered
+  `ActionSpec`s; an optional reply schema), `ModelReply` (text, `ActionCall`s, a stop reason) and
+  `ModelUsage`, whose `None` fields mean "not reported", never zero. A port that refuses a call
+  raises `ModelRefused(reason)`.
+- **Native strategy** (`slimx_agent.native`): `NativeDecider`, a `Decider` that drives an
+  objective with any `ModelPort`. Three output paths — native action calls, JSON mode, a fenced
+  JSON block — chosen from the declared capabilities; one bounded repair turn names the problem
+  with an unusable reply, then the strategy falls back to the next weaker path and keeps it.
+  Strategy-internal L0 actions (`update_notes`, `read_observation`, `describe_action`) are
+  answered without dispatch; `finish` and `ask_member` end the turn. The prompt is rebuilt each
+  turn within a context budget: trusted material (rules, objective, mandate summary, guidance,
+  action cards ranked by relevance, the withheld actions and why) in the system message;
+  working notes, a rolling progress log and new observations in the user message. Observation
+  text is untrusted: it is fenced in labelled blocks with the fence characters neutralized,
+  never placed beside the objective, mandate summary or guidance, and an action it induces is
+  still judged by the mandate. An oversized observation is excerpted with a reference the model
+  reads with `read_observation`. State (output path, notes, log, guidance, seen observations)
+  is checkpointed through `CheckpointStore`, so a fresh process resumes it. A refused model call
+  is a `blocked` decision (`decider_blocked` with the reason as `detail`); a transport failure
+  is never retried (`decider_error`). In-memory `MemoryCheckpoints` and `MemoryObservations`
+  ship for tests and small hosts.
+- **Proposal sink** (`Proposal`, `ProposalSink`): a decider proposes type, exact arguments,
+  title and rationale; the host's sink persists them and returns the step rows, so persisted
+  steps have one owner. The engine pauses with `unpersisted_actions` when a decision carries an
+  action that is not a distinct, newly persisted `pending` step no earlier decision proposed.
+- **Richer decision context**: `observations` (each action settled since the last decision,
+  rebuilt from the log, with its status, reason code, a bounded `detail` and — through the
+  optional host seam `observation_text(run, step)` — `UntrustedText` clipped to 16,000
+  characters), `available_actions` and `unavailable_actions` (with reasons: a missing grant, or
+  the optional host seam `available_actions(run)`), and `mandate_summary`, generated from the
+  mandate by `describe_mandate`. The wire context carries all but the text. `Decision.rationale`
+  is recorded (clipped to 280 characters). `ActionDescriptor` gains `description`, `returns` and
+  `limits`.
+- **Deferred finish**: `FinishVerdict(deferred=True)` (`deferred: true` on the wire) means
+  verification is queued: neither accepted nor rejected, not counted toward the rejected
+  finishes, and the loop continues; three in a row pause with `finish_deferred`.
+- **`BaseObjectiveHost`** with inert defaults for every optional seam. A host
+  `progress_signature` may return `None`; the engine then derives one from the log: the distinct
+  settled actions with their arguments, outcomes and output references, **leaving out** the
+  fresh observation reference (`objective.OBSERVATION_REF`, new on every run of an action) and
+  adding a digest of the action's observation text from the `observation_text` seam. Re-reading
+  an unchanged file is therefore no progress (it stops with `repeated_action` or
+  `no_progress`), while reading changed content is.
+- **Capability packs** (`slimx_agent.capabilities`, core): `workspace` (`list_files`,
+  `read_file`, `search_files` at L0; `write_file`, `edit_file` at L2 claiming the file they
+  change), `command` (`run_command` through a `CommandRunner` port) and `notes` (`record_note`,
+  L0). Workspace paths are confined to the root: every operation walks from the root one
+  directory descriptor at a time without following links (`O_NOFOLLOW`, `dir_fd`), so a
+  component swapped for a link between a check and its use cannot redirect it; a path must be
+  canonical and exist under exactly the spelling given (a spelling that differs from an
+  existing entry only by case or Unicode normalization, such as `.GIT` beside `.git`, is
+  refused, since a case-insensitive or normalizing filesystem would resolve it to that entry);
+  no link is followed for reads or writes; only regular files are read or written (a named pipe
+  or device is refused, checked again after a non-blocking open); a write goes to a temporary
+  file renamed over the target, so a hard-linked file's other names, possibly outside the
+  workspace, keep their content. Search matches literal text only (a regular expression could
+  run for exponential time), optionally in files matching a glob. Reads, writes, listings,
+  search results and kept output are bounded. POSIX only. Handlers store what they observed after a
+  best-effort redaction of credentials of well-known shapes. The workspace pack's `write_file`
+  is not the plan-mode built-in of that name: a catalog holds one of them.
+- **No runner in the package.** The package executes no command (`AGENTS.md`): it ships the
+  `CommandRunner` port, the `run_command` and `finish_check` actions, the mandate's command
+  rules (`allowed_commands`, `=` exact entries, `command_settings`, the write verdict for
+  applied changes), the `workspace_changed` references and the working-set and stall rules. A
+  host supplies the runner and states through it what it attests (`isolated = True`, or the
+  "(no isolation)" label, no replay and no `*`); the package takes that attestation on its
+  word, and choosing a trustworthy runner is the host's responsibility. `tests/test_package.py`
+  scans the package source as a guard against reintroducing a runner by accident, not a proof:
+  it rejects direct imports of the modules that start processes or a browser (aliased, or
+  imported by a literal name through `importlib.import_module` or `__import__`) and direct uses
+  of the `os` functions that do, allow-listing nothing; a name computed at run time passes it.
+  `scripts/verify_distribution.py` refuses a wheel that ships the example runner or anything
+  from `examples/`. The repository's `examples/local_runner.py` (not in the wheel) is an example
+  of a host's runner for disposable environments only: it runs commands on the machine, as the
+  user, with no isolation, in a temporary copy of the workspace with a minimal environment
+  (loader, interpreter, runner and credential-named variables refused), a wall-clock limit that
+  kills its process group, output read as it streams with a hard cap, changes copied back only
+  with `apply: true` and only where the mandate allows, and Ctrl-C (the package calls its
+  `interrupt()`) ending a running command's process group. *Migration:* `UnisolatedLocalRunner`,
+  `forbidden_variable`, `CommandInterrupted` and the runner limits (`MAX_OUTPUT_BYTES`,
+  `MAX_STREAMED_OUTPUT_BYTES`, `MAX_APPLIED_FILE_BYTES`, `MAX_WORKSPACE_FILES`,
+  `MAX_WORKSPACE_BYTES`) left `slimx_agent.capabilities.command` for that example.
+- **What the package holds a runner to.** The `CommandRunner` port states what a runner MUST do:
+  ask `writes_allowed` before it keeps a change, run a command without `apply` so its changes
+  are not kept (on a copy), stop a command at `wall_seconds`, bound its output, and list every
+  change (`changed`, `deleted`, `direct_changes`) or report `changes_listed=False`, and return a
+  `CommandResult` of the declared types. The package cannot ensure these; it checks the shape of
+  what a runner returns first (a `CommandResult` whose text fields are `str`, whose change lists
+  are lists or tuples of `str` and never a `str`, whose numbers are `int` and not `bool`, and
+  whose flags are `bool`; anything else is a host fault, never an unknown outcome and never a
+  partial check), clips the output a runner returns (`MAX_OUTPUT_CHARS`), waits for a
+  runner no longer than the command's wall limit plus `RUNNER_GRACE_SECONDS` (or what remains
+  of the wall budget), after which the outcome is unknown and the run pauses resumably (no
+  other command goes through that runner in the process meanwhile), and checks every path a
+  runner reports changed against the write verdict: a change the mandate refuses, kept or made
+  directly in the workspace, or changes kept without `apply`, is a host fault
+  (`RunnerContractViolation`, an error starting `host runner fault`) that fails the step, is
+  never treated as applied, and pauses the reference host's run (`host_error`). When the person
+  interrupts the process while a command runs, the package calls the runner's `interrupt()`.
+- **The host runner comes from outside the workspace and belongs to the run.** `--runner`
+  refuses a file inside the workspace, or a module (or a package above it) that the import
+  system would load from there, before any of it runs: the module is located without importing
+  it, and each place is judged by the identity of its directories, never by spelling. The
+  runner's reference is stored with the run (`run.json` `runner`, covered by the journaled
+  digest). `slimx-agent run --resume` of a run that has a runner must name it with `--runner`,
+  resolving to the same file or module as the stored reference (compared by identity, as the
+  workspace check is), so the code the CLI runs comes from what the person typed and never from
+  the stored reference alone; otherwise it is refused, naming the stored reference and
+  `revise --runner`, which records a change (`agent.mandate.revised`, `runner OLD -> NEW`). A
+  library host passes its runner object and is unaffected. What the runner attests is
+  journaled on `agent.run.created` and every `agent.run.resumed` (`runner`,
+  `runner_attests_isolation`); a runner that attested no isolation when the run started and
+  claims isolation on a resume is refused unless a member revised the run's runner.
+- **Reference host** (`slimx_agent.reference`, core): `run_objective()` and `RunOutcome`,
+  `reference_mandate()`, `ReferenceHost` (guidance inbox, transcript from stored observations, a
+  deferred-verdict finish check), `StoreSink`, and the stores: `InMemoryRunStore` and
+  `JsonlRunStore`, a JSON-lines journal replayed on open. Exactly one torn record is tolerated:
+  a final line without its newline is cut away (or completed when it parses) before the next
+  append, and any complete line that does not parse refuses the journal. A run holds an
+  exclusive lock on its state directory (a second process is refused), step ids carry a random
+  suffix so two writers can never mint the same one, and everything the host writes there is
+  private (directories it creates 0700, files 0600). A state directory keeps the journal, the run's configuration, the strategy's
+  checkpoint (which holds a bounded summary of each action's arguments, never the content it
+  writes), redacted observations, notes and guidance; prompts only when asked
+  (`record_prompts`).
+- **`slimx-agent` command line** (`[project.scripts]`): `slimx-agent run` (workspace, objective,
+  provider and model; `--scope`, `--protect`, budgets; `--runner MODULE_OR_PATH:CALLABLE`, the
+  host's runner from outside the workspace, with `--allow-command` or `--check`; `--resume`,
+  `--record-prompts`, `--json`) and `slimx-agent guide`. Without `--runner` no command runs.
+  It prints the mandate summary first and exits 0 completed, 3 resumable, 2 for a usage or
+  setup error.
+- **`[slimx]` extra** (`slimx>=1.7.2`): `slimx_agent.adapters.slimx_model.SlimxModel`, a model
+  port over a `slimx` client. It needs only a provider name, a model name and the provider's
+  own credential variable, which `slimx` reads. Actions are offered as tools the library never
+  runs; usage maps "not reported" to `None`; `max_calls` caps the calls and then refuses
+  cleanly. The adapter module imports `slimx` only when used.
+- **Native strategy feedback**: being asked again after a finish tells the model its finish was
+  not accepted yet. The checkpoint, step titles and the transcript show a proposal's arguments
+  as a bounded summary in which written content (`content`, `old_text`, `new_text`) and any
+  long string appear by size and digest only.
+- **Honest budgets and summary.** `describe_mandate(mandate, actions, run_grants=,
+  enforced_budgets=)` states one rule per action (`action_rule`, property-tested against
+  `evaluate`), never claims isolation, and lists a token or cost budget only when it can be
+  enforced; the engine passes the available actions and the budgets the host's usage report
+  supports. `ModelRefused(reason, limit=)` and `DeciderBudgetExhausted(limit, reason)` let a
+  decider's own budget stop the run as a budget pause. The reference host meters every reply
+  (`usage.json`, so a resumed run continues the count) and reports it through `usage()`; when a
+  token or cost budget is set and the model does not report that usage, the run stops as a
+  budget pause instead of running unbounded. `slimx-agent run --max-tokens`. Recorded prompts
+  carry a reply's usage under `usage`.
+- **The strategy spends its budget on progress.** A working set keeps the latest content of
+  every file the run read (newest first, within a share of the context budget; the checkpoint
+  keeps references, so a resumed run rebuilds it from the observation store): a file stays in
+  context after the turn that read it, a re-read of unchanged content is answered "unchanged
+  since #N" instead of repeating it (and is no progress for the stall rule), and a file the run
+  writes or a command changes leaves the set until it is read again. Live run 2's recorded
+  replies, replayed in order, now stop with `repeated_action` after 14 replies where the
+  recorded run read `report.py` 30 times.
+- **A deferred finish completes on the host's verdict.** Once the actions a host queued for a
+  deferred finish have settled, the engine asks the host for its verdict on the same finish
+  again (recorded on `agent.decision.made` with `reverified: true`, not counted as a decision)
+  instead of asking the decider to finish again; guidance pending first goes to the decider.
+  `agent.decision.made` for a finish records the decider's `summary` and, when not accepted,
+  the host's `verdict`; `DecisionContext.finish_verdict` (also on the wire) carries that verdict
+  into the next prompt.
+- **A reason with every action.** On the native path every action's input gains a required
+  short `reason`, which the strategy records as the decision's rationale (with the reply's own
+  text) and strips before proposing: it never reaches a handler, and an action whose own input
+  has a `reason` keeps it.
+- **Outcomes from evidence.** The reference host renders what happened from the run's records
+  (files changed with their sizes now, the finish check and its result, actions refused, model
+  calls and tokens used) and shows the model's summary separately, labelled as its own words.
+- **Budgets, pauses and the standalone human loop.** Every reference budget counts over the
+  whole run, across resumes (actions, decisions, model calls, tokens); wall time stays per
+  execution. `run_objective(max_model_calls=)` is stored with the run and metered across
+  resumes, and the adapter's own cap is a `model_calls` budget too: a call cap pauses as
+  `budget_exhausted` naming it, never `decider_blocked`. `decider_failed` carries what failed
+  last as `detail` (bounded, control characters and fence markers removed). A pause prints what
+  each budget has used. `slimx-agent pending | approve STEP | deny STEP --reason | revise`
+  answer a parked action or change the mandate between drives, under the state lock; an
+  approval is bound to the digests the action was asked under. Resumes are journaled as
+  `agent.run.resumed` (who started the drive) and every mandate change as
+  `agent.mandate.revised` (old and new digests, what changed, by whom); budget changes as
+  `agent.budget.revised` (below).
+- **`command_allowed`** matches a line that is exactly the shell-quoted form of an argv
+  (`shlex.join`, every special character inside single quotes) by its tokens, so an allowed
+  prefix covers `python -m inventory.report --currency 'kr '`; any other line with shell syntax
+  still needs `*`.
+- **Small local models.** A reply that writes one action as `{"name": ..., "arguments": ...}`
+  (on the native path only as the whole reply, or in the JSON or fenced format) is understood, an empty
+  `"finish"` or `"ask"` beside actions means "not now", and the transcript echoes the model's
+  read calls in its own output format instead of a `Called: ...` line it then imitated.
+- **Command-line hygiene and the finish check.** The command line makes itself non-dumpable
+  (`make_process_undumpable`, Linux `PR_SET_DUMPABLE`) before it loads a runner, so a command
+  the runner starts cannot read its environment through `/proc/$PPID/environ`. A runner may
+  report that output passed its cap (`output_overflow`). The finish check is the host's own
+  exact `finish_check` action, run by the host's runner, never an allowed command prefix that
+  other commands could extend (the agent may run exactly the check line; see below);
+  `run_command` is withheld while the mandate allows no command. Documented, not closed: a check
+  runs tests the agent may have written; the provider key stays readable from a launching
+  ancestor's environment and `/proc/<parent>/cmdline` shows the state directory (being
+  non-dumpable covers the CLI process only); an allowed prefix admits any options after it;
+  mount points inside the workspace are crossed by listing and search; a directory above a walk
+  that is renamed during it carries the operation along; what a runner does (the example's
+  `setsid` children outlive its kill) is the runner's.
+- **Default protections** (any letter case): `.git`, `.githooks`, `.husky`, `.envrc`, `.env*`,
+  `.vscode`, `.idea`, `.github/workflows`, `.gitlab-ci.yml`. Tests are not protected by default.
+- **Prompt fencing.** Observation blocks carry a random tag per decision on their opening and
+  closing lines, so text inside cannot close its fence; a `read_observation` reference outside
+  `[A-Za-z0-9._-]` is refused, never echoed; working notes are labelled as the model's own
+  earlier writing that may hold copied untrusted text.
+- **Commands on a runner that attests no isolation** are described as such (`Run command (no
+  isolation)`), are never replay-safe (an unknown outcome pauses, it is never retried), and a
+  mandate's `*` (any command in an attested isolated runner) is refused with such a runner. The
+  CLI strips control characters from everything model- or observation-derived it prints.
+- **Text the engine never trips on.** An undecodable file name (a lone surrogate in Python) is
+  listed escaped and marked, and reading or writing it is refused cleanly; observation text is
+  stored with lone surrogates escaped; content and workspace digests hash bytes
+  (`surrogatepass`, `os.fsencode`), so digests of valid UTF-8 names are unchanged. No host- or
+  strategy-supplied text makes the engine's bookkeeping raise out of `execute_run` or leave a
+  run `running` (tested with a lone surrogate in observation text, a step title, a rationale
+  and a finish summary, over the in-memory and JSON-lines stores).
+- **A working set that drops what the run knows may be stale.** `DecisionContext.first_of_drive`
+  (also on the HTTP wire) tells the strategy a drive began; the strategy drops its working set
+  then, after any command on a runner without isolation, and whenever a command's change list
+  is unknown or cut: `run_command` and `finish_check` refs carry `workspace_changed: "listed"`
+  (with `changed_count` / `deleted_count`) or `"unknown"`. A file changed outside the run while
+  a drive is going on is not seen: the working set can then be stale until it is read again.
+- **Stall detection that sees loops that repeat an outcome.** In the derived progress
+  signature, only a read carries the epoch it was observed in. A new epoch opens only when a
+  world-changing action settles with an outcome this run had not seen (type, arguments, status,
+  references, content), and at a pause, an ask or a new drive; never for a skip or a refusal, a
+  fixed-L0 action, or a command that reports `workspace_changed: "listed"` with nothing changed
+  or deleted. A read repeated after a real change is progress; a write, edit, command, refused
+  action or note repeated with the same outcome never is, so such loops pause within four
+  actions (`repeated_action` or `no_progress`) and a resume of a stalled run is ended again by
+  the stall rule, not by the engine ceiling. A loop whose outcome differs every time (a write
+  with a counter, a command that prints the time) is new each time and is not a stall: the
+  run's budgets bound it. `record_note` keeps a note identical to an existing one only once and
+  answers with the existing note's reference.
+- **Unknown outcomes a member can settle.** `slimx-agent pending` lists an action left
+  `running`; `slimx-agent resolve STEP --happened | --did-not-happen` settles it (completed or
+  failed, with a step event), recorded as **`agent.outcome.resolved`** with who decided (the
+  member's word, not a verification). A
+  replay-safe L0 read left unknown is retried once per drive (it runs again on every resume);
+  other replay-safe actions keep the once-per-action rule. When the person interrupts the
+  process while a command runs, the package calls the runner's `interrupt()` (when it has one)
+  and sets its `interrupted`; a runner with `interrupted` set (the example runner ends the
+  command's process group and settles its step as failed) makes the reference host stop the
+  drive once that step is recorded (the host's `check_lease`); the CLI exits 3 on Ctrl-C.
+- **One supported, recorded way to change a mandate.** `slimx-agent run --resume` refuses
+  `--scope`, `--protect`, `--allow-command`, every budget flag and a different `--check`,
+  naming `revise`; it keeps the stored grants (no command grant is added or dropped by
+  `--runner`). Budget changes are recorded as **`agent.budget.revised`** with
+  old and new values (budgets are outside the mandate digest); `agent.mandate.revised` is for
+  authority changes only. `EVENT_TYPES` has 37 entries. The journal is the record of a run's
+  configuration: the reference host journals the whole of `run.json` (objective, mandate with
+  budgets, check, model-call budget, host runner and the isolation it attested) as `config`,
+  with its digest as `state_digest`, on `agent.run.created` (now emitted when a standalone run
+  is created), `agent.run.resumed`, `agent.mandate.revised` and `agent.budget.revised`, and
+  writes `run.json` (atomically) only after; a change a resume records is journaled before the
+  resume itself. A resume, `revise` and `approve --allow-always` that find the stored copy
+  (`run.json`) and the journal's last record different (a process stopped before writing the
+  copy, or either file was changed outside `slimx-agent`) rewrite the copy from the journal and
+  say so; a mismatch the journal cannot explain (a run journaled by an earlier version, which
+  recorded only the digest) is refused, saying it was changed outside `slimx-agent`. This makes
+  an edit of `run.json` alone evident and undone. It does not protect the state directory from
+  a process running as the same user (any command on a runner that attests no isolation
+  included), which can rewrite it: one appended journal line is enough to make the next resume
+  restore a wider mandate. The runner, at least, must match what the person names with
+  `--runner` at every resume (see the host runner, above); the mandate has no such protection,
+  and only a runner whose isolation keeps commands away from the state directory closes this. A
+  run whose journal records no digest yet is accepted (without any runner its `run.json` names)
+  and recorded from then on.
+- **Exact allowed commands.** An allowed-command entry starting with `=` (`exact_command`)
+  admits exactly that invocation: those words, nothing appended, no added environment and the
+  default working directory (`ResourceClaims.command_settings` carries `env NAME` and
+  `cwd PATH` for `run_command`; `command_allowed(settings=)`); `apply` stays with the file
+  scope. The reference mandate allows the finish check that way, so the agent can run what will
+  verify its finish; `approve STEP --allow-always` adds a parked command's exact line, recorded
+  as a member's mandate revision, and only for a command that waits because it is not an
+  allowed command (`command_not_in_scope`). `run --help` and the README agree that `*` is
+  refused unless the runner attests isolation.
+- **Model calls with a deadline.** The reference host gives every call a hard total deadline
+  (`DeadlineModel`: `call_seconds`, default 300, or what remains of the wall budget when less);
+  past it the run pauses resumably naming the timeout, the call counts (`usage.json`
+  `abandoned`), and the request is abandoned, not cancelled. While an abandoned call is still in
+  flight, no other call goes through the same port in that process (`model_port_busy`, a
+  resumable pause): a new process is the clean way to continue. `RecordingModel` records every
+  attempt, refusals included. The `[slimx]` adapter no longer asks the client for transport
+  retries (`retries=0`), so one port call is one provider request, and one transient
+  connection error pauses the run (`decider_error`, resumable).
+- **Budgets that hold.** A missing `usage.json` while the journal shows decisions stops a run
+  under any model budget. A token budget needs both input and output counts; a call whose
+  estimated input alone would exceed what remains is not made; the call that crosses a budget
+  completes.
+- **Requests that fit the model.** The native strategy assembles every request against one
+  budget (the model's context less its output reserve) that counts the messages and the
+  declared tool schemas, at `chars_per_token` characters per token with every character outside
+  ASCII counted as a whole token (`render.weighted_size`; parts are granted in characters, and a
+  request that weighs more is assembled again against a smaller budget, the mandatory parts
+  alone at the latest). The mandatory parts come first (the rules, the reply format, the
+  strategy's own actions, the objective, the mandate summary and the notes down to stated floors
+  of 1,000, 3,000 and 200 characters, the closing lines, and one action counted at the size of
+  the largest offered); when they alone do not fit, no request is made and the run pauses
+  (`DeciderBudgetExhausted("context")`, `budget_exhausted`). The rest is granted in priority
+  order from one remaining counter: guidance, new observations, the working set, more actions,
+  the index of the others, notes, the log, the rest of the objective and summary, the actions
+  not available now. The first request of a decision leaves an eighth of the budget for its
+  later turns, and each later request is fitted to the whole budget (earlier turns dropped
+  first; a cut of the newest one that leaves an observation block of the decision open closes
+  it after the cut, and when not even that fits, no request is made). A property test checks
+  generated inputs, CJK and accented text among them, against the budget.
+- **Indexed actions can be called.** With native action calls, an action the model describes
+  (`describe_action`), or names in a call that cannot be used, is declared as a tool on the
+  following requests, the most recent first (at most six; older ones may be evicted, the one
+  just described never), so a provider that accepts only declared tools can call it.
+- **Text that cannot be written.** A lone surrogate in a proposed action's arguments is a reply
+  problem (the repair turn, then the usual path), never a `decider_error`; `write_file` and
+  `edit_file` refuse such text cleanly. `edit_file` keeps bytes that are not valid UTF-8
+  exactly (`surrogateescape` round trip), so an edit never changes bytes outside its
+  replacement; `read_file` and `search_files` show those bytes as U+FFFD.
+- **Smaller fixes.** New files are `0o666 & ~umask`; a replace keeps the permission bits, never
+  setuid, setgid or sticky. Terminal output escapes format characters (bidirectional overrides
+  and isolates, zero-width characters, direction marks) and lone surrogates. `search_files`
+  walks once with directory handles, reading only the files its glob selects. Without a native
+  call, a reply is used only when it is exactly one JSON object or one fenced block (a block
+  quoted inside prose is not a call). The exact-name rule refuses a spelling only when the
+  filesystem resolves it to another existing entry. `run_objective(announce=)` gives the
+  mandate summary the decider gets, one line per action, and the CLI prints it.
 
 ### Changed
 
@@ -185,7 +517,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 
 ### Host migration (plan mode only, no behavior change)
 
-- Re-pin. `ALLOWED_STEP_TYPES` is unchanged; `EVENT_TYPES` has 35 entries; `APPROVAL_POLICIES`
+- Re-pin. `ALLOWED_STEP_TYPES` is unchanged; `EVENT_TYPES` has 37 entries; `APPROVAL_POLICIES`
   has `every_action` (refuse it at the host route until the product offers it).
 - `run_command` is objective-only: plans, `validate_plan` and `repair_plan_data` treat it exactly
   as 0.21.0 did (not a step type), and a plan step of that type fails as unsupported even when a

@@ -6,7 +6,11 @@ The portable agent core of the SlimX platform:
 - **mandates** and the effect-level policy (auto / ask / refuse) behind the permission and
   approval gates;
 - a typed **execution engine** with one drive loop for **plan runs** (the next planned step) and
-  **objective runs** (a host-supplied decider proposes actions under a mandate);
+  **objective runs** (a decider proposes actions under a mandate);
+- a **native strategy** (`slimx_agent.native`) that decides objective runs with any model
+  through a small model port, and **capability packs** (workspace, command, notes);
+- a **reference host** and the `slimx-agent` command line, to run an objective on a directory
+  without a host application;
 - portable **planning** primitives;
 - an optional **standalone service** that runs the same engine in its own container.
 
@@ -62,6 +66,215 @@ ceiling to match the other.
   operation and tool invocation is an authenticated, lease-fenced callback to the host. The
   container holds no database, credentials, or host code. The wire contract is
   [`docs/service-contract.md`](docs/service-contract.md).
+
+## Run an objective without a host application
+
+The reference host drives an objective on one directory with the native strategy, the
+workspace and notes packs, and (only when you supply a runner) commands:
+
+```bash
+pip install -e '.[slimx]'            # the model adapter; slimx reads the provider's own key
+export OPENAI_API_KEY=...            # or the variable your provider uses
+slimx-agent run --workspace ./demo --provider openai --model <model> \
+    --objective "Fix the greeting in greet.py."
+```
+
+**SlimX-Agent decides, governs and records commands; a host runs them.** The package executes
+no command (a test scans its source as a guard against reintroducing a runner by accident, not
+a proof: it rejects direct imports of the modules that start processes and direct uses of the
+`os` functions that do). Standalone use with commands needs a runner you supply:
+`--runner MODULE_OR_PATH:CALLABLE` names a callable that takes the workspace root and returns a
+`CommandRunner`. It must come from outside the workspace: a file there, or a module or package
+the import system would load from there (through the current directory, for example), is
+refused before any of it runs. The package takes a runner's attestation (`isolated`) on its
+word: choosing a trustworthy runner is yours. The repository's
+`examples/local_runner.py` is such a runner for **disposable environments only** (a throwaway
+container): it runs commands on that machine, as that user, with no isolation, and it is not
+part of the installed package. Inside such a container:
+
+```bash
+slimx-agent run --workspace ./demo --provider openai --model <model> \
+    --objective "Make the unit tests pass without changing them." \
+    --runner examples/local_runner.py:make_runner --check "python -m unittest -q"
+```
+
+- **The mandate.** It prints the mandate it works under, generated from the mandate itself.
+  By default every file in the workspace may change without asking (`--scope` narrows that),
+  and these are protected, in any letter case: `.git`, `.githooks`, `.husky`, `.envrc`,
+  `.env*`, `.vscode`, `.idea`, `.github/workflows` and `.gitlab-ci.yml` (what runs on your next
+  ordinary action, or carries credentials), plus anything given with `--protect`. **Tests are
+  not protected by default**: add `--protect 'tests/**'` when the run must not change them.
+  Budgets bound the run (`--max-actions`, `--max-decisions`, `--max-seconds` per execution,
+  `--max-model-calls`, `--max-tokens`). A write outside the scope or to a protected path is
+  asked of a member: the run stops (`awaiting_approval`) with the action parked and nothing
+  written.
+- **Commands are off by default.** Without `--runner` no command runs, `--allow-command` and
+  `--check` are refused, and `run_command` is not offered. With a runner, the mandate governs
+  every command: it needs `--allow-command PREFIX` (`=` before it allows that exact invocation
+  only: those words, no added environment, from the workspace root) or a `--check`; the files a
+  command changes are kept only with `apply: true` and only where the mandate's file rule allows
+  (the runner asks it); `'*'` (any command) is refused unless the runner attests isolation. The
+  runner states what it attests: one that attests no isolation (the example) is labelled "(no
+  isolation)" in the mandate summary and the action menu, and its commands are never replayed.
+  The runner is the run's: it is stored with the run, and a resume must name it again with
+  `--runner`, resolving to the same file or module (compared by identity, not spelling), so the
+  code the CLI runs always comes from what you typed; anything else is refused, naming the
+  stored reference and `revise --runner`, which records a change. What it attests is recorded
+  when the run starts and at every resume; a runner that attested no isolation when the run
+  started cannot claim isolation later unless a member revised the run. Whatever the runner, the
+  package checks the shape of what it returns (a result of the wrong type is a host fault),
+  clips the output, waits for it no longer than the command's wall limit plus 30 s (or what
+  remains of the wall budget), after which the outcome is unknown and the run pauses resumably,
+  and checks every change it reports against the mandate: a change the mandate refuses, kept or
+  made directly in the workspace, or changes kept without `apply`, fail the step as a host
+  fault and pause the run (`host_error`).
+  The command line makes itself non-dumpable before it loads a runner, so a command the runner
+  starts cannot read the CLI's environment (your provider key) through `/proc`. Ctrl-C ends the
+  run resumably (exit 3); the package asks a runner that can be asked (`interrupt()`) to stop,
+  and the example runner then ends the running command's process group and settles its step as
+  failed.
+- **The finish check.** With `--check`, a finish is verified by having the runner run exactly
+  that one command on the workspace as it is: the host queues its own `finish_check` action,
+  the first finish on a new workspace state is deferred until it has run, and the run completes
+  only when it passed. The agent may run the same check itself first: the mandate allows exactly
+  that invocation (nothing appended, no added environment, from the workspace root). The check
+  executes the workspace's tests, which the agent may have written: protect them when that
+  matters. Without `--check` a finish is accepted on the model's word, and the outcome says so;
+  the model's own summary is always labelled as its claim, apart from what the run's records
+  show.
+- **Stops are resumable.** The run is kept in a state directory (default under
+  `$XDG_STATE_HOME/slimx-agent/`). It exits 0 when completed, 3 when paused or waiting for a
+  member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` (with the
+  run's `--runner`, when it has one) continues from a fresh process under the mandate the run
+  has: a flag that would change it (`--scope`, `--protect`, `--allow-command`, a budget, a
+  different `--check`) is refused, naming `revise`, the one supported way to change a mandate,
+  which the journal records. The journal is the
+  record of the run's configuration (`run.json`: mandate, budgets, check, runner): the whole
+  configuration and its digest are journaled when the run is created, at every resume and at
+  every member revision, and `run.json` is written after, as its copy. A resume, `revise` and
+  `approve --allow-always` that find the copy and the journal's last record different (a
+  process stopped before writing the copy, or either file was changed outside `slimx-agent`)
+  rewrite the copy from the journal and say so; a run journaled by an earlier version, which
+  recorded only the digest, is refused instead. That makes an edit of `run.json` alone evident
+  and undone; it does not protect the state directory from a process running as you, which can
+  append to the journal too (see the known limits).
+  `slimx-agent guide --workspace ./demo "text"` posts guidance that the run takes at its next
+  action boundary.
+- **Budgets count over the whole run**, across resumes: actions, decisions, model calls
+  (`--max-model-calls`) and tokens. Wall time (`--max-seconds`) is the exception: each
+  execution starts its own clock, and it also bounds each model call. A pause prints what each
+  budget has used; `revise` may raise one, recorded as `agent.budget.revised` with the old and
+  new values (budgets are outside the mandate digest). Every model call has a hard total
+  deadline (300 s, or what remains of the wall budget when less); past it the run pauses with a
+  reason naming the timeout. The abandoned request is not cancelled (it may still complete, and
+  be billed, at the provider); it counts as a model call, and while it is still in flight no
+  other call goes through the same model port in that process (the run pauses with
+  `model_port_busy`): continue in a new process. Transport retries are off, so one transient
+  connection error ends the call and pauses the run (`decider_error`); a resume continues it.
+  A token budget needs input and output
+  token counts from the model (a model that reports neither, or only one, stops the run), a
+  call whose estimated input alone would exceed what remains is not made, and the call that
+  crosses the budget completes, so a run can end somewhat past it. If `usage.json` is deleted
+  while the journal shows decisions, a run under any model budget stops rather than start
+  counting from zero.
+- **A member decides parked actions between drives.** `slimx-agent pending` lists what waits
+  and why; `slimx-agent approve STEP` approves one, bound to the exact action and mandate it was
+  asked under (if either changed, the run asks again); `approve STEP --allow-always` (a command)
+  also adds exactly that command line to the mandate, so it does not park again;
+  `slimx-agent deny STEP --reason TEXT` declines it, and the run sees the reason;
+  `slimx-agent resolve STEP --happened | --did-not-happen` settles an action whose outcome is
+  unknown (a process stopped while it ran), recorded with who decided: it records the member's
+  word, not a verification (a read left that way is simply run again on resume);
+  `approve STEP --allow-always` applies only to a command that waits because it is not an
+  allowed command; `slimx-agent revise` adds or removes protected paths and allowed
+  commands, replaces the scope, or raises a budget. Each is refused while a run is driving, and
+  each is recorded on the journal, as are resumes (`agent.run.resumed`) and mandate changes
+  (`agent.mandate.revised`, with the old and new digests), so the journal alone explains the
+  run. An allowed command prefix also matches an argv whose arguments needed quoting
+  (`python -m inventory.report --currency 'kr '`); a command line with real shell syntax still
+  needs `'*'`, which only a runner that attests isolation can be given.
+- **The working set.** Files the agent read stay in its context unless the run knows they may
+  have changed. They are dropped when a command's changes are not fully listed, after any
+  command on a runner without isolation, and at the start of every drive (files may change
+  between drives). A change made outside the run while a drive is going on is not seen, so the
+  working set can then be stale until the file is read again.
+- **Requests that fit the model.** Every request the native strategy sends is assembled
+  against one budget (the model's context less its output reserve), counting its system and
+  user text and, with native action calls, its tool schemas, at three characters per token
+  with every character outside ASCII counted as a whole token. The rules, the reply format, the
+  objective and mandate summary down to fixed floors, the notes and one action are mandatory;
+  when they alone do not fit, no request is made and the run pauses (`budget_exhausted`,
+  `context`). The rest is granted in priority order (guidance, new observations, the working
+  set, more actions, the index of the others, notes, the log, then the rest of the objective
+  and summary). An action the model describes, or names in a call it gets wrong, is declared as
+  a tool on the following requests, so a provider that accepts only declared tools can call it.
+  A later turn of a decision that must be cut to fit keeps an observation it cuts fenced: the
+  block's closing line follows the cut.
+- **Stall detection.** A read repeated after something really changed counts as progress; an
+  action repeated with the same outcome never does. Only a write, an edit or a command with an
+  outcome the run has not seen before (or a pause, an ask, a new drive) opens a new "epoch" in
+  which a read is new information; a refused or skipped action, a command that reports it
+  changed nothing, and a note identical to one already recorded do not. So a loop that repeats
+  an outcome (of writes, edits, commands or refusals) pauses (`repeated_action` or
+  `no_progress`) within a few actions; a loop whose outcome differs every time (a write with a
+  counter, a command that prints the time) is new each time, and the run's budgets bound it.
+  A resume of a stalled run gets no new allowance: the stall rule ends it again within a few
+  decisions, and the run's budgets (actions, decisions, model calls) count across resumes.
+- **Names and bytes.** A file name that is not valid UTF-8 is listed escaped and marked, and
+  cannot be read or written. On a case-insensitive or normalizing filesystem, a spelling that
+  the filesystem resolves to another existing entry is refused; on a case-sensitive one,
+  `Makefile` and `makefile` are different files. File content that is not valid UTF-8 is shown
+  by `read_file` and matched by `search_files` with U+FFFD in place of those bytes; `edit_file`
+  keeps them exactly (text holding them cannot be matched), so an edit never changes bytes
+  outside its replacement. New files get `0o666` less the umask; a replaced file keeps its
+  permission bits, never setuid, setgid or sticky.
+- **Known limits of the reference host** (not fixed here):
+  - The provider key stays readable in the environment of whatever launched the CLI (`sh -c`,
+    `uv run`, `env KEY=...`), and `/proc/<parent>/cmdline` shows the state directory: being
+    non-dumpable covers the CLI process only.
+  - The state directory is protected only by file permissions: a process running as you (any
+    command on a runner that attests no isolation included) can rewrite it, and one appended
+    journal line is enough to make the next resume restore a wider mandate.
+  - The runner, at least, must match what you name with `--runner` at every resume; the mandate
+    has no such protection, and only a runner that keeps commands away from the state directory
+    closes this.
+  - Only the runner's own module and the packages above it are checked for where they load
+    from: its own imports resolve normally, so do not run with the workspace on `sys.path`
+    (`python -m` from inside it, `PYTHONPATH`, a `.pth` file), and a file can still change in
+    the gap between the check and the import.
+  - A runner call abandoned after its wall limit plus the grace is not cancelled: it can still
+    change the workspace, and the process's exit can cut it off in the middle of a change.
+  - A runner that reports fewer changes than it made cannot be detected by the package.
+  - What the runner does is the runner's: the example runner's commands can start their own
+    session (`setsid`) and outlive its kill, read any file you can, and cross mount points in
+    its copy.
+  - An allowed command prefix admits any options and settings after it (`python -m pytest -p
+    ...` loads a plugin; an added environment variable such as `PYTEST_ADDOPTS`, another
+    working directory), while an `=` entry admits only those words with no added environment
+    from the workspace root but still leaves the wall time and `apply` to the model, and the
+    command reads whatever it reads (configuration files in the workspace included).
+  - Tests are not protected by default, and the finish check runs tests the agent may have
+    written.
+  - The size estimate (three ASCII characters per token, one token for every other character)
+    can still overflow the context with a tokenizer that uses more tokens per character.
+  - A journal written before the configuration digest was recorded accepts any stored
+    configuration.
+  - `resolve --happened` records the member's word, not a verification.
+  - Mount points inside the workspace are crossed by listing and search, and a directory above
+    the one being walked that is renamed during a walk carries the operation along with it.
+  - Nothing after commit `e8776d7d` has been run against a real model yet.
+- **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
+  arguments, so a `write_file` step holds the content it writes) and the engine's events (the
+  run's whole configuration among them, at its creation, every resume and every revision); the
+  strategy's checkpoint keeps its notes and a one-line log per action; `observations/` keeps
+  the redacted, size-capped text each action observed so a resumed run can read it again;
+  `usage.json` the metered model usage. No model prompt or reply is stored unless
+  `--record-prompts` is given. Because it holds what the run read and wrote, the directories it
+  creates are 0700 and its files 0600. One process at a time: a run holds the directory's lock,
+  and a second `slimx-agent run` on it is refused (`guide` may still append guidance).
+
+In Python, `slimx_agent.reference.run_objective(objective, workspace=..., model=...)` does the
+same with any `ModelPort`, and returns a `RunOutcome`.
 
 ## Guarantees and their limits
 
@@ -156,8 +369,9 @@ ceiling to match the other.
   - An unknown outcome (`StepOutcomeUnknown`) gets no terminal write; the host's durable
     invocation record decides what happened. Plan mode ends the drive with no retry. Objective
     mode retries an action whose descriptor is `replay_safe` (a read, model reasoning, offline
-    execution on a snapshot) once per action, counted across drives, under a new retry
-    generation the host opens, recorded as `agent.action.retried`; any other action pauses the
+    execution on a snapshot) once per action, counted across drives (an L0 read once per drive),
+    under a new retry generation the host opens, recorded as `agent.action.retried`; any other
+    action pauses the
     run with `outcome_unknown`, and every later drive that finds the step still `running` pauses
     again without dispatching it, until the host moves it to a terminal state or back to
     `pending` under a new generation.
@@ -215,7 +429,8 @@ pip install "slimx-agent @ https://github.com/slimx-ai/SlimX-Agent/archive/<comm
 pip install "slimx-agent[service] @ https://github.com/slimx-ai/SlimX-Agent/archive/<commit>.tar.gz"
 ```
 
-The core install needs only pydantic. The `service` extra adds FastAPI, uvicorn, and httpx.
+The core install needs only pydantic. The `service` extra adds FastAPI, uvicorn, and httpx; the
+`slimx` extra adds the `slimx` model library that `slimx-agent run` uses.
 Release identity and the gated release procedure are in [`docs/release.md`](docs/release.md);
 changes are in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -233,8 +448,10 @@ python scripts/check_coverage.py coverage.json
 python scripts/verify_distribution.py  # build sdist+wheel; install and import outside the tree
 ```
 
-Tests are offline: no provider, database, or host service. Contributor rules for this repository
-are in [`AGENTS.md`](AGENTS.md).
+Tests are offline: no provider, database, or host service; models are scripted. The one live
+test (`tests/test_live_slimx.py`) is skipped unless `SLIMX_AGENT_LIVE=1` is set where model
+credentials are authorized. Contributor rules for this repository are in
+[`AGENTS.md`](AGENTS.md).
 
 ## License
 

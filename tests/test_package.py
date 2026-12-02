@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import importlib
 import inspect
+import re
 import sys
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -57,7 +59,7 @@ def test_contracts_vocabulary_is_coherent():
     } <= set(ALLOWED_STEP_TYPES)
     assert "research_iterate" in ALLOWED_STEP_TYPES
     assert {"data_catalog", "data_query", "analyze_data"} <= set(ALLOWED_STEP_TYPES)
-    assert len(EVENT_TYPES) == len(set(EVENT_TYPES)) == 35
+    assert len(EVENT_TYPES) == len(set(EVENT_TYPES)) == 37
 
 
 def test_code_build_steps_are_a_graduated_patch_loop():
@@ -218,7 +220,27 @@ def _module_level_imports(module_name: str) -> set[str]:
         ("actions", set()),
         ("contracts", set()),
         ("mandate", set()),
+        ("model", set()),
         ("objective", set()),
+        ("native", set()),
+        ("native.decider", set()),
+        ("native.parse", set()),
+        ("native.ports", set()),
+        ("native.render", set()),
+        ("capabilities", set()),
+        ("capabilities.base", set()),
+        ("capabilities.command", set()),
+        ("capabilities.notes", set()),
+        ("capabilities.workspace", set()),
+        ("reference", set()),
+        ("reference.cli", set()),
+        ("reference.host", set()),
+        ("reference.run", set()),
+        ("reference.state", set()),
+        ("reference.store", set()),
+        # The adapter imports its library only when used, so the module itself needs nothing.
+        ("adapters", set()),
+        ("adapters.slimx_model", set()),
         ("http_objective", set()),
         ("tools", set()),
         ("runtime", set()),
@@ -240,6 +262,131 @@ def test_module_level_imports_stay_within_their_dependency_tier(module_name, thi
     imported = _module_level_imports(module_name)
     assert imported <= allowed, (module_name, imported - allowed)
     assert third_party <= imported, (module_name, third_party - imported)
+
+
+# Modules that start processes, terminals or browsers, and the functions of os that do: none may
+# appear anywhere in the package (AGENTS.md: "This package executes no command"). The scan is a
+# guard against reintroducing a runner by accident, not a proof: it sees direct imports of these
+# modules (aliased or not, or imported by a literal name through importlib.import_module or
+# __import__) and direct uses of these os functions (through os, an alias of it, or such an
+# import); a name computed at run time (getattr, ctypes) passes it.
+EXECUTING_MODULES = frozenset(
+    {"subprocess", "pty", "pexpect", "multiprocessing", "concurrent", "webbrowser"}
+)
+EXECUTING_OS = re.compile(r"^(system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*|startfile)$")
+_FOLLOWED = ("os", "asyncio", "importlib")
+
+
+def _execution_in(path: Path) -> list[str]:
+    """Every place in one source file that could start a process (see above)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    # What local names stand for: a followed module (import os as o) or an importer.
+    modules = {name: name for name in _FOLLOWED}
+    importers = {"__import__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(
+                {alias.asname: alias.name for alias in node.names if alias.asname}
+                if any(alias.name in _FOLLOWED for alias in node.names)
+                else {}
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            importers.update(
+                alias.asname or alias.name for alias in node.names if alias.name == "import_module"
+            )
+
+    def imported(call: ast.AST) -> str | None:
+        """The module a call imports by a literal name, if it is such a call."""
+        if not isinstance(call, ast.Call) or not call.args:
+            return None
+        first, func = call.args[0], call.func
+        if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+            return None
+        if isinstance(func, ast.Name) and func.id in importers:
+            return first.value
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "import_module"
+            and isinstance(func.value, ast.Name)
+            and modules.get(func.value.id) == "importlib"
+        ):
+            return first.value
+        return None
+
+    found: list[str] = []
+    for node in ast.walk(tree):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module]
+            if node.module == "os":
+                names += [f"os.{alias.name}" for alias in node.names]
+            if node.module == "asyncio":
+                names += [f"asyncio.{alias.name}" for alias in node.names]
+        elif isinstance(node, ast.Call) and (module := imported(node)):
+            names = [module]
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            names = [f"{modules.get(node.value.id, node.value.id)}.{node.attr}"]
+        elif isinstance(node, ast.Attribute) and (module := imported(node.value)):
+            names = [f"{module}.{node.attr}"]
+        for name in names:
+            root, _, attribute = name.partition(".")
+            if (
+                root in EXECUTING_MODULES
+                or root == "os"
+                and EXECUTING_OS.match(attribute)
+                or root == "asyncio"
+                and attribute.startswith("create_subprocess")
+            ):
+                found.append(f"{path.name}:{node.lineno}: {name}")
+    return found
+
+
+def test_the_package_executes_no_command():
+    package = Path(slimx_agent.__file__).resolve().parent
+    sources = sorted(package.rglob("*.py"))
+    assert len(sources) > 30
+    found = [place for path in sources for place in _execution_in(path)]
+    assert found == [], found
+
+
+def test_the_execution_scan_sees_what_it_must(tmp_path):
+    sample = Path(__file__).resolve().parents[1] / "examples" / "local_runner.py"
+    assert any("subprocess" in place for place in _execution_in(sample))
+    for number, source in enumerate(
+        (
+            "import pty\n",
+            "from os import execv\n",
+            "import os\nos.system('x')\n",
+            "import os\nos.posix_spawn('x', [], {})\n",
+            "import asyncio\nasyncio.create_subprocess_exec('x')\n",
+            "from concurrent.futures import ProcessPoolExecutor\n",
+            # Round 6: aliases, imports by a literal name, and a browser.
+            "import os as o\no.system('x')\n",
+            "from os import system as s\ns('x')\n",
+            "import importlib\nimportlib.import_module('subprocess').run(['x'])\n",
+            "import importlib as il\nil.import_module('pty')\n",
+            "from importlib import import_module as im\nim('multiprocessing')\n",
+            "__import__('subprocess').run(['x'])\n",
+            "__import__('os').execv('x', ['x'])\n",
+            "import webbrowser\nwebbrowser.open('file:///x')\n",
+        )
+    ):
+        probe = tmp_path / f"probe_{number}.py"
+        probe.write_text(source, encoding="utf-8")
+        assert _execution_in(probe), source
+    for number, source in enumerate(
+        (
+            "import os\nos.replace('a', 'b')\n",
+            "import os as o\no.replace('a', 'b')\n",
+            "import importlib\nimportlib.import_module(name)\n",
+            "__import__('json').dumps({})\n",
+        )
+    ):
+        clean = tmp_path / f"clean_{number}.py"
+        clean.write_text(source, encoding="utf-8")
+        assert _execution_in(clean) == [], source
 
 
 def test_no_agent_frameworks_anywhere():
