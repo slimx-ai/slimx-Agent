@@ -29,6 +29,10 @@ service = [
     "uvicorn>=0.30",
     "httpx>=0.27",
 ]
+# The model adapter behind `slimx-agent run` (slimx_agent.adapters.slimx_model).
+slimx = [
+    "slimx>=1.7.2",
+]
 # The lint and type checkers are pinned exactly so the CI gate is deterministic: their default
 # rule sets and inference change between releases. Bump them deliberately, in their own change.
 dev = [
@@ -43,6 +47,9 @@ dev = [
 
 [project.urls]
 Repository = "https://github.com/slimx-ai/SlimX-Agent"
+
+[project.scripts]
+slimx-agent = "slimx_agent.reference.cli:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "slimx_agent.__version__" }

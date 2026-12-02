@@ -6,7 +6,11 @@ The portable agent core of the SlimX platform:
 - **mandates** and the effect-level policy (auto / ask / refuse) behind the permission and
   approval gates;
 - a typed **execution engine** with one drive loop for **plan runs** (the next planned step) and
-  **objective runs** (a host-supplied decider proposes actions under a mandate);
+  **objective runs** (a decider proposes actions under a mandate);
+- a **native strategy** (`slimx_agent.native`) that decides objective runs with any model
+  through a small model port, and **capability packs** (workspace, command, notes);
+- a **reference host** and the `slimx-agent` command line, to run an objective on a directory
+  without a host application;
 - portable **planning** primitives;
 - an optional **standalone service** that runs the same engine in its own container.
 
@@ -62,6 +66,52 @@ ceiling to match the other.
   operation and tool invocation is an authenticated, lease-fenced callback to the host. The
   container holds no database, credentials, or host code. The wire contract is
   [`docs/service-contract.md`](docs/service-contract.md).
+
+## Run an objective without a host application
+
+The reference host drives an objective on one directory with the native strategy, the
+workspace and notes packs, and (only when you say so) commands:
+
+```bash
+pip install -e '.[slimx]'            # the model adapter; slimx reads the provider's own key
+export OPENAI_API_KEY=...            # or the variable your provider uses
+slimx-agent run --workspace ./demo --provider openai --model <model> \
+    --objective "Make the unit tests pass without changing them." \
+    --unisolated-host-commands --check "python -m unittest -q"
+```
+
+- **The mandate.** It prints the mandate it works under, generated from the mandate itself.
+  By default every file in the workspace may change without asking (`--scope` narrows that),
+  `**/.git` and anything given with `--protect` are protected, and budgets bound the run
+  (`--max-actions`, `--max-decisions`, `--max-seconds` per execution, `--max-model-calls`). A
+  write outside the scope or to a protected path is asked of a member: the run stops
+  (`awaiting_approval`) with the action parked and nothing written.
+- **Commands are off by default.** `--unisolated-host-commands` turns them on, and then they run
+  **on this machine, as this user, with no isolation**: a command can read, change or delete
+  anything you can and reach the network. Each command runs in a temporary copy of the
+  workspace with a minimal environment (never yours; credential and loader variables are
+  refused), a wall-clock limit that kills its process group, and capped output; only the
+  changes the mandate allows are copied back, and only with `apply: true`. That copy is a
+  convenience, not a sandbox. Commands also need `--allow-command PREFIX` (`'*'` for any) or a
+  `--check`.
+- **The finish check.** With `--check`, a finish is verified by running that one command on
+  the workspace as it is: the check runs as an ordinary action the decider sees, the first
+  finish on a new workspace state is deferred until it has run, and the run completes only when
+  it passed. Without `--check` a finish is accepted on the model's word, and the outcome says so.
+- **Stops are resumable.** The run is kept in a state directory (default under
+  `$XDG_STATE_HOME/slimx-agent/`). It exits 0 when completed, 3 when paused or waiting for a
+  member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` continues
+  from a fresh process; flags given then (a wider `--scope`, a larger budget) revise the stored
+  mandate, and a parked action they now allow runs. `slimx-agent guide --workspace ./demo
+  "text"` posts guidance that the run takes at its next action boundary.
+- **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
+  arguments, so a `write_file` step holds the content it writes) and the engine's events; the
+  strategy's checkpoint keeps its notes and a one-line log per action; `observations/` keeps
+  the redacted, size-capped text each action observed so a resumed run can read it again. No
+  model prompt or reply is stored unless `--record-prompts` is given.
+
+In Python, `slimx_agent.reference.run_objective(objective, workspace=..., model=...)` does the
+same with any `ModelPort`, and returns a `RunOutcome`.
 
 ## Guarantees and their limits
 
@@ -215,7 +265,8 @@ pip install "slimx-agent @ https://github.com/slimx-ai/SlimX-Agent/archive/<comm
 pip install "slimx-agent[service] @ https://github.com/slimx-ai/SlimX-Agent/archive/<commit>.tar.gz"
 ```
 
-The core install needs only pydantic. The `service` extra adds FastAPI, uvicorn, and httpx.
+The core install needs only pydantic. The `service` extra adds FastAPI, uvicorn, and httpx; the
+`slimx` extra adds the `slimx` model library that `slimx-agent run` uses.
 Release identity and the gated release procedure are in [`docs/release.md`](docs/release.md);
 changes are in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -233,8 +284,10 @@ python scripts/check_coverage.py coverage.json
 python scripts/verify_distribution.py  # build sdist+wheel; install and import outside the tree
 ```
 
-Tests are offline: no provider, database, or host service. Contributor rules for this repository
-are in [`AGENTS.md`](AGENTS.md).
+Tests are offline: no provider, database, or host service; models are scripted. The one live
+test (`tests/test_live_slimx.py`) is skipped unless `SLIMX_AGENT_LIVE=1` is set where model
+credentials are authorized. Contributor rules for this repository are in
+[`AGENTS.md`](AGENTS.md).
 
 ## License
 

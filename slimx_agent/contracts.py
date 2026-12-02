@@ -39,6 +39,7 @@ from slimx_agent.actions import (
     CLAIM_WRITES,
     EXTERNAL,
     HARD_GATED,
+    MAX_COMMAND_WALL_SECONDS,
     MODEL,
     ORCHESTRATION,
     PERSISTENT,
@@ -490,6 +491,13 @@ _BUILTIN: tuple[ActionDescriptor, ...] = (
         derive=run_command_profile,
         claim_kinds=frozenset({CLAIM_COMMANDS}),
         extra_check=run_command_arguments_error,
+        description="Run one command in the host's command runner, from the workspace root or "
+        "cwd. Give argv (preferred) or a command line. Without apply: true the command's file "
+        "changes are discarded; with it they are kept when the mandate allows those files.",
+        returns="the exit code, whether it timed out, the files it changed and whether they were "
+        "kept, and its combined output",
+        limits=f"wall time up to {MAX_COMMAND_WALL_SECONDS} s (the runner may cap it lower); "
+        "output is capped; env takes plain variables, never credentials",
     ),
 )
 

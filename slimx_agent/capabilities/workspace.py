@@ -1,0 +1,444 @@
+"""The workspace pack: list, read, search, write and edit files inside one directory.
+
+Every path is confined to the workspace root. A path argument must be canonical (relative, no
+``..``, ``.`` or empty segment, no backslash: :func:`~slimx_agent.actions.path_problem`), which
+the mandate already requires; the handlers check again and then compare what the path
+**resolves** to with the root, so a symlink cannot lead a read outside it. A write is refused when
+any existing component of its path is a symlink, even one that stays inside the workspace: the
+mandate judged the path as written, and a link could redirect the write to a protected directory.
+The final component is opened without following links. Sizes are bounded: files read, files
+written, listings and search results.
+
+Reads are L0 (the run's own working copy) and replay-safe; writes are L2 draft writes that claim
+the file they change, so the mandate's scope and protected paths decide them.
+
+This pack's ``write_file`` is not the plan-mode built-in of that name: a catalog holds one of
+them.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any, Final
+
+from slimx_agent.actions import (
+    CLAIM_WRITES,
+    READ,
+    WRITE,
+    ActionDescriptor,
+    EffectLevel,
+    Idempotency,
+    path_claims,
+    path_problem,
+)
+from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observe
+from slimx_agent.tools import StepExecutionError
+
+MAX_READ_BYTES: Final = 1_000_000
+MAX_WRITE_BYTES: Final = 1_000_000
+MAX_READ_LINES: Final = 2_000
+MAX_LIST_ENTRIES: Final = 2_000
+MAX_SEARCH_HITS: Final = 200
+MAX_SEARCH_FILE_BYTES: Final = 2_000_000
+# Directories a listing or search does not descend into (they can still be read by path).
+SKIPPED_DIRECTORIES: Final = frozenset({".git", ".hg", ".svn", "__pycache__", "node_modules"})
+
+_PATH: Final = {"type": "string", "minLength": 1, "maxLength": 1024}
+
+
+class WorkspaceError(StepExecutionError):
+    """A path or content the workspace refuses; nothing was changed."""
+
+
+class Workspace:
+    """One directory every workspace action is confined to."""
+
+    def __init__(self, root: str | os.PathLike[str]) -> None:
+        resolved = Path(root).resolve(strict=True)
+        if not resolved.is_dir():
+            raise ValueError(f"the workspace {resolved} is not a directory")
+        self.root = resolved
+
+    def path(self, relative: str, *, directory: bool = False) -> Path:
+        """The real path of ``relative`` for reading, after proving it stays inside the root.
+        ``"."`` is the root itself when ``directory`` is set."""
+        if directory and relative == ".":
+            return self.root
+        problem = path_problem(relative)
+        if problem is not None:
+            raise WorkspaceError(f"{relative!r}: {problem}")
+        resolved = (self.root / relative).resolve(strict=False)
+        if not resolved.is_relative_to(self.root):
+            raise WorkspaceError(f"{relative!r} leads outside the workspace")
+        return resolved
+
+    def writable(self, relative: str) -> Path:
+        """The path for writing ``relative``: canonical, inside the root, and with no symlink
+        anywhere along it (the target included). Missing directories are allowed."""
+        problem = path_problem(relative)
+        if problem is not None:
+            raise WorkspaceError(f"{relative!r}: {problem}")
+        current = self.root
+        for part in relative.split("/"):
+            current = current / part
+            try:
+                mode = os.lstat(current).st_mode
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(mode):
+                raise WorkspaceError(f"{relative!r} passes through a symbolic link; not written")
+        # Canonical (no "..", not absolute) and no link along the part that exists: the path
+        # names a place inside the root, and a link planted at its end later is never followed.
+        return self.root / relative
+
+    def relative(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def files(self, start: Path) -> Iterator[Path]:
+        """Regular files under ``start`` in sorted order, skipping the usual metadata directories
+        and never following a directory link."""
+        for current, directories, names in os.walk(start, followlinks=False):
+            directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
+            for name in sorted(names):
+                path = Path(current) / name
+                if path.is_file() and not path.is_symlink():
+                    yield path
+
+    def write(self, relative: str, data: bytes, *, limit: int | None = None) -> bool:
+        """Write ``data`` (at most ``limit`` bytes, default :data:`MAX_WRITE_BYTES`) to
+        ``relative``; whether the file was created."""
+        limit = MAX_WRITE_BYTES if limit is None else limit
+        if len(data) > limit:
+            raise WorkspaceError(f"{relative!r}: {len(data)} bytes exceeds {limit}")
+        target = self.writable(relative)
+        created = not target.exists()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # The directories were just checked or created by this call; check them again so a link
+        # planted in between is refused rather than followed.
+        self.writable(relative)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(target, flags, 0o644)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        return created
+
+
+def _text(data: bytes) -> str | None:
+    """``data`` as text, or ``None`` when it looks binary."""
+    if b"\x00" in data[:8192]:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def _read_bytes(path: Path, limit: int) -> tuple[bytes, int]:
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        return handle.read(limit), size
+
+
+def _numbered(lines: list[str], first: int) -> str:
+    return "\n".join(f"{number:>6}| {line}" for number, line in enumerate(lines, start=first))
+
+
+def _step_arguments(step: Any) -> Mapping[str, Any]:
+    arguments = getattr(step, "arguments", None)
+    if not isinstance(arguments, Mapping):
+        raise WorkspaceError("the action carries no arguments")
+    return arguments
+
+
+# --------------------------------------------------------------------------- descriptors
+
+LIST_FILES = ActionDescriptor(
+    name="list_files",
+    label="List files",
+    family="workspace",
+    capability=READ,
+    level=EffectLevel.L0,
+    idempotency=Idempotency.REPLAY_SAFE,
+    arguments_schema={
+        "type": "object",
+        "properties": {
+            "path": _PATH,
+            "depth": {"type": "integer", "minimum": 1, "maximum": 8},
+        },
+        "additionalProperties": False,
+    },
+    description="List the files and directories in the workspace, or under one directory of it.",
+    returns="one path per line (directories end with /), with file sizes",
+    limits=f"at most {MAX_LIST_ENTRIES} entries; depth 1 to 8 (default 3); "
+    f"skips {', '.join(sorted(SKIPPED_DIRECTORIES))}",
+)
+READ_FILE = ActionDescriptor(
+    name="read_file",
+    label="Read file",
+    family="workspace",
+    capability=READ,
+    level=EffectLevel.L0,
+    idempotency=Idempotency.REPLAY_SAFE,
+    arguments_schema={
+        "type": "object",
+        "properties": {
+            "path": _PATH,
+            "start_line": {"type": "integer", "minimum": 1},
+            "max_lines": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+    description="Read a text file from the workspace.",
+    returns="the file's lines, each prefixed with its line number and '| ' (the prefix is not "
+    "part of the file)",
+    limits=f"at most {MAX_READ_LINES} lines and {MAX_READ_BYTES} bytes per read; use "
+    "start_line for more",
+)
+SEARCH_FILES = ActionDescriptor(
+    name="search_files",
+    label="Search files",
+    family="workspace",
+    capability=READ,
+    level=EffectLevel.L0,
+    idempotency=Idempotency.REPLAY_SAFE,
+    arguments_schema={
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "minLength": 1, "maxLength": 200},
+            "path": _PATH,
+            "regex": {"type": "boolean"},
+        },
+        "required": ["pattern"],
+        "additionalProperties": False,
+    },
+    description="Find the lines of workspace text files that contain a string (or match a "
+    "regular expression with regex: true).",
+    returns="path:line: text for each matching line",
+    limits=f"at most {MAX_SEARCH_HITS} matches; files over {MAX_SEARCH_FILE_BYTES} bytes and "
+    "binary files are skipped",
+)
+WRITE_FILE = ActionDescriptor(
+    name="write_file",
+    label="Write file",
+    family="workspace",
+    capability=WRITE,
+    level=EffectLevel.L2,
+    idempotency=Idempotency.IDEMPOTENCY_KEYED,
+    arguments_schema={
+        "type": "object",
+        "properties": {
+            "path": _PATH,
+            "content": {"type": "string", "maxLength": MAX_WRITE_BYTES},
+        },
+        "required": ["path", "content"],
+        "additionalProperties": False,
+    },
+    claims=path_claims,
+    claim_kinds=frozenset({CLAIM_WRITES}),
+    description="Create a file in the workspace, or replace its whole content. Missing "
+    "directories are created.",
+    returns="whether the file was created or replaced, and its size",
+    limits=f"content up to {MAX_WRITE_BYTES} bytes; the mandate decides which paths may change",
+)
+EDIT_FILE = ActionDescriptor(
+    name="edit_file",
+    label="Edit file",
+    family="workspace",
+    capability=WRITE,
+    level=EffectLevel.L2,
+    idempotency=Idempotency.IDEMPOTENCY_KEYED,
+    arguments_schema={
+        "type": "object",
+        "properties": {
+            "path": _PATH,
+            "old_text": {"type": "string", "minLength": 1, "maxLength": MAX_WRITE_BYTES},
+            "new_text": {"type": "string", "maxLength": MAX_WRITE_BYTES},
+            "replace_all": {"type": "boolean"},
+        },
+        "required": ["path", "old_text", "new_text"],
+        "additionalProperties": False,
+    },
+    claims=path_claims,
+    claim_kinds=frozenset({CLAIM_WRITES}),
+    description="Replace exact text in a workspace file. old_text must occur exactly once "
+    "unless replace_all is true; copy it from the file without the line-number prefix.",
+    returns="how many occurrences were replaced, with the changed lines in context",
+    limits="the file must be text; the mandate decides which paths may change",
+)
+
+DESCRIPTORS: Final = (LIST_FILES, READ_FILE, SEARCH_FILES, WRITE_FILE, EDIT_FILE)
+
+
+# --------------------------------------------------------------------------- handlers
+
+
+def _list(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]:
+    start = workspace.path(str(arguments.get("path", ".")), directory=True)
+    if not start.is_dir():
+        raise WorkspaceError(f"{arguments.get('path')!r} is not a directory")
+    depth = int(arguments.get("depth", 3))
+    lines: list[str] = []
+    base = len(start.parts)
+    for current, directories, names in os.walk(start, followlinks=False):
+        here = Path(current)
+        if len(here.parts) - base >= depth:
+            directories[:] = []
+            continue
+        directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
+        for name in sorted(directories):
+            lines.append(workspace.relative(here / name) + "/")
+        for name in sorted(names):
+            path = here / name
+            if path.is_symlink():
+                lines.append(f"{workspace.relative(path)} -> (link)")
+            else:
+                lines.append(f"{workspace.relative(path)} ({path.stat().st_size} bytes)")
+        if len(lines) >= MAX_LIST_ENTRIES:
+            break
+    shown = sorted(lines)[:MAX_LIST_ENTRIES]
+    if len(lines) > MAX_LIST_ENTRIES:
+        shown.append(f"(listing stopped at {MAX_LIST_ENTRIES} entries)")
+    return "\n".join(shown) or "(empty)", len(shown)
+
+
+def _read(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    relative = str(arguments["path"])
+    path = workspace.path(relative)
+    if not path.is_file():
+        raise WorkspaceError(f"{relative!r} is not a file in the workspace")
+    data, size = _read_bytes(path, MAX_READ_BYTES)
+    text = _text(data)
+    if text is None:
+        return f"{relative} is a binary file ({size} bytes); not shown.", {"bytes": size}
+    lines = text.splitlines()
+    start = int(arguments.get("start_line", 1))
+    count = int(arguments.get("max_lines", MAX_READ_LINES))
+    chosen = lines[start - 1 : start - 1 + count]
+    header = f"{relative} ({size} bytes, {len(lines)} lines"
+    if size > MAX_READ_BYTES:
+        header += f"; only the first {MAX_READ_BYTES} bytes were read"
+    header += ")"
+    if not chosen:
+        return f"{header}\n(no lines from line {start})", {"bytes": size, "lines": len(lines)}
+    end = start + len(chosen) - 1
+    footer = f"\n(lines {start}-{end} of {len(lines)})" if end < len(lines) or start > 1 else ""
+    return f"{header}\n{_numbered(chosen, start)}{footer}", {"bytes": size, "lines": len(lines)}
+
+
+def _search(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]:
+    pattern = str(arguments["pattern"])
+    start = workspace.path(str(arguments.get("path", ".")), directory=True)
+    if arguments.get("regex"):
+        try:
+            matcher = re.compile(pattern)
+        except re.error as exc:
+            raise WorkspaceError(f"the pattern is not a valid regular expression: {exc}") from None
+
+        def found(line: str) -> bool:
+            return matcher.search(line) is not None
+    else:
+
+        def found(line: str) -> bool:
+            return pattern in line
+
+    paths = [start] if start.is_file() else list(workspace.files(start))
+    hits: list[str] = []
+    for path in paths:
+        if path.stat().st_size > MAX_SEARCH_FILE_BYTES:
+            continue
+        data, _size = _read_bytes(path, MAX_SEARCH_FILE_BYTES)
+        text = _text(data)
+        if text is None:
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            if found(line):
+                hits.append(f"{workspace.relative(path)}:{number}: {line[:300]}")
+                if len(hits) > MAX_SEARCH_HITS:
+                    break
+        if len(hits) > MAX_SEARCH_HITS:
+            break
+    shown = hits[:MAX_SEARCH_HITS]
+    if len(hits) > MAX_SEARCH_HITS:
+        shown.append(f"(stopped at {MAX_SEARCH_HITS} matches)")
+    return "\n".join(shown) or "(no matches)", min(len(hits), MAX_SEARCH_HITS)
+
+
+def _write(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    relative = str(arguments["path"])
+    data = str(arguments["content"]).encode("utf-8")
+    created = workspace.write(relative, data)
+    verb = "created" if created else "replaced"
+    return f"{verb} {relative} ({len(data)} bytes)", {
+        "path": relative,
+        "bytes": len(data),
+        "created": created,
+    }
+
+
+def _edit(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    relative = str(arguments["path"])
+    path = workspace.writable(relative)
+    if not path.is_file():
+        raise WorkspaceError(f"{relative!r} is not a file in the workspace")
+    data, size = _read_bytes(path, MAX_WRITE_BYTES + 1)
+    if size > MAX_WRITE_BYTES:
+        raise WorkspaceError(f"{relative!r} is larger than {MAX_WRITE_BYTES} bytes; not edited")
+    text = _text(data)
+    if text is None:
+        raise WorkspaceError(f"{relative!r} is a binary file; not edited")
+    old, new = str(arguments["old_text"]), str(arguments["new_text"])
+    count = text.count(old)
+    if count == 0:
+        raise WorkspaceError(f"old_text does not occur in {relative}; read the file again")
+    if count > 1 and not arguments.get("replace_all"):
+        raise WorkspaceError(
+            f"old_text occurs {count} times in {relative}; give more context or replace_all"
+        )
+    first = text.index(old)
+    changed = text.replace(old, new) if arguments.get("replace_all") else text.replace(old, new, 1)
+    workspace.write(relative, changed.encode("utf-8"))
+    line = changed.count("\n", 0, first) + 1
+    lines = changed.splitlines()
+    low = max(line - 3, 1)
+    high = min(line + new.count("\n") + 3, len(lines))
+    context = _numbered(lines[low - 1 : high], low)
+    replaced = count if arguments.get("replace_all") else 1
+    return f"replaced {replaced} occurrence(s) in {relative}\n{context}", {
+        "path": relative,
+        "replacements": replaced,
+    }
+
+
+def _handler(workspace: Workspace, sink: ObservationSink, action: str) -> Handler:
+    def handle(context: Any, run: Any, step: Any, profile: Any, /) -> dict[str, Any] | None:
+        arguments = _step_arguments(step)
+        try:
+            if action == "list_files":
+                text, entries = _list(workspace, arguments)
+                return observe(sink, text, entries=entries)
+            if action == "read_file":
+                text, refs = _read(workspace, arguments)
+                return observe(sink, text, **refs)
+            if action == "search_files":
+                text, matches = _search(workspace, arguments)
+                return observe(sink, text, matches=matches)
+            if action == "write_file":
+                text, refs = _write(workspace, arguments)
+            else:
+                text, refs = _edit(workspace, arguments)
+            return observe(sink, text, **refs)
+        except OSError as exc:
+            raise WorkspaceError(f"{action}: {exc.strerror or exc}") from None
+
+    return handle
+
+
+def pack(workspace: Workspace, observations: ObservationSink) -> Pack:
+    """The workspace pack over one :class:`Workspace`, storing what it observed in
+    ``observations``."""
+    return Pack(
+        DESCRIPTORS,
+        {d.name: _handler(workspace, observations, d.name) for d in DESCRIPTORS},
+    )

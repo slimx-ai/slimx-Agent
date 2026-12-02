@@ -203,6 +203,44 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - **`BaseObjectiveHost`** with inert defaults for every optional seam. A host
   `progress_signature` may return `None`; the engine then derives one from the log (the distinct
   settled actions and their outcomes).
+- **Capability packs** (`slimx_agent.capabilities`, core): `workspace` (`list_files`,
+  `read_file`, `search_files` at L0; `write_file`, `edit_file` at L2 claiming the file they
+  change), `command` (`run_command` through a `CommandRunner` port) and `notes` (`record_note`,
+  L0). Workspace paths are confined to the root: a path must be canonical, a read is refused
+  when it resolves outside the root, and a write is refused when any existing component of its
+  path is a symbolic link (even one that stays inside, which could redirect it to a protected
+  directory); the final component is opened without following links. Reads, writes, listings,
+  search results and kept output are bounded. Handlers store what they observed after a
+  best-effort redaction of credentials of well-known shapes. The workspace pack's `write_file`
+  is not the plan-mode built-in of that name: a catalog holds one of them.
+- **`UnisolatedLocalRunner`**: runs commands on this machine, as this user, with no isolation,
+  and refuses to be constructed without `unisolated_host_commands=True`. Each command gets an
+  explicit minimal environment (never the parent's; loader, interpreter, runner and
+  credential-named variables are refused), a working directory inside a temporary copy of the
+  workspace, a wall-clock limit that kills its process group, and capped output (head and
+  tail). Its changes are copied back only with `apply: true`, never when it timed out or created
+  links or special files, and only where `Mandate.write_verdict` allows; changes it made to the
+  workspace directly are reported.
+- **Reference host** (`slimx_agent.reference`, core): `run_objective()` and `RunOutcome`,
+  `reference_mandate()`, `ReferenceHost` (guidance inbox, transcript from stored observations, a
+  deferred-verdict finish check), `StoreSink`, and the stores: `InMemoryRunStore` and
+  `JsonlRunStore`, a JSON-lines journal replayed on open (a last line cut short by a crash is
+  ignored). A state directory keeps the journal, the run's configuration, the strategy's
+  checkpoint (which holds a bounded summary of each action's arguments, never the content it
+  writes), redacted observations, notes and guidance; prompts only when asked
+  (`record_prompts`).
+- **`slimx-agent` command line** (`[project.scripts]`): `slimx-agent run` (workspace, objective,
+  provider and model; `--scope`, `--protect`, budgets; `--unisolated-host-commands` with
+  `--allow-command` or `--check`; `--resume`, `--record-prompts`, `--json`) and
+  `slimx-agent guide`. It prints the mandate summary first and exits 0 completed, 3 resumable,
+  2 for a usage or setup error.
+- **`[slimx]` extra** (`slimx>=1.7.2`): `slimx_agent.adapters.slimx_model.SlimxModel`, a model
+  port over a `slimx` client. It needs only a provider name, a model name and the provider's
+  own credential variable, which `slimx` reads. Actions are offered as tools the library never
+  runs; usage maps "not reported" to `None`; `max_calls` caps the calls and then refuses
+  cleanly. The adapter module imports `slimx` only when used.
+- **Native strategy feedback**: being asked again after a finish tells the model its finish was
+  not accepted yet, and the checkpoint keeps only the bounded summary of a proposal's arguments.
 
 ### Changed
 

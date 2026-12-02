@@ -1,0 +1,350 @@
+"""Run an objective without a host application.
+
+:func:`run_objective` wires the kernel, the native strategy and the capability packs over one
+workspace directory: the workspace and notes packs always, the command pack when a
+:class:`~slimx_agent.capabilities.command.CommandRunner` is given. It drives the run to its next
+stop and returns a :class:`RunOutcome`. With a state directory the run is durable (see
+:mod:`slimx_agent.reference.state` for what is kept) and ``resume=True`` continues it from a
+fresh process; without one everything stays in memory.
+
+:func:`reference_mandate` is the default mandate: writes in scope run without asking (up to L2),
+protected paths ask, commands run only when enabled and allowed, and the budgets bound the run.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+from slimx_agent import contracts, engine
+from slimx_agent.actions import EffectLevel
+from slimx_agent.capabilities import command as command_pack
+from slimx_agent.capabilities import notes as notes_pack
+from slimx_agent.capabilities import workspace as workspace_pack
+from slimx_agent.capabilities.base import ObservationSink, Pack, catalog_of
+from slimx_agent.capabilities.notes import MemoryNotebook, Note, Notebook
+from slimx_agent.capabilities.workspace import Workspace
+from slimx_agent.mandate import Budgets, Mandate, ResourceScope, reason_text
+from slimx_agent.model import ModelPort
+from slimx_agent.native import MemoryCheckpoints, MemoryObservations, NativeDecider
+from slimx_agent.native.decider import StrategySettings
+from slimx_agent.native.ports import CheckpointStore, ObservationReader
+from slimx_agent.native.render import arguments_text
+from slimx_agent.reference.host import ReferenceHost, StoreSink, check_line
+from slimx_agent.reference.state import (
+    FileCheckpoints,
+    FileObservations,
+    GuidanceInbox,
+    JsonlNotebook,
+    RecordingModel,
+    write_atomically,
+)
+from slimx_agent.reference.store import InMemoryRunStore, JsonlRunStore, RunRecord
+from slimx_agent.tools import ToolRegistry
+
+# Paths the default mandate always protects (writes there ask, so a standalone run stops).
+DEFAULT_PROTECTED: Final = ("**/.git",)
+COMMAND_GRANT: Final = "code_write"
+
+
+class _Observations(ObservationSink, ObservationReader, Protocol):
+    """Where handlers store what they observed and the strategy reads it back."""
+
+
+@dataclass(frozen=True)
+class AskedAction:
+    """An action parked for a member's decision."""
+
+    step_id: str
+    type: str
+    reason_code: str
+    reason: str
+    arguments: str
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    """Where a run stopped. ``status``: ``completed``, ``paused`` (``reason_code`` says why),
+    ``awaiting_approval`` (``asked`` lists what waits for a member) or another engine status.
+    ``verified``: a finish check passed on the final workspace. ``summary``: the decider's
+    finish summary."""
+
+    run_id: str
+    status: str
+    reason_code: str = ""
+    reason: str = ""
+    detail: str = ""
+    summary: str = ""
+    verified: bool = False
+    asked: tuple[AskedAction, ...] = ()
+    actions: int = 0
+    decisions: int = 0
+    notes: tuple[Note, ...] = ()
+    state_dir: str | None = None
+
+    @property
+    def resumable(self) -> bool:
+        return self.status in ("paused", "awaiting_approval")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "status": self.status,
+            "reason_code": self.reason_code,
+            "reason": self.reason,
+            "detail": self.detail,
+            "summary": self.summary,
+            "verified": self.verified,
+            "resumable": self.resumable,
+            "asked": [vars(item) for item in self.asked],
+            "actions": self.actions,
+            "decisions": self.decisions,
+            "notes": [vars(note) for note in self.notes],
+            "state_dir": self.state_dir,
+        }
+
+
+def reference_mandate(
+    objective: str,
+    *,
+    scope: Sequence[str] = ("**",),
+    protected: Sequence[str] = DEFAULT_PROTECTED,
+    run_commands: bool = False,
+    allowed_commands: Sequence[str] = (),
+    check: Sequence[str] | None = None,
+    budgets: Budgets | None = None,
+    actor: str = "local-user",
+) -> Mandate:
+    """The mandate a standalone run works under. Commands need ``run_commands`` (which grants
+    ``run_command``) and an allowed prefix (``"*"`` allows any command line); the finish check is
+    always allowed."""
+    if (allowed_commands or check) and not run_commands:
+        raise ValueError("allowed commands and a finish check need run_commands=True")
+    allowed = list(allowed_commands)
+    if check:
+        allowed.append(check_line(check))
+    return Mandate(
+        brief_digest="sha256:" + hashlib.sha256(objective.strip().encode("utf-8")).hexdigest(),
+        actor=actor,
+        auto_level=EffectLevel.L2,
+        grants=frozenset({COMMAND_GRANT} if run_commands else set()),
+        scope=ResourceScope(
+            file_globs=tuple(scope),
+            protected_paths=tuple(protected),
+            allowed_commands=tuple(dict.fromkeys(allowed)),
+        ),
+        budgets=budgets or Budgets(),
+    )
+
+
+def _check_argv(check: Sequence[str] | str | None) -> tuple[str, ...] | None:
+    if check is None:
+        return None
+    argv = tuple(shlex.split(check)) if isinstance(check, str) else tuple(check)
+    if not argv:
+        raise ValueError("the finish check is empty")
+    return argv
+
+
+@dataclass
+class _State:
+    store: InMemoryRunStore
+    observations: _Observations
+    checkpoints: CheckpointStore
+    notebook: Notebook
+    guidance: GuidanceInbox
+    directory: Path | None
+
+
+def _open_state(state_dir: str | os.PathLike[str] | None, root: Path) -> _State:
+    if state_dir is None:
+        return _State(
+            InMemoryRunStore(),
+            MemoryObservations(),
+            MemoryCheckpoints(),
+            MemoryNotebook(),
+            GuidanceInbox(),
+            None,
+        )
+    directory = Path(state_dir).resolve()
+    if directory.is_relative_to(root):
+        raise ValueError("the state directory must be outside the workspace")
+    directory.mkdir(parents=True, exist_ok=True)
+    return _State(
+        JsonlRunStore(directory / "journal.jsonl"),
+        FileObservations(directory / "observations"),
+        FileCheckpoints(directory),
+        JsonlNotebook(directory / "notes.jsonl"),
+        GuidanceInbox(directory / "guidance.jsonl"),
+        directory,
+    )
+
+
+def load_config(state_dir: str | os.PathLike[str]) -> dict[str, Any]:
+    """The stored configuration of the run in ``state_dir`` (objective, mandate, check)."""
+    path = Path(state_dir) / "run.json"
+    if not path.is_file():
+        raise ValueError(f"no run to resume in {state_dir}")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(value, dict):
+        return value
+    raise ValueError(f"{path} is not a run configuration")
+
+
+def run_objective(
+    objective: str,
+    *,
+    workspace: str | os.PathLike[str],
+    model: ModelPort,
+    mandate: Mandate | None = None,
+    runner: command_pack.CommandRunner | None = None,
+    check: Sequence[str] | str | None = None,
+    state_dir: str | os.PathLike[str] | None = None,
+    resume: bool = False,
+    settings: StrategySettings | None = None,
+    record_prompts: bool = False,
+    guidance: GuidanceInbox | None = None,
+) -> RunOutcome:
+    """Drive ``objective`` on ``workspace`` with ``model`` to its next stop.
+
+    ``mandate``: what the run may do (default :func:`reference_mandate`; on resume, the stored
+    one, and a given mandate replaces it as a member's revision). ``runner`` enables
+    ``run_command``; ``check`` (one command, run through the runner) verifies a finish.
+    ``state_dir`` makes the run durable and resumable; ``resume`` continues the run stored there.
+    ``record_prompts`` keeps every model request and reply in the state directory."""
+    objective = objective.strip()
+    if not objective:
+        raise ValueError("an objective is required")
+    root = Workspace(workspace)
+    state = _open_state(state_dir, root.root)
+    if state.directory is None and (resume or record_prompts):
+        raise ValueError("resuming and recording prompts need a state directory")
+    existing = state.store.runs()
+    stored: dict[str, Any] = {}
+    if resume:
+        assert state.directory is not None
+        stored = load_config(state.directory)
+        if not existing:
+            raise ValueError(f"no run to resume in {state.directory}")
+        if stored.get("objective") != objective:
+            raise ValueError("the objective differs from the run being resumed")
+        if check is None and stored.get("check"):
+            check = list(stored["check"])
+    elif existing:
+        raise ValueError(
+            f"a run already exists in {state.directory} (status {existing[0].status}); "
+            "resume it or use another state directory"
+        )
+    check_argv = _check_argv(check)
+    if check_argv is not None and runner is None:
+        raise ValueError("the finish check runs as a command: it needs a command runner")
+    if resume:
+        run = existing[0]
+        mandate = mandate or Mandate.from_wire(stored.get("mandate"))
+    else:
+        mandate = mandate or reference_mandate(
+            objective, run_commands=runner is not None, check=check_argv
+        )
+        run = state.store.create_run()
+    if state.directory is not None:
+        write_atomically(
+            state.directory / "run.json",
+            json.dumps(
+                {
+                    "run_id": run.id,
+                    "objective": objective,
+                    "mandate": mandate.to_wire(),
+                    "check": list(check_argv) if check_argv else None,
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+        )
+    run = state.store.update_run(
+        run, allowed_tools_json=sorted(mandate.grants), approval_policy="auto_complete"
+    )
+    effective = mandate
+
+    def mandate_for(current: RunRecord) -> Mandate:
+        return effective.effective(current.approval_policy)
+
+    packs: list[Pack] = [
+        workspace_pack.pack(root, state.observations),
+        notes_pack.pack(state.notebook),
+    ]
+    if runner is not None:
+        packs.append(command_pack.pack(root, runner, mandate_for, state.observations))
+    registry: ToolRegistry[Any, RunRecord, Any, Any] = ToolRegistry()
+    for item in packs:
+        item.register(registry)
+    catalog = catalog_of(contracts.GRANTABLE_TOOLS, *packs)
+    port: ModelPort = model
+    if record_prompts:
+        assert state.directory is not None
+        port = RecordingModel(model, state.directory / "prompts.jsonl")
+    decider = NativeDecider(
+        objective=objective,
+        model=port,
+        catalog=catalog,
+        sink=StoreSink(state.store),
+        checkpoints=state.checkpoints,
+        observations=state.observations,
+        settings=settings,
+    )
+    host = ReferenceHost(
+        state.store,
+        mandate,
+        state.observations,
+        workspace=root,
+        check=check_argv,
+        guidance=guidance or state.guidance,
+    )
+    final = engine.execute_run(
+        state.store, registry, run, profile=None, decider=decider, host=host, catalog=catalog
+    )
+    return _outcome(state, final, host)
+
+
+def _outcome(state: _State, run: RunRecord, host: ReferenceHost) -> RunOutcome:
+    events = state.store.events(run.id)
+    pause: dict[str, Any] = {}
+    asked_codes: dict[str, str] = {}
+    for event in events:
+        payload = event.get("payload_json") or {}
+        if event["type"] == contracts.RUN_PAUSED:
+            pause = payload
+        elif event["type"] == contracts.MANDATE_ASKED and event.get("agent_step_id"):
+            asked_codes[str(event["agent_step_id"])] = str(payload.get("reason_code", ""))
+    steps = state.store.get_steps(run.id)
+    asked = tuple(
+        AskedAction(
+            step.id,
+            step.type,
+            asked_codes.get(step.id, ""),
+            reason_text(asked_codes.get(step.id, "")),
+            arguments_text(step.arguments),
+        )
+        for step in steps
+        if step.status == "awaiting_approval"
+    )
+    paused = run.status == "paused"
+    return RunOutcome(
+        run_id=run.id,
+        status=run.status,
+        reason_code=str(pause.get("reason_code", "")) if paused else "",
+        reason=str(pause.get("reason", "")) if paused else "",
+        detail=str(pause.get("detail", "")) if paused else "",
+        summary=host.summary if run.status == "completed" else "",
+        verified=host.verified and run.status == "completed",
+        asked=asked,
+        actions=sum(step.status in ("completed", "failed") for step in steps),
+        decisions=sum(event["type"] == contracts.DECISION_MADE for event in events),
+        notes=tuple(state.notebook.notes()),
+        state_dir=str(state.directory) if state.directory is not None else None,
+    )

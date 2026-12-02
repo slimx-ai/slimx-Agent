@@ -121,6 +121,9 @@ class _State:
     guidance: list[str] = field(default_factory=list)
     failures: dict[str, int] = field(default_factory=dict)
     counter: int = 1
+    # The finish summary of the last decision, when it was a finish: being asked again means the
+    # host has not accepted it (yet).
+    finishing: str = ""
 
     @classmethod
     def restore(cls, saved: Mapping[str, Any] | None, mode: str) -> _State:
@@ -136,6 +139,7 @@ class _State:
             guidance=list(saved.get("guidance", [])),
             failures=dict(saved.get("failures", {})),
             counter=int(saved.get("counter", 1)),
+            finishing=str(saved.get("finishing", "")),
         )
         # A capability downgrade persists; an unknown or stronger saved mode does not.
         if restored.mode not in MODES or MODES.index(restored.mode) < MODES.index(mode):
@@ -154,6 +158,7 @@ class _State:
             "guidance": self.guidance[-10:],
             "failures": self.failures,
             "counter": self.counter,
+            "finishing": self.finishing,
         }
 
 
@@ -274,13 +279,16 @@ class NativeDecider[RunT, StepT]:
                 ]
                 continue
             terminal = [call for call in calls if call.name in (FINISH_ACTION, ASK_MEMBER)]
+            state.finishing = ""
             if terminal:
                 call = terminal[0]
                 if call.name == FINISH_ACTION:
+                    summary = clip(str(call.arguments["summary"]), 2_000)
+                    state.finishing = summary or "finish"
                     return Decision(
                         FINISH,
                         decision_id,
-                        reason=clip(str(call.arguments["summary"]), 2_000),
+                        reason=summary,
                         rationale=clip(rationale, MAX_RATIONALE_CHARS),
                     )
                 return Decision(
@@ -305,9 +313,11 @@ class NativeDecider[RunT, StepT]:
                     f"the proposal sink returned {len(steps)} steps for {len(proposals)} proposals"
                 )
             for step, proposal in zip(steps, proposals, strict=True):
+                # Only the bounded summary the log shows is kept: a checkpoint never holds the
+                # content an action writes.
                 state.proposed[str(getattr(step, "id", ""))] = {
                     "name": proposal.type,
-                    "arguments": dict(proposal.arguments),
+                    "arguments": arguments_text(proposal.arguments),
                 }
             return Decision(ACT, decision_id, steps, rationale=clip(rationale, MAX_RATIONALE_CHARS))
         raise DecisionFailed(f"no decision within {self._settings.max_model_turns} model turns")
@@ -544,6 +554,12 @@ class NativeDecider[RunT, StepT]:
                 f"Nothing changed over the last {context.unchanged_signatures} decision(s): "
                 "re-diagnose before repeating an approach."
             )
+        if state.finishing:
+            user.append(
+                "Your last finish was not accepted: the host verifies a finish (for example by "
+                "running a check, whose result appears above as an observation). Act on what "
+                "it shows, or finish again when it passed."
+            )
         user.append("Decide the next step.")
         return [
             ModelMessage(ROLE_SYSTEM, "\n\n".join(system)),
@@ -629,7 +645,7 @@ def _json(value: Mapping[str, Any]) -> str:
 
 def _log_line(entry: Mapping[str, Any]) -> str:
     arguments = entry.get("arguments")
-    shown = arguments_text(arguments) if isinstance(arguments, Mapping) else ""
+    shown = clip(arguments, 160) if isinstance(arguments, str) else ""
     line = f"#{entry.get('n')} {entry.get('name')}({shown}) -> {entry.get('status')}"
     if entry.get("reason_code"):
         line += f" [{entry['reason_code']}]"

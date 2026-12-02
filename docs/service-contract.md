@@ -395,6 +395,15 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   `update_notes`, `read_observation` and `describe_action` itself (L0, never dispatched), keeps a
   rolling progress log and working notes in its checkpoint, and refers to oversized observations
   by reference instead of inlining them.
+- **Capability packs** (`slimx_agent.capabilities`) are descriptors plus handlers a host can
+  register: `workspace` (list, read, search, write, edit; every path confined to one directory,
+  no write through a symbolic link), `command` (`run_command` through a `CommandRunner` port; the
+  descriptor is the contract's own) and `notes` (`record_note`). A handler stores what it
+  observed, redacted, and names it under the `observation` output reference.
+- **The reference host** (`slimx_agent.reference`: `run_objective`, the `slimx-agent` command
+  line) runs an objective on one directory without a host application. Its finish check is a
+  deferred verdict: it queues the check command as an ordinary `run_command` action and decides
+  the next finish on an unchanged workspace from that action's exit code.
 
 ## Command execution
 
@@ -407,6 +416,15 @@ keeps no environment denylist. The former `/internal/run-check` endpoint ran com
 mutable directory on a shared workspace mount, beside the service's token, and could never bind
 a result to an exact snapshot; it was retired in 0.22.0. Starting the service while `SLIMX_AGENT_ENABLE_RUN_CHECK` is
 set to any value now fails with that explanation. Remove the variable and the workspace mount.
+
+`slimx_agent.capabilities.command.UnisolatedLocalRunner` is **not** an isolated runner and no
+host may attest it as one. It exists for a person running an objective on their own machine:
+it refuses to be constructed without `unisolated_host_commands=True` (the command line's
+`--unisolated-host-commands`), and its commands run as that user with no isolation. What it does
+bound: an explicit minimal environment that refuses credential and loader variables, a working
+directory inside a temporary copy of the workspace, a wall-clock limit that kills the process
+group, capped output, and a file delta copied back only with `apply` and only where
+`Mandate.write_verdict` allows.
 
 ## Streaming
 
