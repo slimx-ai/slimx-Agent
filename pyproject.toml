@@ -89,9 +89,10 @@ warn_unreachable = true
 files = ["slimx_agent", "scripts", "examples"]
 
 # Each official SDK is installed only in its adapter job, where mypy checks its real types.
-# Elsewhere optional SDK names are unknown, not errors.
+# Elsewhere optional SDK names are unknown, not errors. codex_cli_bin is the SDK's untyped
+# optional runtime locator; this narrow override also handles its absence in other jobs.
 [[tool.mypy.overrides]]
-module = ["claude_agent_sdk", "claude_agent_sdk.*", "openai_codex", "openai_codex.*"]
+module = ["claude_agent_sdk", "claude_agent_sdk.*", "openai_codex", "openai_codex.*", "codex_cli_bin"]
 ignore_missing_imports = true
 
 [tool.coverage.run]

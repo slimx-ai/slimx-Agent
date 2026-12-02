@@ -68,7 +68,8 @@ ClientFactory = Callable[[CodexConfig, Callable[[str, Any], Any]], SdkClient]
 
 
 def _client(config: CodexConfig, handler: Callable[[str, Any], Any]) -> SdkClient:
-    return CodexClient(config, approval_handler=handler)
+    client: SdkClient = CodexClient(config, approval_handler=handler)
+    return client
 
 
 def _wire(value: Any) -> dict[str, Any]:
@@ -176,7 +177,7 @@ def _launcher(directory: Path, environment: Mapping[str, str]) -> Path:
     No values are written to disk. The script starts only the SDK-bundled harness, not a
     model-chosen command. It is intentionally POSIX-only like the descriptor-based runner.
     """
-    from codex_cli_bin import bundled_codex_path  # type: ignore[import-untyped]
+    from codex_cli_bin import bundled_codex_path
 
     names = sorted(environment)
     if any(_SAFE_NAME.fullmatch(name) is None for name in names):
