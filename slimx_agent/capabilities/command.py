@@ -140,7 +140,9 @@ class CommandRequest:
 class CommandResult:
     """What one command did. ``changed``/``deleted``: the files it created, changed or removed
     in its working copy; ``applied``: whether those changes were kept in the workspace, and
-    ``not_applied`` why not. ``direct_changes``: workspace files that changed while the command
+    ``not_applied`` why not. A partial apply lists only the kept paths with ``applied=True``,
+    names the failure and remaining paths in ``not_applied``, and sets ``changes_listed=False``.
+    ``direct_changes``: workspace files that changed while the command
     ran without going through its copy (a command on an unisolated runner can do that)."""
 
     exit_code: int | None
@@ -253,6 +255,8 @@ def describe(request: CommandRequest, result: CommandResult) -> str:
     if result.changed or result.deleted:
         if result.applied:
             state = "kept in the workspace"
+            if result.not_applied:
+                state += f" in part; {result.not_applied}"
         elif not request.apply:
             state = "discarded (run with apply: true to keep changes)"
         else:

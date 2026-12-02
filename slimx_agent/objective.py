@@ -394,7 +394,11 @@ class ObjectiveHost[RunT, StepT](Protocol):
     before anything is written.
 
     ``progress_signature`` may answer ``None``: the engine then derives one from the run's own
-    log (the distinct actions that settled, with their outcomes). Two optional seams:
+    log (the distinct actions that settled, with their outcomes). Optional seams:
+    ``world_fingerprint(run) -> str | None`` lets an in-process host invalidate stale stall
+    state when its world changes outside an action. It is sampled before a decision, after
+    the decider returns, and after settled actions; action-caused changes alone do not reset
+    progress. Missing or unavailable fingerprints keep the existing outcome-based rule.
     ``available_actions(run) -> Mapping[str, str | None]`` withholds actions from the decider
     (name to reason; ``None`` or an absent name means available), and
     ``observation_text(run, step) -> str | None`` is the transcript source: the host's bounded,

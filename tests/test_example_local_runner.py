@@ -262,10 +262,9 @@ def test_a_failure_while_keeping_changes_is_reported_not_hidden(ws, monkeypatch)
         _python("open('a.txt', 'w').write('a'); open('b.txt', 'w').write('b')", apply=True),
         writes_allowed=_allow_all,
     )
-    assert not result.applied
-    assert "stopped after 1 of 2 files: disk full" in result.not_applied
-    # One file was kept before keeping stopped: the report cannot list what the workspace
-    # holds now, and says so.
+    assert result.applied and result.changed == ("a.txt",)
+    assert "stopped after 1 of 2 files at b.txt: disk full" in result.not_applied
+    # The successful write is known; the failed operation may be incomplete.
     assert not result.changes_listed
 
 

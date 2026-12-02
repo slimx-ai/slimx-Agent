@@ -276,6 +276,14 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
     def mandate(self, run: RunRecord, /) -> Mandate:
         return self._mandate
 
+    def world_fingerprint(self, run: RunRecord, /) -> str | None:
+        """Fresh bounded evidence for the engine's repeat check, independent of its progress
+        signature. Past the bound, only the existing outcome-based stall rule applies."""
+        try:
+            return workspace_fingerprint(self._workspace)
+        except WorkspaceTooLarge:
+            return None
+
     def observe(self, run: RunRecord, step: StepRecord, observation: Observation, /) -> None:
         """A step that failed because the host's runner broke its contract (a change the mandate
         refuses, kept or made in the workspace, or changes kept without ``apply``) pauses the run
@@ -360,6 +368,20 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
             for step in self._store.get_steps(run.id)
             if step.origin == ORIGIN_CHECK and step.status in _SETTLED
         ]
+        last = checks[-1] if checks else None
+        if (
+            last is not None
+            and last.status != "completed"
+            and last.decision_id == decision.decision_id
+            and last.meta.get("workspace") == digest
+        ):
+            # Settle this finish without re-queuing the same refusal forever. It supplies no
+            # executed check result for a later finish and spends none of the execution cap.
+            return FinishVerdict(
+                False,
+                f"the finish check did not return a result ({last.status}); resolve the refusal before finishing",
+            )
+        checks = [step for step in checks if step.status == "completed"]
         last = checks[-1] if checks else None
         exit_code = (last.output_refs or {}).get("exit_code") if last is not None else None
         on_this_content = last is not None and last.meta.get("workspace") == digest

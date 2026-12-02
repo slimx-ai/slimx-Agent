@@ -675,6 +675,9 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.drive_decisions = 0
         self.drive_actions = 0
         self.last_signature: str | None = None
+        # Optional host evidence of changes outside actions, separate from progress: a
+        # command's own metadata-only changes must not keep a stalled run alive.
+        self.world: str | None = None
         self.unchanged = 0
         self.rejected_finishes = 0
         self.deferred_finishes = 0
@@ -736,6 +739,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             if not isinstance(payload, dict):
                 continue
             kind = event.get("type")
+            if (
+                kind in (contracts.DECISION_MADE, contracts.RUN_PAUSED)
+                and "world_fingerprint" in payload
+            ):
+                world = payload["world_fingerprint"]
+                self.world = world if isinstance(world, str) else None
             step_id = event.get("agent_step_id")
             if kind == contracts.DECISION_MADE:
                 self._restore_decision(payload, status)
@@ -788,6 +797,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.epoch += 1
 
     def _restore_decision(self, payload: dict[str, Any], status: dict[str, str]) -> None:
+        if payload.get("world_changed") is True:
+            self._reset_stall()
         verdict = payload.get("verdict")
         self.finish_verdict = verdict if isinstance(verdict, str) else ""
         if payload.get("reverified") is True:
@@ -904,6 +915,40 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 "progress", TypeError("progress_signature must return ProgressSignature or None")
             )
         return reported.digest()
+
+    def _world(self, run: RunT) -> str | None:
+        """Optional, host-computed world evidence. No seam or no fingerprint keeps the
+        existing outcome-based stall behavior; a bad seam is a host error."""
+        probe = getattr(self.host, "world_fingerprint", None)
+        if probe is None:
+            return None
+
+        def call() -> str | None:
+            value = probe(run)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise TypeError("world_fingerprint must return a nonempty str or None")
+            return value
+
+        return self._call("world_fingerprint", call)
+
+    def _reset_stall(self) -> None:
+        self.last_signature = None
+        self.unchanged = 0
+        self.reflected = False
+        self.reflect_next = ""
+        self.ran.clear()
+        self.ran_digests.clear()
+
+    def _refresh_world(self, run: RunT) -> bool:
+        current = self._world(run)
+        changed = self.world is not None and current is not None and current != self.world
+        self.world = current
+        if changed:
+            self._reset_stall()
+        return changed
+
+    def _world_payload(self) -> dict[str, object]:
+        return {"world_fingerprint": self.world} if hasattr(self.host, "world_fingerprint") else {}
 
     def _derived_signature(self, run: RunT, steps: Sequence[StepT]) -> str:
         """The set of distinct settled actions: type, arguments, outcome, output references
@@ -1188,6 +1233,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             # its verdict on the same finish now, without asking the decider to finish again.
             return self._reverify(run, *self.pending_finish)
         self.pending_finish = None
+        world_changed = self._refresh_world(run)
         # A reflection turn owed (the decider proposed again what already ran, and it was not
         # run) comes first; it is the stall's one reflection.
         reflection, self.reflect_next = self.reflect_next, ""
@@ -1284,6 +1330,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 "The decision carried actions the host did not persist as new pending steps.",
             )
         self.superseded = []
+        # The workspace can also change while the decider is waiting for its model. Check
+        # again before closing any newly proposed action as a repeat of an earlier world.
+        if self._refresh_world(run):
+            world_changed = True
+            unchanged, reflection = 0, ""
         digests = [action_digest(a.type, policies.step_arguments(a)) for a in decision.actions]
         keys = {f"{signature}|{digest}" for digest in digests}
         repeated = not guidance and bool(keys) and keys <= self.ran
@@ -1303,7 +1354,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             "unchanged": unchanged,
             "independent": decision.independent,
             "guidance_applied": bool(guidance),
+            **self._world_payload(),
         }
+        if world_changed:
+            payload["world_changed"] = True
         if reflection:
             payload["reflection"] = reflection
         if decision.kind == ACT and repeated:
@@ -1547,6 +1601,9 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 ran.id, ran.type, ran.status, refs if isinstance(refs, dict) else None
             )
             self._call("observe", lambda: self.host.observe(run, ran, observation))
+            # Changes during an action are its outcome, not external progress. Remember the
+            # resulting world without resetting the outcome-based stall counters.
+            self.world = self._world(run)
         return _Control.CONTINUE
 
     def _unknown_outcome(
@@ -1731,7 +1788,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.store.append_event(
             run.id,
             contracts.RUN_PAUSED,
-            payload={"reason": reason, "reason_code": reason_code, **(extra or {})},
+            payload={
+                "reason": reason,
+                "reason_code": reason_code,
+                **(extra or {}),
+                **self._world_payload(),
+            },
         )
         return _Control.STOP
 

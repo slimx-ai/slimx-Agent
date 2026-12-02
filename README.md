@@ -162,8 +162,9 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   and undone; it does not protect the state directory from a process running as you, which can
   append to the journal too (see the known limits).
   An action's result counts as shown to the model only once a request carrying it got a reply:
-  a result the drive stopped before showing (a budget, an interrupt, a refusal) is shown with
-  the first request after the resume, as a new observation.
+  a result omitted by a stopped drive or a tight context stays owed until a request carries
+  it, under the same budget rules as a new observation; an entry that cannot fit even alone
+  in its available section is named and released.
   `slimx-agent guide --workspace ./demo "text"` posts guidance that the run takes at its next
   action boundary.
 - **Budgets count over the whole run**, across resumes: actions, decisions, model calls
@@ -202,10 +203,15 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
 - **The working set.** Files the agent read stay in its context while the run's records show
   them unchanged. It follows what a command reports, not what its runner attests: the files a
   complete report names (changes it kept, changes it saw made directly) are dropped, a report
-  that is not complete (the runner says it could not list them all, or a list is cut) drops
-  them all, and a complete report that names no change keeps them all. The example runner
+  that is not complete drops the named paths and keeps only other files the host still shows
+  unchanged (without a view, it drops them all), and a complete report naming no change keeps
+  them all. The example runner
   reports its changes that way, and says its report is not complete when its bounded snapshot
-  cannot cover the workspace. Any other action that may change the workspace (anything not
+  cannot cover the workspace or applying changes fails. A partial apply lists the paths kept
+  before failure, names those not kept, and retains the known paths in the run's evidence.
+  The snapshot includes the root as `.`, counting it against the entry bound; a root change
+  is refused by the mandate's canonical file-path rule. Any other action that may change the
+  workspace (anything not
   fixed at level 0) keeps only the files whose content the host still shows unchanged. At every
   decision the reference host shows the strategy the workspace's fingerprint and a digest of
   each file: at the start of a drive, and whenever the fingerprint moved with no change the run
@@ -245,16 +251,19 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   stand for content. The host's fingerprint is not part of an action's outcome, so a command
   that only moves a modification time on every run still stalls on its repeated outcome. It
   is bounded at 20,000 entries and 128 MiB of content (about 0.7 s per fingerprint at the
-  bound; it is taken before and after each command and once per decision): past the bound,
+  bound; command and strategy probes are supplemented by engine probes before decisions,
+  after model replies and after settled actions): past the bound,
   recognition and the view are off for the run, and the stall rule compares outcomes alone.
   The host's finish check runs whenever a finish needs it: when no check has run on the
   workspace as it is, and again for a later finish after a check that did not pass (what it
-  checks may lie outside the workspace), at most three times in a row on the same content,
+  checks may lie outside the workspace), at most three executed checks in a row on the same content,
   after which a finish on that content is rejected on the last result without running it; a
   check that passed on the workspace as it is verifies a later finish without running again.
+  Skipped checks and refusals without a result neither spend the cap nor supply a reusable verdict.
   Its "unchanged workspace" test uses the same fingerprint, without the bound. A reply may batch
   up to eight reads beside its four other actions, and reads asked beside other actions are
-  answered in the next request.
+  answered in the next request that has room, with only delivered or explicitly released entries
+  cleared.
 - **Requests that fit the model.** Every request the native strategy sends is assembled
   against one budget (the model's context less its output reserve), counting its system and
   user text and, with native action calls, its tool schemas, at three characters per token
@@ -281,15 +290,17 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   budgets bound it.
   Before such a pause the agent gets one reflection turn: its request (purpose `reflect`) says
   what stalled and asks it to finish if the objective is met, take a different action, or ask a
-  member. A decision whose actions all already ran under the same progress signature (the
-  engine's own record that nothing has changed since) is not run: its actions are skipped
+  member. A decision whose actions all already ran under the same progress signature is not run
+  unless fresh host fingerprints show an outside change: its actions are skipped
   (`repeated_action`), before the reflection and at the pause alike, so a resume never runs
   them. If nothing changes in the reflection turn, the run pauses. It is one turn per stall,
   counted as a decision and a model call, so a stall costs at most one more call than without
-  it; a reflection owed when a drive stopped is given on resume.
+  it; a reflection owed when a drive stopped is given on resume unless fresh host evidence
+  resets the stall.
   A resume of a stalled run gets no new allowance: a stall of writes, edits or commands that
   had its reflection pauses again at once (`no_progress`, with no model call) unless a member
-  gave guidance; a drive is a new epoch for reads only (files may have changed between drives),
+  gave guidance or the host detected an outside workspace change; a drive is a new epoch for
+  reads only (files may have changed between drives),
   so a read stall gets one new reflection per resume, as a new stall ended within a few
   decisions. The run's budgets (actions, decisions, model calls) count across resumes.
 - **Names and bytes.** A file name that is not valid UTF-8 is listed escaped and marked, and
@@ -353,7 +364,9 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
     directories or of an unreadable file, the contents of unreadable directories, changes finer
     than the filesystem's timestamp resolution, or anything outside the workspace.
   - The fingerprint is bounded at 20,000 entries or 128 MiB of content: past it, repeat
-    recognition and the strategy's view of the workspace are off for the run. A fingerprint
+    recognition and the strategy's view are off for the run, and the engine cannot detect outside
+    edits while its fingerprint is unavailable; the existing outcome-based stall rule applies. A
+    fingerprint
     near the bound took about 0.7 s. The finish check's digest (`workspace_digest`) has no bound
     and reads each file whole.
   - With a runner that runs commands in the workspace itself, a finish check that rewrites a
@@ -364,7 +377,7 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   - Untrusted file names and command lines in the standing evidence are JSON strings: quoted,
     but still readable, with characters outside ASCII as `\u` escapes.
   - A reflection turn that only repeats earlier actions pauses the run at once, even when the
-    repeat is a revert.
+    repeat is a revert, unless fresh host evidence shows an outside change.
   - `command.pack(..., bounded=False)` is for a library host only (the reference host always
     waits bounded): there is no wall bound, so a runner that never returns hangs the drive, and
     an interrupt leaves the step in progress.
@@ -395,7 +408,9 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
 - **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
   arguments, so a `write_file` step holds the content it writes) and the engine's events (the
   run's whole configuration among them, at its creation, every resume and every revision); the
-  strategy's checkpoint keeps its notes and a one-line log per action; `observations/` keeps
+  strategy's checkpoint keeps its notes, a one-line log per action, owed reads and observation
+  references (plus a bounded unshown excerpt when no readable store reference exists);
+  `observations/` keeps
   the redacted, size-capped text each action observed so a resumed run can read it again;
   `usage.json` the metered model usage. No model prompt or reply is stored unless
   `--record-prompts` is given. Because it holds what the run read and wrote, the directories it

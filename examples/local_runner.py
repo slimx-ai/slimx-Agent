@@ -129,7 +129,7 @@ UNREADABLE: Final = "unreadable"
 
 
 def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry]:
-    """Every entry under ``root`` (relative path → kind, kept content, metadata), links not
+    """Every entry including ``root`` as ``.`` (relative path → kind, kept content, metadata), links not
     followed: files, links, directories (empty ones included) and anything else. An entry that
     cannot be read is kept as ``unreadable`` (a comparison involving it is not complete). Every
     entry counts against ``max_files``, not only regular files: past it, or past ``max_bytes``
@@ -140,6 +140,16 @@ def _snapshot(root: Path, *, max_files: int, max_bytes: int) -> dict[str, _Entry
         f"the workspace is too large to copy for a command (more than {max_files} entries or "
         f"{max_bytes} bytes)"
     )
+    if max_files < 1:
+        raise too_large
+    try:
+        found = root.lstat()
+        if not stat.S_ISDIR(found.st_mode):
+            # A replaced root is not a workspace directory we can compare or walk safely.
+            return {".": (UNREADABLE, "", "")}
+        entries["."] = ("dir", "", f"{stat.S_IMODE(found.st_mode):o}")
+    except OSError:
+        entries["."] = (UNREADABLE, "", "")
 
     def unreadable(error: OSError) -> None:
         if error.filename:
@@ -359,7 +369,7 @@ class UnisolatedLocalRunner:
             if request.apply and after is None:
                 why = "the command's changes could not all be listed, so none was kept"
             elif request.apply and (changed or deleted):
-                why, partial = self._apply(
+                why, kept_changed, kept_deleted, incomplete = self._apply(
                     workspace,
                     copy,
                     after or {},
@@ -368,10 +378,12 @@ class UnisolatedLocalRunner:
                     timed_out or overflow,
                     writes_allowed,
                 )
-                applied = not why
-                # Some files were written before keeping stopped: what the workspace holds
-                # now is not what this report lists.
-                listed = listed and not partial
+                applied = not why or bool(kept_changed or kept_deleted)
+                if why and applied:
+                    # The listed changes were kept; the reason names the rest. Applying is
+                    # not transactional, and the failed operation may itself be incomplete.
+                    changed, deleted = kept_changed, kept_deleted
+                listed = listed and not incomplete
             return CommandResult(
                 exit_code,
                 timed_out,
@@ -452,23 +464,30 @@ class UnisolatedLocalRunner:
         deleted: Sequence[str],
         timed_out: bool,
         writes_allowed: Callable[[Sequence[str]], str | None],
-    ) -> tuple[str, bool]:
-        """Keep the command's changes when allowed: why not ("" when kept), and whether some
-        were kept before keeping stopped."""
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...], bool]:
+        """Why keeping stopped (empty on success), and the writes and removals that returned
+        successfully, plus whether an apply failed and left an incomplete report. A failure
+        does not roll back earlier changes."""
         if timed_out:
             return (
-                "the command was stopped (it timed out or its output passed the cap), so its "
-                "changes were discarded"
-            ), False
+                (
+                    "the command was stopped (it timed out or its output passed the cap), so its "
+                    "changes were discarded"
+                ),
+                (),
+                (),
+                False,
+            )
         special = [p for p in changed if after[p][0] != "file"]
         if special:
             special_list = ", ".join(special[:5])
-            return f"the command created links or special files ({special_list})", False
+            return f"the command created links or special files ({special_list})", (), (), False
         for relative in [*changed, *deleted]:
             reason = writes_allowed([relative])
             if reason is not None:
-                return f"{relative}: {reason_text(reason)} ({reason})", False
-        done = 0
+                return f"{relative}: {reason_text(reason)} ({reason})", (), (), False
+        kept_changed: list[str] = []
+        kept_deleted: list[str] = []
         try:
             for relative in changed:
                 # Written as a new file renamed into place (never rewritten in place), so a
@@ -480,14 +499,24 @@ class UnisolatedLocalRunner:
                     limit=MAX_APPLIED_FILE_BYTES,
                     mode=source.stat().st_mode & 0o777,
                 )
-                done += 1
+                kept_changed.append(relative)
             for relative in deleted:
                 workspace.delete(relative)
-                done += 1
+                kept_deleted.append(relative)
         except (OSError, StepExecutionError) as exc:
             total = len(changed) + len(deleted)
-            return f"keeping the changes stopped after {done} of {total} files: {exc}", done > 0
-        return "", False
+            done = len(kept_changed) + len(kept_deleted)
+            remaining = [*changed[len(kept_changed) :], *deleted[len(kept_deleted) :]]
+            return (
+                (
+                    f"keeping the changes stopped after {done} of {total} files at {relative}: "
+                    f"{exc}; not kept: {', '.join(remaining)}"
+                ),
+                tuple(kept_changed),
+                tuple(kept_deleted),
+                True,
+            )
+        return "", tuple(kept_changed), tuple(kept_deleted), False
 
 
 def make_runner(workspace_root: Path) -> UnisolatedLocalRunner:
