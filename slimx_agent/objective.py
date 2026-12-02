@@ -251,10 +251,16 @@ OBSERVATION_REF: Final = "observation"
 # world it knows has not changed since (a command on an unchanged workspace): the action ran
 # again, and the engine leaves it out of the progress signature, so it counts as no progress
 # whatever it reported. Beside it, the earlier action's exit code and whether the output was
-# ``identical`` or ``different`` (facts the handler computed, for the decider).
+# ``identical``, ``different`` or ``unknown`` (only part of either was captured): facts the
+# handler computed, for the decider.
 REPEAT_OF_REF: Final = "repeat_of"
 REPEAT_EXIT_REF: Final = "repeat_exit_code"
 REPEAT_OUTPUT_REF: Final = "repeat_output"
+# The output-reference key under which a host gives its own fingerprint of the world after an
+# action (the reference host's workspace fingerprint after a command). It tells a decider which
+# content a result belongs to; the derived progress signature leaves it out, so a fingerprint
+# that moves while the action reports the same outcome is not progress by itself.
+WORKSPACE_REF: Final = "workspace"
 # The reason code of an action the engine did not run because the decider proposed it again
 # with nothing changed since it ran (the decider is asked to reflect instead: see
 # ``DecisionContext.reflection``).

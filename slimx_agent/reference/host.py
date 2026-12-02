@@ -5,9 +5,10 @@ transcript (each settled action's stored observation text) and the **finish chec
 check command configured, a finish is verified by running exactly that command on the
 workspace as it is: the host queues its own ``finish_check`` action (so the mandate judges it and
 the decider sees its output; the check is not an allowed command prefix, so nothing can be
-appended to it) and defers the verdict; the next finish on an unchanged workspace is accepted
-when the check passed and rejected when it failed. Without a check, a finish is accepted on the
-decider's word, and the outcome says so.
+appended to it) and defers the verdict, which is then that check's result. A check that passed
+on the workspace as it is verifies a later finish without running again; after a check that did
+not pass, every later finish runs it again (what it checks may lie outside the workspace).
+Without a check, a finish is accepted on the decider's word, and the outcome says so.
 
 :class:`StoreSink` is the proposal sink: proposals become new pending steps, in order.
 """
@@ -171,8 +172,8 @@ def finish_check_pack(
     """The host's own ``finish_check`` action: the runner runs exactly the configured command
     (no arguments, so nothing can be appended to it) and keeps no file change. Only the host
     proposes it; the decider is told it is not available. The wait for the runner is bounded
-    and its report checked as for ``run_command``. The check always runs; with ``repeats`` its
-    run is recorded under the run's mandate (``mandate_for``), so a run of the same command
+    and its report checked as for ``run_command``. When the host queues it, it runs; with
+    ``repeats`` its run is recorded under the run's mandate (``mandate_for``), so a run of the same command
     line on the same workspace under the same mandate is recognised as a repeat of it
     (:class:`~slimx_agent.capabilities.command.CommandRepeats`)."""
     argv = tuple(check)
@@ -355,7 +356,16 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
             if step.origin == ORIGIN_CHECK and step.status in _SETTLED
         ]
         last = checks[-1] if checks else None
-        if last is None or last.meta.get("workspace") != digest:
+        exit_code = (last.output_refs or {}).get("exit_code") if last is not None else None
+        on_this_content = last is not None and last.meta.get("workspace") == digest
+        passed = on_this_content and last is not None and last.status == "completed"
+        passed = passed and exit_code == 0
+        # A check that passed on the content as it is verifies any later finish. A check that
+        # did not pass is the verdict only for the finish it was queued for: a later finish
+        # runs it again, since what it checks may lie outside the workspace (rejected finishes
+        # are bounded, so this cannot loop).
+        own = on_this_content and last is not None and last.decision_id == decision.decision_id
+        if not (passed or own):
             self._store.add_step(
                 run.id,
                 FINISH_CHECK,
@@ -368,10 +378,10 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
             return FinishVerdict(
                 False, "verification queued: the finish check runs first", deferred=True
             )
-        exit_code = (last.output_refs or {}).get("exit_code")
-        if last.status == "completed" and exit_code == 0:
+        if passed:
             self.verified = True
             return FinishVerdict(True, f"the finish check passed: {check_line(self._check)}")
+        assert last is not None
         return FinishVerdict(
             False,
             f"the finish check failed on this workspace ({check_line(self._check)}: "

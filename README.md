@@ -161,6 +161,9 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   recorded only the digest, is refused instead. That makes an edit of `run.json` alone evident
   and undone; it does not protect the state directory from a process running as you, which can
   append to the journal too (see the known limits).
+  An action's result counts as shown to the model only once a request carrying it got a reply:
+  a result the drive stopped before showing (a budget, an interrupt, a refusal) is shown with
+  the first request after the resume, as a new observation.
   `slimx-agent guide --workspace ./demo "text"` posts guidance that the run takes at its next
   action boundary.
 - **Budgets count over the whole run**, across resumes: actions, decisions, model calls
@@ -218,27 +221,36 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   command line as a JSON string, and no command output (the output is in the fenced
   observations); the sentence that the check passed comes only from the host's own check line
   and result. The workspace has changed since a result after any change the run knows of, and
-  when the host's fingerprint moved with no change the run knows of. Every allowed command
-  runs: nothing is ever answered from an earlier result. A command identical to one that
-  already ran (same words, directory, environment, `apply` and wall limit, no network, under
-  the same mandate) on a workspace the host's fingerprint shows unchanged since that run is a
-  **repeat**: it runs, its output is shown as usual, the evidence states that it ran again, as
-  which earlier step, both exit codes and whether the output is identical or different, and it
-  counts as no progress for the stall rule whatever it printed. The report is the first
+  when the host's fingerprint moved with no change the run knows of. Every command that is
+  dispatched runs, and no earlier result is given in its place; a decision that only repeats
+  actions already run on an unchanged workspace may be closed by the stall rule without running
+  them. A command identical to one that already ran (same words, directory, environment,
+  `apply` and wall limit, no network, under the same mandate) on a workspace the host's
+  fingerprint shows unchanged since that run is a **repeat**: it runs, its output is shown as
+  usual, the evidence states that it ran again, as which earlier step, both exit codes and
+  whether the output is identical or different (or, when only part of either output was
+  captured, that it was not compared in full), and it counts as no progress for the stall rule
+  whatever it printed. The report is the first
   authority and the fingerprint the second: a run can be repeated only when its report is
   complete and names no change and the fingerprint did not move, and anything that reports or
   may make a change (a write, an edit, a command that reports one or fails) means no later run
   is a repeat of an earlier one. The fingerprint covers every path and its type (directories,
-  empty ones included), permission bits and modification times (so a `touch` that changes no
-  byte still counts), file content and link targets (links to files or directories, never
-  followed); inside `.git`, `node_modules` and the other metadata directories, size and
-  modification time stand for content. It is bounded at 20,000 entries and 128 MiB of content
-  (about 0.7 s per fingerprint at the bound; it is taken before and after each command and once
-  per decision): past the bound, recognition and the view are off for the run, and the stall
-  rule compares outcomes alone. The host's own finish check always runs, and its "unchanged
-  workspace" test uses the same fingerprint, without the bound. A reply may batch up to eight
-  reads beside its four other actions, and reads asked beside other actions are answered in the
-  next request.
+  empty ones included), permission bits and modification times (so a `touch` that reaches the
+  workspace and changes no byte still counts: a person's, or one by a runner that works in
+  place; the example runner's own `touch` under `apply` is not kept, and a re-run after it is a
+  repeat), file content and link targets (links to files or directories, never followed);
+  inside `.git`, `node_modules` and the other metadata directories, size and modification time
+  stand for content. The host's fingerprint is not part of an action's outcome, so a command
+  that only moves a modification time on every run still stalls on its repeated outcome. It
+  is bounded at 20,000 entries and 128 MiB of content (about 0.7 s per fingerprint at the
+  bound; it is taken before and after each command and once per decision): past the bound,
+  recognition and the view are off for the run, and the stall rule compares outcomes alone.
+  The host's finish check runs whenever a finish needs it: when no check has run on the
+  workspace as it is, and again for every finish after a check that did not pass (what it
+  checks may lie outside the workspace); a check that passed on the workspace as it is verifies
+  a later finish without running again. Its "unchanged workspace" test uses the same
+  fingerprint, without the bound. A reply may batch up to eight reads beside its four other
+  actions, and reads asked beside other actions are answered in the next request.
 - **Requests that fit the model.** Every request the native strategy sends is assembled
   against one budget (the model's context less its output reserve), counting its system and
   user text and, with native action calls, its tool schemas, at three characters per token
@@ -304,10 +316,19 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
     working set then trusts a report that is wrong where the host's fingerprint cannot see the
     change.
   - A command repeated on a workspace the fingerprint shows unchanged counts as no progress
-    whatever it printed, so a loop of a command whose result depends on something outside the
-    workspace (the time, a service, a file elsewhere) pauses after one reflection; guidance, or
-    a change in the workspace, lets it go on. A command that declares egress (`network` other
-    than `none`) is never a repeat, and that declaration is taken as given.
+    whatever it printed, so a command whose result depends on something outside the workspace
+    (the time, a service, a file elsewhere) stalls after two runs: the third identical proposal
+    is skipped, and after one reflection the run pauses; guidance, or a change in the
+    workspace, lets it go on. To poll, use one command that waits inside itself. A command that
+    declares egress (`network` other than `none`) is never a repeat, and that declaration is
+    taken as given.
+  - Varying `env` or `wall_seconds` on each run escapes repeat recognition; only the run's
+    budgets bound such a loop.
+  - Under `apply`, the example runner keeps only changes of content and of the executable bit:
+    a command's own `touch` or other mode change in its copy is not kept.
+  - `identical` and `different` speak for the output as captured; when only part of either
+    output was captured (a runner's or the package's cap), the comparison says it was not
+    compared in full (`unknown`).
   - The fingerprint does not see ownership, extended attributes or ACLs, inode or hard-link
     identity, a same-size rewrite with its modification time restored inside the metadata
     directories or of an unreadable file, the contents of unreadable directories, changes finer

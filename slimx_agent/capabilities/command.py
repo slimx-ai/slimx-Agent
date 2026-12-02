@@ -62,7 +62,12 @@ from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observ
 from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.contracts import BUILTIN_ACTIONS
 from slimx_agent.mandate import Mandate
-from slimx_agent.objective import REPEAT_EXIT_REF, REPEAT_OF_REF, REPEAT_OUTPUT_REF
+from slimx_agent.objective import (
+    REPEAT_EXIT_REF,
+    REPEAT_OF_REF,
+    REPEAT_OUTPUT_REF,
+    WORKSPACE_REF,  # the host's fingerprint after a command: which content a result is about
+)
 from slimx_agent.tools import StepExecutionError, StepOutcomeUnknown
 
 
@@ -477,6 +482,7 @@ class _Run:
     step_id: str
     exit_code: int | None
     output: str  # a digest of the output and its size, to say whether a repeat's differs
+    cut: bool  # only part of the output was captured (by the runner or the pack's clip)
 
 
 def _reports_change(result: CommandResult) -> bool:
@@ -491,10 +497,26 @@ def _output_digest(result: CommandResult) -> str:
     return f"{result.output_bytes}:{digest}"
 
 
+def _output_cut(raw: CommandResult) -> bool:
+    """Whether only part of a command's output was captured: the runner kept less than it saw
+    (its reported size differs from what it returned), or the pack clips it."""
+    captured = len(raw.output.encode("utf-8", "surrogatepass"))
+    return captured != raw.output_bytes or len(raw.output) > MAX_OUTPUT_CHARS
+
+
+def _compared(earlier: _Run, digest: str, cut: bool) -> str:
+    """``identical`` only when both outputs were captured whole and are equal; ``different``
+    when what was captured differs; ``unknown`` when either was cut and the captured parts are
+    equal (the parts not captured may differ)."""
+    if earlier.output != digest:
+        return "different"
+    return "unknown" if cut or earlier.cut else "identical"
+
+
 class CommandRepeats:
     """Recognises a command that repeats an identical earlier one on a workspace that has not
-    changed since, for the stall rule only: every command runs, and nothing is answered from
-    an earlier result.
+    changed since, for the stall rule only: every command that is dispatched runs, and no
+    earlier result is given in its place.
 
     ``fingerprint()`` is a digest of the workspace the host computes itself (the reference
     host's bounded workspace fingerprint), never the runner's word. A run is a **repeat** of an
@@ -502,8 +524,9 @@ class CommandRepeats:
     environment, ``apply`` and wall limit, under the same mandate), both started on the same
     fingerprint, and both left it as it was with a complete report that names no change. The
     repeat's output references name the earlier step (:data:`REPEAT_OF_REF`), its exit code
-    (:data:`REPEAT_EXIT_REF`) and whether the output is ``identical`` or ``different``
-    (:data:`REPEAT_OUTPUT_REF`); the engine leaves a repeat out of the progress signature, so
+    (:data:`REPEAT_EXIT_REF`) and whether the output is ``identical``, ``different`` or
+    ``unknown`` (either was cut and the captured parts are equal: :data:`REPEAT_OUTPUT_REF`);
+    the engine leaves a repeat out of the progress signature, so
     it counts as no progress whatever it printed (a command whose result depends on something
     outside the workspace stalls on an unchanged workspace, after one reflection turn).
 
@@ -588,6 +611,7 @@ class CommandRepeats:
         after: str | None,
         step_id: str,
         scope: str = "",
+        cut: bool = False,
     ) -> bool:
         """Record a run (the latest of its request) when it changed nothing; forget everything
         when its report names a change. Whether it changed nothing (complete report naming no
@@ -601,13 +625,8 @@ class CommandRepeats:
             self._runs.pop(key or "", None)
             return False
         assert after is not None
-        self._runs[key] = _Run(after, step_id, result.exit_code, _output_digest(result))
+        self._runs[key] = _Run(after, step_id, result.exit_code, _output_digest(result), cut)
         return True
-
-
-# The output reference holding the workspace's fingerprint after a command (when the host
-# computes one): which content the result belongs to.
-WORKSPACE_REF: Final = "workspace"
 
 
 def command_refs(result: CommandResult) -> dict[str, Any]:
@@ -648,10 +667,10 @@ def run_observed(
     earlier = repeats.earlier(request, before, scope) if repeats is not None else None
     try:
         if bounded:
-            result = run_bounded(runner, workspace, request, writes_allowed, remaining=remaining)
+            raw = run_bounded(runner, workspace, request, writes_allowed, remaining=remaining)
         else:
-            result = run_inline(runner, workspace, request, writes_allowed)
-        result = checked_result(request, result, writes_allowed)
+            raw = run_inline(runner, workspace, request, writes_allowed)
+        result = checked_result(request, raw, writes_allowed)
     except BaseException:
         if repeats is not None:
             repeats.forget()  # what the command did is not known
@@ -661,14 +680,13 @@ def run_observed(
     if after:
         refs[WORKSPACE_REF] = after
     if repeats is not None:
-        unchanged = repeats.record(
-            request, result, before, after, str(getattr(step, "id", "")), scope
-        )
+        cut = _output_cut(raw)  # the shape check passed: its fields have their types
+        step_id = str(getattr(step, "id", ""))
+        unchanged = repeats.record(request, result, before, after, step_id, scope, cut)
         if earlier is not None and unchanged:
             refs[REPEAT_OF_REF] = earlier.step_id
             refs[REPEAT_EXIT_REF] = earlier.exit_code
-            same = earlier.output == _output_digest(result)
-            refs[REPEAT_OUTPUT_REF] = "identical" if same else "different"
+            refs[REPEAT_OUTPUT_REF] = _compared(earlier, _output_digest(result), cut)
     return observe(sink, describe(request, result), **refs)
 
 
@@ -716,7 +734,8 @@ def pack(
     """The command pack: ``run_command`` through ``runner``. ``mandate_for(run)`` returns the
     run's effective mandate, whose file rule decides which of a command's changes are kept.
     ``remaining()`` is what is left of the run's wall budget (it bounds the wait for the
-    runner). Every command runs. With ``repeats``, a run that repeats an identical earlier one
+    runner). Every command dispatched to the pack runs. With ``repeats``, a run that repeats an
+    identical earlier one
     on an unchanged workspace says so, and counts as no progress (:class:`CommandRepeats`).
 
     ``bounded`` (default ``True``): the runner is called on a thread of the pack's own and

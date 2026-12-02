@@ -28,6 +28,19 @@ INTERNAL_ACTIONS: frozenset[str] = frozenset(
 )
 # The largest slice ``read_observation`` returns in one call.
 MAX_READ_CHARS: Final = 16_000
+# What a finish summary is, said wherever finishing is described: in full in the rules, and
+# briefly on the finish card and in every reply format. It is how a result reaches the people
+# who set the objective.
+RESULT_TEXT: Final = (
+    "The finish summary is the result the people who set the objective read: when the objective "
+    "asks for an answer or a report rather than a change, finishing with the answer in the "
+    "summary is how it is delivered; notes are working memory and are not delivered as the "
+    "result."
+)
+RESULT_SHORT: Final = (
+    "The summary is the result the people who set the objective read (the answer, when one is "
+    "asked for)."
+)
 
 _EFFECTS: Mapping[EffectLevel, str] = {
     EffectLevel.L0: "reads or reasons inside this run only",
@@ -77,7 +90,7 @@ _INTERNAL_SPECS: tuple[ActionSpec, ...] = (
     ),
     ActionSpec(
         FINISH_ACTION,
-        "Finish: the objective is met. The host verifies before the run completes.",
+        "Finish: the objective is met. The host verifies before the run completes. " + RESULT_SHORT,
         {
             "type": "object",
             "properties": {"summary": {"type": "string"}},

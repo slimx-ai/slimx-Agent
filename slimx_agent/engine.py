@@ -109,6 +109,7 @@ from slimx_agent.objective import (
     PAUSE_UNPERSISTED_ACTIONS,
     REASON_NOT_RUN_REPEATED,
     REPEAT_OF_REF,
+    WORKSPACE_REF,
     AdmissionRefused,
     Decider,
     DeciderBudgetExhausted,
@@ -169,9 +170,13 @@ _MAX_DETAIL_CHARS: Final = 2_000
 # is complete, else ``"unknown"``.
 WORKSPACE_CHANGED: Final = "workspace_changed"
 _NOT_RUN_REASON: Final = (
-    "Not run: the same action already ran and nothing has changed since; the decider is asked "
-    "to reflect instead."
+    "Not run: the same action already ran and the workspace has not changed since; the decider "
+    "is asked to reflect instead."
 )
+# Output references left out of an outcome: the stored observation (new on every run) and the
+# host's fingerprint of the world after the action (it moves with anything the host can see,
+# whatever the action reported).
+_NOT_OUTCOME: Final = frozenset({OBSERVATION_REF, WORKSPACE_REF})
 
 
 def _fixed_l0(descriptor: ActionDescriptor) -> bool:
@@ -929,10 +934,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
 
     def _entry(self, run: RunT, step: StepT) -> list[Any]:
         """One settled action's outcome: type, arguments digest, status, output references
-        without the fresh observation reference, and the digest of what it observed."""
+        without the fresh observation reference and the host's fingerprint of the world after
+        it, and the digest of what it observed."""
         refs = getattr(step, "output_refs", None)
         kept = (
-            {key: value for key, value in refs.items() if key != OBSERVATION_REF}
+            {key: value for key, value in refs.items() if key not in _NOT_OUTCOME}
             if isinstance(refs, dict)
             else refs
         )

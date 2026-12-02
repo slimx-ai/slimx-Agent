@@ -471,8 +471,10 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   `applied`, and `workspace_changed`: `"listed"` when the runner's report is complete, with
   `changed_count` and `deleted_count` (the changes kept: 0 when they were discarded) and
   `direct_count` (changes it saw made directly), or `"unknown"` when the runner says it could
-  not list them all or a list is cut. Every command runs: no earlier observation is ever
-  given in place of a command the decider asked for. With a `CommandRepeats` (the host's own
+  not list them all or a list is cut. Every command that is dispatched runs, and no earlier
+  result is given in its place; a decision that only repeats actions already run on an
+  unchanged workspace may be closed by the stall rule without running them (above). With a
+  `CommandRepeats` (the host's own
   workspace fingerprint), a run that repeats an earlier one is recognised for the stall rule:
   the identical request (argv or line, `cwd`, `env`, `apply`, `wall_seconds`, the same
   mandate's digest; never one declaring egress, as declared), started on the same fingerprint
@@ -481,9 +483,13 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   command that reports a change or fails, and every handler not fixed at L0 that the host passes
   through `CommandRepeats.guard` (the reference host's writes and edits), forget every earlier
   run, so a run after a change is never a repeat. A repeat's output references add `repeat_of`
-  (the earlier step), `repeat_exit_code` (its exit code) and `repeat_output` (`identical` or
-  `different`); the engine counts it as no progress (above). When the fingerprint cannot be
-  taken, recognition is off for the run. `workspace` carries the fingerprint after a command.
+  (the earlier step), `repeat_exit_code` (its exit code) and `repeat_output`: `identical` only
+  when neither output was cut and they are equal, `different` when what was captured differs,
+  `unknown` when either was cut and the captured parts are equal; the engine counts it as no
+  progress (above). When the fingerprint cannot be taken, recognition is off for the run.
+  `workspace` (`objective.WORKSPACE_REF`) carries the fingerprint after a command; the derived
+  progress signature leaves it out, so a fingerprint that moves while a command reports the same
+  outcome is not progress by itself.
   The native strategy follows these reports: the files a complete report names leave its working
   set (a listed change without `applied: false` counts as kept, and counts that disagree with
   their lists make the report incomplete), an incomplete report keeps only what the host's view
@@ -506,8 +512,10 @@ seams have no wire form; the HTTP host above keeps its callbacks.
 - **The reference host** (`slimx_agent.reference`: `run_objective`, the `slimx-agent` command
   line) runs an objective on one directory without a host application; commands run only
   through a runner its caller supplies. Its finish check is a deferred verdict: it queues the
-  check command as its own `finish_check` action, run by that runner, and decides the next
-  finish on an unchanged workspace from that action's exit code. Its journal is the record of
+  check command as its own `finish_check` action, run by that runner, and decides that finish
+  from the action's exit code. A check that passed on the workspace as it is verifies a later
+  finish without running again; after a check that did not pass, every later finish runs it
+  again (what it checks may lie outside the workspace). Its journal is the record of
   the run's configuration: `agent.run.created`, `agent.run.resumed`, `agent.mandate.revised`
   and `agent.budget.revised` carry the whole configuration (`config`) and its digest
   (`state_digest`), and `run.json` is written after, as their copy; when the copy and the

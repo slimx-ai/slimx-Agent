@@ -508,7 +508,7 @@ def _run(
         """What is left of this execution's wall budget (None: no limit)."""
         return None if wall is None else wall - (time.monotonic() - started)
 
-    # Every command runs. A run that repeats an identical earlier one (same request, same
+    # Every dispatched command runs. A run that repeats an identical earlier one (same request, same
     # mandate) on a workspace the host's own bounded fingerprint shows unchanged since says so,
     # and counts as no progress for the stall rule. Any action that may change the workspace (a
     # write, an edit, a command that reports a change) forgets every earlier run first.
