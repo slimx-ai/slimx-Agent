@@ -439,7 +439,8 @@ READ_FILE = ActionDescriptor(
     returns="the file's lines, each prefixed with its line number and '| ' (the prefix is not "
     "part of the file)",
     limits=f"at most {MAX_READ_LINES} lines and {MAX_READ_BYTES} bytes per read; use "
-    "start_line for more; links are not followed",
+    "start_line for more; links are not followed; bytes that are not valid UTF-8 are shown as "
+    "U+FFFD",
 )
 SEARCH_FILES = ActionDescriptor(
     name="search_files",
@@ -510,7 +511,8 @@ EDIT_FILE = ActionDescriptor(
     description="Replace exact text in a workspace file. old_text must occur exactly once "
     "unless replace_all is true; copy it from the file without the line-number prefix.",
     returns="how many occurrences were replaced, with the changed lines in context",
-    limits="the file must be text; the mandate decides which paths may change",
+    limits="the file must be text; bytes that are not valid UTF-8 are kept as they are (text "
+    "holding them cannot be matched); the mandate decides which paths may change",
 )
 
 DESCRIPTORS: Final = (LIST_FILES, READ_FILE, SEARCH_FILES, WRITE_FILE, EDIT_FILE)
@@ -607,9 +609,15 @@ def _linked_note(written: Written) -> str:
     )
 
 
+_NOT_UNICODE: Final = "holds text that is not valid Unicode (a lone surrogate); not written"
+
+
 def _write(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     relative = str(arguments["path"])
-    data = str(arguments["content"]).encode("utf-8")
+    content = str(arguments["content"])
+    if not utf8(content):
+        raise WorkspaceError(f"the content for {relative} {_NOT_UNICODE}")
+    data = content.encode("utf-8")
     written = workspace.write(relative, data)
     verb = "created" if written.created else "replaced"
     return f"{verb} {relative} ({len(data)} bytes){_linked_note(written)}", {
@@ -624,22 +632,33 @@ def _edit(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict
     data, size = workspace.read(relative, MAX_WRITE_BYTES + 1)
     if size > MAX_WRITE_BYTES:
         raise WorkspaceError(f"{relative!r} is larger than {MAX_WRITE_BYTES} bytes; not edited")
-    text = _text(data)
-    if text is None:
+    if _text(data) is None:
         raise WorkspaceError(f"{relative!r} is a binary file; not edited")
+    # Bytes that are not valid UTF-8 are kept exactly as they are (``surrogateescape`` round
+    # trip): an edit changes nothing outside its replacement.
+    text = data.decode("utf-8", "surrogateescape")
     old, new = str(arguments["old_text"]), str(arguments["new_text"])
+    if not (utf8(old) and utf8(new)):
+        raise WorkspaceError(f"old_text or new_text {_NOT_UNICODE}")
     count = text.count(old)
     if count == 0:
-        raise WorkspaceError(f"old_text does not occur in {relative}; read the file again")
+        hint = (
+            " (the file holds bytes that are not valid UTF-8, which read_file shows as U+FFFD; "
+            "text that holds them cannot be matched)"
+            if not utf8(text)
+            else ""
+        )
+        raise WorkspaceError(f"old_text does not occur in {relative}; read the file again{hint}")
     if count > 1 and not arguments.get("replace_all"):
         raise WorkspaceError(
             f"old_text occurs {count} times in {relative}; give more context or replace_all"
         )
     first = text.index(old)
     changed = text.replace(old, new) if arguments.get("replace_all") else text.replace(old, new, 1)
-    written = workspace.write(relative, changed.encode("utf-8"))
+    raw = changed.encode("utf-8", "surrogateescape")
+    written = workspace.write(relative, raw)
     line = changed.count("\n", 0, first) + 1
-    lines = changed.splitlines()
+    lines = raw.decode("utf-8", errors="replace").splitlines()  # shown as read_file shows it
     low = max(line - 3, 1)
     high = min(line + new.count("\n") + 3, len(lines))
     context = _numbered(lines[low - 1 : high], low)

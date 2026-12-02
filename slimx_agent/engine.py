@@ -162,6 +162,16 @@ _SETTLED_EVENTS: Final[dict[str, str]] = {
 }
 # The longest failure or skip detail an observation carries.
 _MAX_DETAIL_CHARS: Final = 2_000
+# An output reference a command reports: ``"listed"`` with ``changed_count`` and
+# ``deleted_count`` when it knows every file it changed in the workspace, else ``"unknown"``.
+WORKSPACE_CHANGED: Final = "workspace_changed"
+
+
+def _fixed_l0(descriptor: ActionDescriptor) -> bool:
+    """A descriptor whose level is L0 whatever its arguments."""
+    return descriptor.level == EffectLevel.L0 and descriptor.derive is None
+
+
 # Statuses of an action that has not started: guidance supersedes every one of them.
 _NOT_STARTED: Final = ("pending", "awaiting_approval", "approved")
 # ``reason_code`` of the skip that closes an action guidance superseded.
@@ -656,6 +666,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.epochs: dict[str, int] = {}
         self.epoch = 0
         self.epoch_seen = 0
+        # Every settled outcome seen in this run (``_entry``), so a repeat opens no epoch.
+        self.outcomes: set[str] = set()
         # The host's last usage report (read only when a token or cost budget is set).
         self.last_usage: Usage | None = None
         # A finish the host deferred (decision id, summary): once the actions it queued have
@@ -849,34 +861,70 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         """The set of distinct settled actions: type, arguments, outcome, output references
         **without** the fresh observation reference (:data:`OBSERVATION_REF`, new on every run of
         an action), and a digest of what the action observed (the host's ``observation_text``).
-        Reading an unchanged file again is therefore no progress; reading new content is."""
+        Reading an unchanged file again is therefore no progress; reading new content is. A read
+        also carries the epoch it was observed in (:meth:`_advance_epochs`): reading the same
+        content after something really changed is new information. Any other action never does:
+        repeating it with the same outcome is no progress, whatever happened in between."""
         self._advance_epochs(run, steps)
         seen: set[str] = set()
         for step in (each for each in steps if each.status in _SETTLED_OBJECTIVE):
-            refs = getattr(step, "output_refs", None)
-            kept = (
-                {key: value for key, value in refs.items() if key != OBSERVATION_REF}
-                if isinstance(refs, dict)
-                else refs
-            )
-            entry = [
-                step.type,
-                action_digest(step.type, policies.step_arguments(step)),
-                step.status,
-                kept,
-                self._content_digest(run, step),
-                # Observed in a later "epoch" (after something that may change the world, or in
-                # a later drive): new information, even when it reads the same.
-                self.epochs.get(str(step.id), 0),
-            ]
+            entry = self._entry(run, step)
+            if self._observes(step):
+                entry.append(self.epochs.get(str(step.id), 0))
             seen.add(json.dumps(entry, sort_keys=True, default=str))
         return "log:" + hashlib.sha256(json.dumps(sorted(seen)).encode("utf-8")).hexdigest()
 
+    def _entry(self, run: RunT, step: StepT) -> list[Any]:
+        """One settled action's outcome: type, arguments digest, status, output references
+        without the fresh observation reference, and the digest of what it observed."""
+        refs = getattr(step, "output_refs", None)
+        kept = (
+            {key: value for key, value in refs.items() if key != OBSERVATION_REF}
+            if isinstance(refs, dict)
+            else refs
+        )
+        return [
+            step.type,
+            action_digest(step.type, policies.step_arguments(step)),
+            step.status,
+            kept,
+            self._content_digest(run, step),
+        ]
+
+    def _observes(self, step: StepT) -> bool:
+        """A read that ran (fixed L0, ``read`` capability, not skipped): what it shows depends
+        on the world, so the same content read in a later epoch is new information."""
+        descriptor = self.catalog.get(step.type)
+        return (
+            step.status != "skipped"
+            and descriptor is not None
+            and descriptor.capability == READ
+            and _fixed_l0(descriptor)
+        )
+
+    def _changes_world(self, step: StepT) -> bool:
+        """Whether a settled action may have changed what a read shows: never a skip or a
+        refusal, never a fixed-L0 action, never a command that reports it changed nothing
+        (``workspace_changed: listed`` with no file changed or deleted)."""
+        if step.status == "skipped":
+            return False
+        descriptor = self.catalog.get(step.type)
+        if descriptor is not None and _fixed_l0(descriptor):
+            return False
+        refs = getattr(step, "output_refs", None)
+        return not (
+            isinstance(refs, dict)
+            and refs.get(WORKSPACE_CHANGED) == "listed"
+            and refs.get("changed_count") == 0
+            and refs.get("deleted_count") == 0
+        )
+
     def _advance_epochs(self, run: RunT, steps: Sequence[StepT]) -> None:
-        """Number the epochs of the log: a new one begins after every settled action that may
-        change the world (anything but a fixed-L0 action), after every pause or ask (a member
-        or time may intervene), and at the start of every drive."""
-        types = {str(step.id): step.type for step in steps}
+        """Number the epochs of the log. A new one begins only when something really changed:
+        an action that may change the world settled with an outcome this run had not seen
+        before (repeating a write, an edit or a command with the same outcome opens none), a
+        pause or an ask (a member or time may intervene), and the start of every drive."""
+        by_id = {str(step.id): step for step in steps}
         for event in self.reader.drained_events(run.id, self.epoch_seen):
             sequence = event.get("sequence")
             if isinstance(sequence, int) and not isinstance(sequence, bool):
@@ -884,12 +932,13 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             kind, step_id = event.get("type"), event.get("agent_step_id")
             if kind in _SETTLED_EVENTS and step_id is not None:
                 self.epochs[str(step_id)] = self.epoch
-                descriptor = self.catalog.get(types.get(str(step_id), ""))
-                if not (
-                    descriptor is not None
-                    and descriptor.level == EffectLevel.L0
-                    and descriptor.derive is None
-                ):
+                step = by_id.get(str(step_id))
+                if step is None or step.status not in _SETTLED_OBJECTIVE:
+                    continue
+                outcome = json.dumps(self._entry(run, step), sort_keys=True, default=str)
+                new = outcome not in self.outcomes
+                self.outcomes.add(outcome)
+                if new and self._changes_world(step):
                     self.epoch += 1
             elif kind in (contracts.RUN_PAUSED, contracts.MANDATE_ASKED):
                 self.epoch += 1

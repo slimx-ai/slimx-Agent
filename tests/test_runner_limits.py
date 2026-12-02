@@ -200,7 +200,7 @@ def test_the_finish_check_is_offered_exactly_and_is_not_an_allowed_prefix(greet,
     # (nothing appended) to see what will verify its finish; the host still runs its own.
     def offered(request: Any) -> ModelReply:
         assert "run_command" in [spec.name for spec in request.actions]
-        assert "exactly python -m unittest -q (nothing appended)" in _system(request)
+        assert "exactly python -m unittest -q (nothing appended, no added" in _system(request)
         return say("actions", ("run_command", {"argv": CHECK}))
 
     model = ScriptedModel([offered, finish("actions", "done")], MODES["actions"])

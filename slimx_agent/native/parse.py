@@ -162,4 +162,26 @@ def _checked_call(name: object, arguments: object) -> ActionCall:
         raise ReplyProblem("an action call needs a name")
     if not isinstance(arguments, Mapping):
         raise ReplyProblem(f"the arguments of {name!r} must be a JSON object")
+    if not _unicode(name) or not _unicode(arguments):
+        # Such text cannot be written, stored or shown as UTF-8: a reply problem the model can
+        # repair, never an error that stops the run.
+        raise ReplyProblem(
+            f"the arguments of {name!a} hold text that is not valid Unicode (a lone "
+            "surrogate such as \\udcff); write them again as plain text"
+        )
     return ActionCall(name, dict(arguments))
+
+
+def _unicode(value: object) -> bool:
+    """Whether every string in ``value`` (keys included) can be written as UTF-8."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, Mapping):
+        return all(_unicode(key) and _unicode(item) for key, item in value.items())
+    if isinstance(value, list | tuple):
+        return all(_unicode(item) for item in value)
+    return True

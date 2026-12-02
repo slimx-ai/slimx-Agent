@@ -144,6 +144,51 @@ def mandate_changes(
     return changes
 
 
+# The fields of ``run.json`` that govern a run: what the journal's state digest covers.
+CONFIG_FIELDS = ("run_id", "objective", "mandate", "check", "max_model_calls")
+# The payload key of the state digest on ``agent.run.created``, ``agent.run.resumed``,
+# ``agent.mandate.revised`` and ``agent.budget.revised``.
+STATE_DIGEST = "state_digest"
+
+
+def config_digest(config: Mapping[str, Any]) -> str:
+    """The digest of a run's stored configuration (``run.json``: objective, mandate with its
+    budgets, finish check, model-call budget). The journal records it when the run is created
+    and at every revision a member makes, so a resume can tell a file edited out of band."""
+    canonical = json.dumps(
+        {name: config.get(name) for name in CONFIG_FIELDS},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def save_config(directory: Path, config: Mapping[str, Any]) -> str:
+    """Write ``run.json``; its state digest, for the journal."""
+    write_atomically(directory / "run.json", json.dumps(config, indent=2, sort_keys=True))
+    return config_digest(config)
+
+
+def verify_config(store: InMemoryRunStore, run_id: str, config: Mapping[str, Any]) -> None:
+    """Refuse a stored configuration that is not the one the journal last recorded: it was
+    changed outside ``slimx-agent`` (by hand, or by a process running as this user). This makes
+    such an edit evident and refused; it cannot stop a process that rewrites the journal too. A
+    run whose journal records no digest yet (created by an earlier version) is accepted."""
+    recorded = None
+    for event in store.events(run_id):
+        value = (event.get("payload_json") or {}).get(STATE_DIGEST)
+        if isinstance(value, str):
+            recorded = value
+    if recorded is not None and recorded != config_digest(config):
+        raise ValueError(
+            "the run's stored mandate (run.json) was changed outside slimx-agent (or a process "
+            "stopped while writing it): it is not the one last recorded in the journal, so the "
+            "run will not continue under it. Restore it, and change a mandate only with "
+            "`slimx-agent revise` (recorded)"
+        )
+
+
 def record_revision(
     store: InMemoryRunStore,
     run_id: str,
@@ -153,11 +198,14 @@ def record_revision(
     *,
     by: str,
     actor: str = "local-user",
+    state_digest: str | None = None,
 ) -> list[str]:
     """Record what a member changed, and return it. A change to the mandate's authority is
     ``agent.mandate.revised`` (old and new digests, what changed, who). Budgets are outside the
     digest (a raised budget does not void an approval), so a budget change is recorded apart as
-    ``agent.budget.revised``, with each budget's old and new value."""
+    ``agent.budget.revised``, with each budget's old and new value. ``state_digest`` is the new
+    stored configuration's digest (:func:`config_digest`), recorded on each event."""
+    stamped = {} if state_digest is None else {STATE_DIGEST: state_digest}
     old_wire = config.get("mandate") or {}
     changes = mandate_changes(old_wire, new_wire, config.get("max_model_calls"), new_calls)
     old_budgets = {
@@ -182,6 +230,7 @@ def record_revision(
                 "changes": authority_changes[:50],
                 "by": by,
                 "actor": actor,
+                **stamped,
             },
         )
     if budget_changes:
@@ -194,6 +243,7 @@ def record_revision(
                 "changes": budget_changes,
                 "by": by,
                 "actor": actor,
+                **stamped,
             },
         )
     return changes
@@ -412,6 +462,11 @@ def estimated_input_tokens(request: ModelRequest) -> int:
 
 
 DEFAULT_CALL_SECONDS = 300
+PORT_BUSY = "model_port_busy"
+# Ports with a call abandoned at its deadline and still in flight, by identity, with the event
+# set when that call ends: in one process, every DeadlineModel over the same port sees them.
+_IN_FLIGHT: dict[int, tuple[object, threading.Event]] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
 
 
 class DeadlineModel:
@@ -423,7 +478,10 @@ class DeadlineModel:
 
     The abandoned request is NOT cancelled: a port cannot cancel what its transport will not.
     It may still complete at the provider (and be billed); its reply is discarded. It counts as
-    a model call (``on_abandoned``), and its usage is unknown."""
+    a model call (``on_abandoned``), and its usage is unknown. While it is still in flight, no
+    other call is made through the same port in this process (any ``DeadlineModel`` over it
+    refuses with ``model_port_busy``, resumably), because a client is not known to be safe to
+    share between threads: a new process is the clean way to continue."""
 
     def __init__(
         self,
@@ -453,6 +511,17 @@ class DeadlineModel:
             raise ModelRefused(
                 "the run's wall budget is spent; no model call is made", limit="wall_seconds"
             )
+        key = id(self._model)
+        with _IN_FLIGHT_LOCK:
+            held = _IN_FLIGHT.get(key)
+            if held is not None and held[0] is self._model and not held[1].is_set():
+                raise ModelRefused(
+                    "an earlier model call abandoned at its deadline is still in flight on this "
+                    "model port, and a second call would share the port with it; no call is "
+                    "made. Continue the run in a new process (resume it)",
+                    limit=PORT_BUSY,
+                )
+            _IN_FLIGHT.pop(key, None)
         outcome: dict[str, Any] = {}
         done = threading.Event()
 
@@ -466,6 +535,8 @@ class DeadlineModel:
 
         threading.Thread(target=call, name="slimx-agent-model-call", daemon=True).start()
         if not done.wait(limit):
+            with _IN_FLIGHT_LOCK:
+                _IN_FLIGHT[key] = (self._model, done)
             self._on_abandoned()
             raise ModelRefused(
                 f"the model call did not finish within {limit:.1f} s ({which}); the wait was "

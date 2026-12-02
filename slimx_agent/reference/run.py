@@ -45,6 +45,7 @@ from slimx_agent.reference.host import (
 )
 from slimx_agent.reference.state import (
     DEFAULT_CALL_SECONDS,
+    STATE_DIGEST,
     DeadlineModel,
     FileCheckpoints,
     FileObservations,
@@ -54,9 +55,11 @@ from slimx_agent.reference.state import (
     RecordingModel,
     StateLock,
     UsageMeter,
+    config_digest,
     private_directory,
     record_revision,
-    write_atomically,
+    save_config,
+    verify_config,
 )
 from slimx_agent.reference.store import InMemoryRunStore, JsonlRunStore, RunRecord
 from slimx_agent.tools import ToolRegistry
@@ -358,6 +361,9 @@ def _run(
         stored = load_config(state.directory)
         if not existing:
             raise ValueError(f"no run to resume in {state.directory}")
+        # The stored mandate must be the one the journal last recorded: an edit made outside
+        # slimx-agent is refused, never applied silently.
+        verify_config(state.store, existing[0].id, stored)
         if stored.get("objective") != objective:
             raise ValueError("the objective differs from the run being resumed")
         if check is None and stored.get("check"):
@@ -390,32 +396,32 @@ def _run(
     if max_model_calls is None and resume:
         stored_calls = stored.get("max_model_calls")
         max_model_calls = stored_calls if isinstance(stored_calls, int) else None
+    config = {
+        "run_id": run.id,
+        "objective": objective,
+        "mandate": mandate.to_wire(),
+        "check": list(check_argv) if check_argv else None,
+        "max_model_calls": max_model_calls,
+    }
+    digest = config_digest(config)
+    # The journal alone explains the run: who created or resumed it, under which mandate, what
+    # a member changed (a raised budget included), and the stored configuration's digest.
+    stamp = {"by": started_by, "mandate_digest": mandate.digest(), STATE_DIGEST: digest}
     if resume:
-        # The journal alone explains the run: who resumed it, under which mandate, and what a
-        # member changed (a raised budget included).
-        state.store.append_event(
-            run.id,
-            contracts.RUN_RESUMED,
-            payload={"by": started_by, "mandate_digest": mandate.digest()},
-        )
+        state.store.append_event(run.id, contracts.RUN_RESUMED, payload=stamp)
         record_revision(
-            state.store, run.id, stored, mandate.to_wire(), max_model_calls, by=started_by
+            state.store,
+            run.id,
+            stored,
+            mandate.to_wire(),
+            max_model_calls,
+            by=started_by,
+            state_digest=digest,
         )
+    else:
+        state.store.append_event(run.id, contracts.RUN_CREATED, payload=stamp)
     if state.directory is not None:
-        write_atomically(
-            state.directory / "run.json",
-            json.dumps(
-                {
-                    "run_id": run.id,
-                    "objective": objective,
-                    "mandate": mandate.to_wire(),
-                    "check": list(check_argv) if check_argv else None,
-                    "max_model_calls": max_model_calls,
-                },
-                indent=2,
-                sort_keys=True,
-            ),
-        )
+        save_config(state.directory, config)
     run = state.store.update_run(
         run, allowed_tools_json=sorted(mandate.grants), approval_policy="auto_complete"
     )

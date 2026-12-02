@@ -208,7 +208,7 @@ _LONG_ARGUMENT: Final = 80
 
 def _summarized(key: str, value: Any) -> Any:
     if isinstance(value, str) and (key in CONTENT_ARGUMENTS or len(value) > _LONG_ARGUMENT):
-        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]
         return f"<{len(value)} chars sha256:{digest}>"
     return value
 

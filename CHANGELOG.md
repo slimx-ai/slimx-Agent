@@ -340,41 +340,72 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   strategy-supplied text makes the engine's bookkeeping raise out of `execute_run` or leave a
   run `running` (tested with a lone surrogate in observation text, a step title, a rationale
   and a finish summary, over the in-memory and JSON-lines stores).
-- **A working set that never shows stale content.** `DecisionContext.first_of_drive` (also on
-  the HTTP wire) tells the strategy a drive began; the strategy drops its working set then,
-  after any command on a runner without isolation, and whenever a command's change list is
-  unknown or cut: `run_command` and `finish_check` refs carry `workspace_changed: "listed"`
-  (with `changed_count` / `deleted_count`) or `"unknown"`. The derived progress signature adds
-  an epoch per settled step that a non-read settled after, or a pause or ask, so a re-read
-  after a drop counts as progress, not a repeat.
+- **A working set that drops what the run knows may be stale.** `DecisionContext.first_of_drive`
+  (also on the HTTP wire) tells the strategy a drive began; the strategy drops its working set
+  then, after any command on a runner without isolation, and whenever a command's change list
+  is unknown or cut: `run_command` and `finish_check` refs carry `workspace_changed: "listed"`
+  (with `changed_count` / `deleted_count`) or `"unknown"`. A file changed outside the run while
+  a drive is going on is not seen: the working set can then be stale until it is read again.
+- **Stall detection that sees every loop.** In the derived progress signature, only a read
+  carries the epoch it was observed in. A new epoch opens only when a world-changing action
+  settles with an outcome this run had not seen (type, arguments, status, references, content),
+  and at a pause, an ask or a new drive; never for a skip or a refusal, a fixed-L0 action, or a
+  command that reports `workspace_changed: "listed"` with nothing changed or deleted. A read
+  repeated after a real change is progress; a write, edit, command, refused action or note
+  repeated with the same outcome never is, so such loops pause within four actions
+  (`repeated_action` or `no_progress`) and a resume of a stalled run is ended again by the
+  stall rule, not by the engine ceiling. `record_note` keeps a note identical to an existing
+  one only once and answers with the existing note's reference.
 - **Unknown outcomes a member can settle.** `slimx-agent pending` lists an action left
   `running`; `slimx-agent resolve STEP --happened | --did-not-happen` settles it (completed or
-  failed, with a step event), recorded as **`agent.outcome.resolved`** with who decided. A
+  failed, with a step event), recorded as **`agent.outcome.resolved`** with who decided (the
+  member's word, not a verification). A
   replay-safe L0 read left unknown is retried once per drive (it runs again on every resume);
   other replay-safe actions keep the once-per-action rule. Ctrl-C while a command runs ends
   the command's process group, settles its step as failed (`CommandInterrupted`) and stops the
   drive once that is recorded (the host's `check_lease`); the CLI exits 3.
-- **One way to change a mandate.** `slimx-agent run --resume` refuses `--scope`, `--protect`,
-  `--allow-command`, every budget flag and a different `--check`, naming `revise`; it keeps the
-  stored grants (no command grant is added or dropped by `--unisolated-host-commands`). Budget
-  changes are recorded as **`agent.budget.revised`** with old and new values (budgets are
-  outside the mandate digest); `agent.mandate.revised` is for authority changes only.
-  `EVENT_TYPES` has 37 entries.
+- **One supported, recorded way to change a mandate.** `slimx-agent run --resume` refuses
+  `--scope`, `--protect`, `--allow-command`, every budget flag and a different `--check`,
+  naming `revise`; it keeps the stored grants (no command grant is added or dropped by
+  `--unisolated-host-commands`). Budget changes are recorded as **`agent.budget.revised`** with
+  old and new values (budgets are outside the mandate digest); `agent.mandate.revised` is for
+  authority changes only. `EVENT_TYPES` has 37 entries. The reference host journals the
+  digest of `run.json` (objective, mandate with budgets, check, model-call budget) as
+  `state_digest` on `agent.run.created` (now emitted when a standalone run is created),
+  `agent.run.resumed`, `agent.mandate.revised` and `agent.budget.revised`; a resume, `revise`
+  and `approve --allow-always` refuse a `run.json` that is not the one last recorded, saying it
+  was changed outside `slimx-agent`. This makes an out-of-band edit of the stored mandate
+  evident and refused. It does not protect the state directory from a process running as the
+  same user, which can rewrite the journal too: with `--unisolated-host-commands` a command can
+  still forge its way to a wider mandate, and only an isolation backend closes that. A run
+  whose journal records no digest yet is accepted and recorded from then on.
 - **Exact allowed commands.** An allowed-command entry starting with `=` (`exact_command`)
-  admits exactly that command line, nothing appended. The reference mandate allows the finish
-  check that way, so the agent can run what will verify its finish; `approve STEP
-  --allow-always` adds a parked command's exact line, recorded as a member's mandate revision.
-  `run --help` and the README agree that `*` is refused by the unisolated runner.
+  admits exactly that invocation: those words, nothing appended, no added environment and the
+  default working directory (`ResourceClaims.command_settings` carries `env NAME` and
+  `cwd PATH` for `run_command`; `command_allowed(settings=)`); `apply` stays with the file
+  scope. The reference mandate allows the finish check that way, so the agent can run what will
+  verify its finish; `approve STEP --allow-always` adds a parked command's exact line, recorded
+  as a member's mandate revision, and only for a command that waits because it is not an
+  allowed command (`command_not_in_scope`). `run --help` and the README agree that `*` is
+  refused by the unisolated runner.
 - **Model calls with a deadline.** The reference host gives every call a hard total deadline
   (`DeadlineModel`: `call_seconds`, default 300, or what remains of the wall budget when less);
   past it the run pauses resumably naming the timeout, the call counts (`usage.json`
-  `abandoned`), and the request is abandoned, not cancelled. `RecordingModel` records every
+  `abandoned`), and the request is abandoned, not cancelled. While an abandoned call is still in
+  flight, no other call goes through the same port in that process (`model_port_busy`, a
+  resumable pause): a new process is the clean way to continue. `RecordingModel` records every
   attempt, refusals included. The `[slimx]` adapter no longer asks the client for transport
-  retries (`retries=0`), so one port call is one provider request.
+  retries (`retries=0`), so one port call is one provider request, and one transient
+  connection error pauses the run (`decider_error`, resumable).
 - **Budgets that hold.** A missing `usage.json` while the journal shows decisions stops a run
   under any model budget. A token budget needs both input and output counts; a call whose
   estimated input alone would exceed what remains is not made; the call that crosses a budget
   completes.
+- **Text that cannot be written.** A lone surrogate in a proposed action's arguments is a reply
+  problem (the repair turn, then the usual path), never a `decider_error`; `write_file` and
+  `edit_file` refuse such text cleanly. `edit_file` keeps bytes that are not valid UTF-8
+  exactly (`surrogateescape` round trip), so an edit never changes bytes outside its
+  replacement; `read_file` and `search_files` show those bytes as U+FFFD.
 - **Smaller fixes.** New files are `0o666 & ~umask`; a replace keeps the permission bits, never
   setuid, setgid or sticky. Terminal output escapes format characters (bidirectional overrides
   and isolates, zero-width characters, direction marks) and lone surrogates. `search_files`

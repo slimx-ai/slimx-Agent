@@ -543,7 +543,12 @@ def describe_mandate(
         if prefixes:
             allowed.append("those whose first words are " + _listed(prefixes, ""))
         if exact:
-            allowed.append("exactly " + _listed(exact, "") + " (nothing appended)")
+            allowed.append(
+                "exactly "
+                + _listed(exact, "")
+                + " (nothing appended, no added environment, run from the workspace root; the "
+                "files it changes are still judged by the file scope above)"
+            )
         lines.append(
             "Commands without asking: "
             + ("; ".join(allowed) if allowed else "nothing (every command is asked)")
@@ -735,7 +740,10 @@ def _scope_reason(claims: ResourceClaims, scope: ResourceScope) -> str | None:
     reason = _file_reason(claims.writes, scope) or _tree_reason(claims.trees, scope)
     if reason is not None:
         return reason
-    if any(not command_allowed(command, scope.allowed_commands) for command in claims.commands):
+    if any(
+        not command_allowed(command, scope.allowed_commands, settings=claims.command_settings)
+        for command in claims.commands
+    ):
         return REASON_COMMAND_NOT_IN_SCOPE
     if any(destination not in scope.destinations for destination in claims.destinations):
         return REASON_DESTINATION_NOT_IN_SCOPE

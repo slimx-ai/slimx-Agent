@@ -451,7 +451,11 @@ def _member(args: argparse.Namespace, out: TextIO) -> int:
                 lines.append(
                     f"  settle it: slimx-agent resolve {item.step_id} --happened | --did-not-happen"
                 )
-            elif args.command == "pending" and item.type == "run_command":
+            elif (
+                args.command == "pending"
+                and item.type == "run_command"
+                and item.reason_code == "command_not_in_scope"
+            ):
                 lines.append(
                     f"  approve {item.step_id} --allow-always also allows exactly this command "
                     "line from now on (a recorded mandate revision)"

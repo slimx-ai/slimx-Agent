@@ -16,12 +16,15 @@ recorded on the journal, so the journal alone explains the run:
   decider sees the member's reason.
 - :func:`revise` changes the stored mandate (protected paths added or removed, allowed commands,
   scope, budgets) and the run's model-call budget, recorded as ``agent.mandate.revised`` with
-  the old and new digests and what changed. The next drive works under it.
+  the old and new digests and what changed (``agent.budget.revised`` for budgets). The next
+  drive works under it.
+
+Every revision records the new ``run.json``'s state digest, and each command that revises (and
+every resume) refuses a ``run.json`` that is not the one the journal last recorded.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -31,15 +34,17 @@ from typing import Any
 
 from slimx_agent import contracts
 from slimx_agent.actions import exact_command
-from slimx_agent.mandate import Mandate, reason_text
+from slimx_agent.mandate import REASON_COMMAND_NOT_IN_SCOPE, Mandate, reason_text
 from slimx_agent.native.ports import OBSERVATION_REF
 from slimx_agent.native.render import arguments_text
 from slimx_agent.reference.run import AskedAction, load_config
 from slimx_agent.reference.state import (
     FileObservations,
     StateLock,
+    config_digest,
     record_revision,
-    write_atomically,
+    save_config,
+    verify_config,
 )
 from slimx_agent.reference.store import JsonlRunStore, StepRecord
 
@@ -183,7 +188,16 @@ def approve(
             entry = allowed_always(step)
             if entry is None:
                 raise ValueError("--allow-always applies to a waiting command only")
+            code = str(ask.get("reason_code", ""))
+            if code != REASON_COMMAND_NOT_IN_SCOPE:
+                # Allowing the command line would not help: it waits for another reason (a
+                # destination, its level, a protected path), which this cannot change.
+                raise ValueError(
+                    "--allow-always is for a command that waits only because it is not an "
+                    f"allowed command; this one waits for: {reason_text(code)} ({code})"
+                )
             config = load_config(directory)
+            verify_config(store, run_id, config)
             old = Mandate.from_wire(config.get("mandate"))
             new = replace(
                 old,
@@ -193,12 +207,19 @@ def approve(
                 ),
             )
             calls = config.get("max_model_calls")
+            revised = {**config, "mandate": new.to_wire()}
             by = "slimx-agent approve --allow-always"
-            if record_revision(store, run_id, config, new.to_wire(), calls, by=by, actor=actor):
-                write_atomically(
-                    directory / "run.json",
-                    json.dumps({**config, "mandate": new.to_wire()}, indent=2, sort_keys=True),
-                )
+            if record_revision(
+                store,
+                run_id,
+                config,
+                new.to_wire(),
+                calls,
+                by=by,
+                actor=actor,
+                state_digest=config_digest(revised),
+            ):
+                save_config(directory, revised)
         store.set_step_state(step.id, "approved")
         store.append_event(
             run_id,
@@ -255,6 +276,7 @@ def revise(
     directory = Path(state_dir).resolve()
     with _locked(directory) as (store, run_id):
         config = load_config(directory)
+        verify_config(store, run_id, config)
         old = Mandate.from_wire(config.get("mandate"))
         protected = [p for p in old.scope.protected_paths if p not in set(unprotect)]
         allowed = [c for c in old.scope.allowed_commands if c not in set(disallow_commands)]
@@ -271,14 +293,17 @@ def revise(
             ),
         )
         calls = max_model_calls if max_model_calls is not None else config.get("max_model_calls")
-        changes = record_revision(store, run_id, config, new.to_wire(), calls, by=by, actor=actor)
+        revised = {**config, "mandate": new.to_wire(), "max_model_calls": calls}
+        changes = record_revision(
+            store,
+            run_id,
+            config,
+            new.to_wire(),
+            calls,
+            by=by,
+            actor=actor,
+            state_digest=config_digest(revised),
+        )
         if changes:
-            write_atomically(
-                directory / "run.json",
-                json.dumps(
-                    {**config, "mandate": new.to_wire(), "max_model_calls": calls},
-                    indent=2,
-                    sort_keys=True,
-                ),
-            )
+            save_config(directory, revised)
         return changes

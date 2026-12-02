@@ -2,7 +2,8 @@
 
 A note is part of the run's own record (L0): the host shows it to people following the work and
 keeps it with the run's outcome. It is keyed by the step that recorded it, so recording the same
-step again changes nothing.
+step again changes nothing; a note identical to one already kept (same kind and text) is not
+kept twice and answers with the existing note's reference.
 """
 
 from __future__ import annotations
@@ -77,7 +78,13 @@ def _handler(notebook: Notebook) -> Handler:
         if not isinstance(arguments, Mapping):
             raise StepExecutionError("the action carries no arguments")
         key = str(getattr(step, "id", ""))
-        notebook.add(Note(key, str(arguments["kind"]), str(arguments["text"])))
+        kind, text = str(arguments["kind"]), str(arguments["text"])
+        # A note identical to one already recorded adds nothing: it is not kept twice, and its
+        # reference is the existing note's, so repeating it is no progress.
+        same = next((n.key for n in notebook.notes() if (n.kind, n.text) == (kind, text)), None)
+        if same is not None:
+            return {"note": same}
+        notebook.add(Note(key, kind, text))
         return {"note": key}
 
     return handle

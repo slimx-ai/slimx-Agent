@@ -1114,6 +1114,10 @@ def test_the_finish_check_is_offered_as_that_exact_command_never_as_a_prefix(gre
     assert command_allowed("python -m unittest -q", allowed)
     assert not command_allowed("python -m unittest -q -k x", allowed)
     assert not command_allowed("python -m unittest", allowed)
-    assert "exactly python -m unittest -q (nothing appended)" in describe_mandate(mandate)
+    assert command_allowed("python -m unittest -q", allowed, settings=())
+    assert not command_allowed("python -m unittest -q", allowed, settings=("env X",))
+    assert "exactly python -m unittest -q (nothing appended, no added environment" in (
+        describe_mandate(mandate)
+    )
     assert mandate.grants == frozenset({"code_write"})
     assert StrategySettings().max_model_turns >= 2
