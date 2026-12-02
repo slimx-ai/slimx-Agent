@@ -60,6 +60,7 @@ from typing import Any, Final
 
 from slimx_agent import contracts, policies
 from slimx_agent.actions import (
+    MODEL,
     READ,
     ActionCatalog,
     ActionDescriptor,
@@ -694,8 +695,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.outcomes: set[str] = set()
         # The host's last usage report (read only when a token or cost budget is set).
         self.last_usage: Usage | None = None
-        # A finish the host deferred (decision id, summary): once the actions it queued have
-        # settled the engine asks the host for its verdict again, without a new decision.
+        # A finish the host deferred, or accepted before an interrupted completion (id, summary):
+        # once queued actions settle, ask for a fresh host verdict without a new decision.
         self.pending_finish: tuple[str, str] | None = None
         # The host's reason for not accepting the last finish, shown to the decider next.
         self.finish_verdict = ""
@@ -809,6 +810,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             # The host's verdict on a finish the engine asked again: not a decision.
             if payload.get("deferred") is True:
                 self.deferred_finishes += 1
+            elif payload.get("accepted") is True:
+                # The drive may have stopped after this event but before RUN_COMPLETED.
+                # Keep the finish to verify against fresh evidence on resume, not a new
+                # model decision or an assumption that the old acceptance still holds.
+                self.rejected_finishes = self.deferred_finishes = 0
             else:
                 self.pending_finish = None
                 if payload.get("accepted") is False:
@@ -816,7 +822,9 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     self.deferred_finishes = 0
             return
         self.pending_finish = None
-        if payload.get("kind") == FINISH and payload.get("deferred") is True:
+        if payload.get("kind") == FINISH and (
+            payload.get("deferred") is True or payload.get("accepted") is True
+        ):
             summary = payload.get("summary")
             self.pending_finish = (
                 str(payload.get("decision_id", "")),
@@ -1170,7 +1178,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._host_error(run, failed)
 
     def _reverify(self, run: RunT, decision_id: str, summary: str) -> _Control:
-        """Ask the host again for its verdict on a finish it deferred, recorded on
+        """Ask the host again for its verdict on an unsettled finish, recorded on
         ``agent.decision.made`` with ``reverified`` (not counted as a decision)."""
         decision: Decision[StepT] = Decision(FINISH, decision_id, reason=summary)
         verdict = self._call(
@@ -1233,15 +1241,18 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
 
     def _decide(self, run: RunT, steps: Sequence[StepT], drive_started: float) -> _Control:
         mandate = self._mandate(run)
+        guidance = self._guidance(run) if self.pending_finish is not None else None
+        if self.pending_finish is not None and not guidance:
+            # Settling an existing finish spends no model decision, token or cost budget.
+            # Any new work the host queues still passes through act's execution gates;
+            # a rejection returns here without a pending finish and needs decision budget.
+            return self._reverify(run, *self.pending_finish)
         limit = self._decision_limit(run, mandate.budgets, drive_started)
         if limit is not None:
             return self._budget_pause(run, *limit)
         signature = self._signature(run, steps)
-        guidance = self._guidance(run)
-        if self.pending_finish is not None and not guidance:
-            # The host deferred a finish and the actions it queued have settled: the host gives
-            # its verdict on the same finish now, without asking the decider to finish again.
-            return self._reverify(run, *self.pending_finish)
+        if guidance is None:
+            guidance = self._guidance(run)
         self.pending_finish = None
         self._refresh_world(run)
         # A reflection turn owed (the decider proposed again what already ran, and it was not
@@ -1490,6 +1501,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 "decisions",
                 f"decision budget reached ({self.decisions}/{budgets.max_decisions} decisions)",
             )
+        return self._usage_limit(run, budgets)
+
+    def _usage_limit(self, run: RunT, budgets: Budgets) -> tuple[str, str, str] | None:
+        """Admit another model send only within the usage limits the host can report."""
         if budgets.max_tokens is None and budgets.max_cost is None:
             return None
         usage = self._call("usage", lambda: _checked_usage(self.host.usage(run)))
@@ -1567,6 +1582,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         if verdict.decision == REFUSE:
             return self._refuse(run, step, verdict.reason_code)
         limit = _action_limit(mandate.budgets, steps, drive_started, self.drive_actions)
+        if limit is None and descriptor.capability == MODEL:
+            # A host may queue model-backed verification. It is new model work, even when
+            # proposed by budget-free re-verification rather than by another decider turn.
+            limit = self._usage_limit(run, mandate.budgets)
         if limit is not None:
             return self._budget_pause(run, *limit)
         if step.status in ("pending", "awaiting_approval"):

@@ -289,6 +289,19 @@ what settled before it is still new to the decider). A finish's `agent.decision.
 the decider's `summary` and, when not accepted, the host's `verdict` (both clipped to 500
 characters); `finish_verdict` in the next decision context carries that verdict.
 
+Reverification precedes the admission checks for another model decision: reaching a decision,
+token, cost or per-drive decision ceiling does not prevent settling work already performed.
+The host may also settle existing evidence after the drive's wall budget expires. A rejected
+verdict still needs the applicable budget before another decider turn; any new action the host
+queues still passes its ordinary mandate, approval, action/time limits and lease admission.
+Model-backed actions also check the same reported token/cost limits before admission, including
+already approved actions; a free verification callback cannot admit another model send for free.
+Pending guidance prevents this finish path, and pause/cancel and unknown-outcome handling remain
+authoritative. After interruption between an accepted verdict and durable run completion, the
+engine re-verifies that same finish against fresh host evidence instead of spending another model
+decision or trusting the prior acceptance. Reverification neither records model usage nor creates
+an extra counted decision. No wire migration or budget increase is required.
+
 Only `act` carries actions: a `finish` or `blocked` answer with a non-empty `actions` array is
 outside the wire shape. Such an answer, any other answer outside the shape, a host error or a
 transport failure is an **unobserved decision**: no decision is recorded and the run pauses with
