@@ -201,8 +201,12 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   verification is queued: neither accepted nor rejected, not counted toward the rejected
   finishes, and the loop continues; three in a row pause with `finish_deferred`.
 - **`BaseObjectiveHost`** with inert defaults for every optional seam. A host
-  `progress_signature` may return `None`; the engine then derives one from the log (the distinct
-  settled actions and their outcomes).
+  `progress_signature` may return `None`; the engine then derives one from the log: the distinct
+  settled actions with their arguments, outcomes and output references, **leaving out** the
+  fresh observation reference (`objective.OBSERVATION_REF`, new on every run of an action) and
+  adding a digest of the action's observation text from the `observation_text` seam. Re-reading
+  an unchanged file is therefore no progress (it stops with `repeated_action` or
+  `no_progress`), while reading changed content is.
 - **Capability packs** (`slimx_agent.capabilities`, core): `workspace` (`list_files`,
   `read_file`, `search_files` at L0; `write_file`, `edit_file` at L2 claiming the file they
   change), `command` (`run_command` through a `CommandRunner` port) and `notes` (`record_note`,

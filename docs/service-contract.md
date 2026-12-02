@@ -370,8 +370,10 @@ seams have no wire form; the HTTP host above keeps its callbacks.
 - **`BaseObjectiveHost`** supplies inert defaults for every optional seam (no guidance, no usage,
   no claims, no admission, no observation text, nothing withheld); a host overrides `mandate`
   and `verify_finish` at least. `progress_signature` may return `None`: the engine then derives
-  the signature from the log (the distinct actions that settled, with their outcomes), so a new
-  observation counts as progress and an identical repeat does not.
+  the signature from the log: the distinct actions that settled, with their outcomes and output
+  references except the fresh `observation` reference (`objective.OBSERVATION_REF`), plus a
+  digest of each one's `observation_text`. New content counts as progress; an identical repeat,
+  such as re-reading an unchanged file, does not.
 - **`available_actions(run)`** (optional) returns `{name: reason}` for registered actions the host
   withholds now; they reach the decider as `unavailable_actions` and stay refusable by policy.
 - **`observation_text(run, step)`** (optional) returns the bounded, redacted text of a settled

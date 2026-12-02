@@ -16,10 +16,17 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
-from typing import Any, Final, Protocol
+from typing import Any, Protocol
 
-# The output-reference key under which a handler names the stored content of what it observed.
-OBSERVATION_REF: Final = "observation"
+from slimx_agent.objective import OBSERVATION_REF
+
+__all__ = [
+    "OBSERVATION_REF",
+    "CheckpointStore",
+    "MemoryCheckpoints",
+    "MemoryObservations",
+    "ObservationReader",
+]
 
 
 class CheckpointStore(Protocol):

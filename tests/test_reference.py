@@ -421,6 +421,32 @@ def test_budget_exhaustion_pauses_cleanly_and_a_larger_budget_resumes(greet, tmp
     )
 
 
+def test_identical_re_reads_are_no_progress_and_stop_the_run(greet):
+    """Every read stores a fresh observation reference; the stall rule must look past it."""
+    model = ScriptedModel(
+        [say("actions", ("read_file", {"path": "greet.py"})) for _ in range(12)],
+        MODES["actions"],
+    )
+    outcome = run_objective(OBJECTIVE, workspace=greet, model=model)
+    assert (outcome.status, outcome.reason_code) == ("paused", "repeated_action")
+    assert outcome.actions <= 3 and len(model.replies) >= 9
+
+
+def test_re_reading_a_file_that_changed_is_progress(greet):
+    def changed(version: int) -> Callable[[ModelRequest], ModelReply]:
+        def reply(request: ModelRequest) -> ModelReply:
+            (greet / "greet.py").write_text(f"# version {version}\n")
+            return say("actions", ("read_file", {"path": "greet.py"}))
+
+        return reply
+
+    model = ScriptedModel(
+        [changed(1), changed(2), changed(3), changed(4), finish("actions")], MODES["actions"]
+    )
+    outcome = run_objective(OBJECTIVE, workspace=greet, model=model)
+    assert outcome.status == "completed" and outcome.actions == 4
+
+
 def test_a_model_port_refusal_pauses_with_resumable_state(greet, tmp_path):
     model = ScriptedModel(
         [

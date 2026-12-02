@@ -88,6 +88,7 @@ from slimx_agent.objective import (
     MAX_OBSERVATION_TEXT,
     MAX_RATIONALE_CHARS,
     MAX_REJECTED_FINISHES,
+    OBSERVATION_REF,
     PAUSE_BUDGET,
     PAUSE_DECIDER_BLOCKED,
     PAUSE_DECIDER_ERROR,
@@ -643,6 +644,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.unchanged = 0
         self.rejected_finishes = 0
         self.deferred_finishes = 0
+        # Digest of each settled action's observation text, for the derived progress signature.
+        self.content_digests: dict[str, str] = {}
         self.ran: set[str] = set()
         self.proposed: dict[str, tuple[str, str]] = {}
         self.retried: set[str] = set()
@@ -786,12 +789,50 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         """The host's progress signature, or — when it reports none — one derived from the log:
         the distinct actions that settled, with their outcomes, so new observations count as
         progress and an identical repeat does not."""
-        reported = self.host.progress_signature(run)
+        reported = self._call("progress", lambda: self.host.progress_signature(run))
         if reported is None:
-            return _derived_signature(steps)
+            return self._derived_signature(run, steps)
         if not isinstance(reported, ProgressSignature):
-            raise TypeError("progress_signature must return ProgressSignature or None")
+            raise _HostCallbackFailed(
+                "progress", TypeError("progress_signature must return ProgressSignature or None")
+            )
         return reported.digest()
+
+    def _derived_signature(self, run: RunT, steps: Sequence[StepT]) -> str:
+        """The set of distinct settled actions: type, arguments, outcome, output references
+        **without** the fresh observation reference (:data:`OBSERVATION_REF`, new on every run of
+        an action), and a digest of what the action observed (the host's ``observation_text``).
+        Reading an unchanged file again is therefore no progress; reading new content is."""
+        seen: set[str] = set()
+        for step in (each for each in steps if each.status in _SETTLED_OBJECTIVE):
+            refs = getattr(step, "output_refs", None)
+            kept = (
+                {key: value for key, value in refs.items() if key != OBSERVATION_REF}
+                if isinstance(refs, dict)
+                else refs
+            )
+            entry = [
+                step.type,
+                action_digest(step.type, policies.step_arguments(step)),
+                step.status,
+                kept,
+                self._content_digest(run, step),
+            ]
+            seen.add(json.dumps(entry, sort_keys=True, default=str))
+        return "log:" + hashlib.sha256(json.dumps(sorted(seen)).encode("utf-8")).hexdigest()
+
+    def _content_digest(self, run: RunT, step: StepT) -> str:
+        """The digest of a settled action's observation text (cached: it never changes)."""
+        key = str(step.id)
+        if key not in self.content_digests:
+            source = getattr(self.host, "observation_text", None)
+            text = None
+            if source is not None:
+                text = self._call("observation_text", _bound(_checked_text, source, run, step))
+            self.content_digests[key] = (
+                hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
+            )
+        return self.content_digests[key]
 
     def _observations(self, run: RunT, steps: Sequence[StepT]) -> tuple[Observation, ...]:
         """What every action settled since the last recorded decision produced, in the order the
@@ -894,7 +935,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         limit = self._decision_limit(run, mandate.budgets, drive_started)
         if limit is not None:
             return self._budget_pause(run, *limit)
-        signature = self._call("progress", lambda: self._signature(run, steps))
+        signature = self._signature(run, steps)
         guidance = self._guidance(run)
         if guidance:
             # Guidance is new input: it resets the stall state, so it can clear a no-progress
@@ -1384,30 +1425,6 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             else "Nothing changed over the last decisions (files, failing checks, phase)."
         )
         return self._pause(run, reason_code, reason)
-
-
-def _derived_signature(steps: Sequence[StepView]) -> str:
-    """A progress signature from the log alone: the set of distinct settled actions (type,
-    arguments, outcome, output references). A new observation changes it; repeating an action
-    with the same outcome does not."""
-    seen = sorted(
-        {
-            json.dumps(
-                [
-                    step.type,
-                    action_digest(step.type, policies.step_arguments(step)),
-                    step.status,
-                    getattr(step, "output_refs", None),
-                ],
-                sort_keys=True,
-                default=str,
-            )
-            for step in steps
-            if step.status in _SETTLED_OBJECTIVE
-        }
-    )
-    canonical = json.dumps(seen, separators=(",", ":"))
-    return "log:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _bound[T](

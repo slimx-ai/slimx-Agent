@@ -229,6 +229,10 @@ MAX_DEFERRED_FINISHES: Final = 3
 MAX_RATIONALE_CHARS: Final = 280
 # The longest observation text the engine hands a decider (the host bounds it first).
 MAX_OBSERVATION_TEXT: Final = 16_000
+# The output-reference key under which a handler names the stored content of what it observed.
+# Such a reference is new on every run of an action, so the derived progress signature leaves
+# it out and digests the host's observation text instead.
+OBSERVATION_REF: Final = "observation"
 
 
 @dataclass(frozen=True)

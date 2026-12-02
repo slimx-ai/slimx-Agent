@@ -701,6 +701,26 @@ def test_a_minimal_host_runs_with_defaults_and_a_derived_progress_signature():
         BaseObjectiveHost().verify_finish(store.run, None)
 
 
+def test_a_host_without_observation_text_still_gets_a_derived_signature():
+    class Bare(Host):
+        def progress_signature(self, run):
+            return None
+
+    store = Store(Run())
+    script = iter([{"n": 1}, {"n": 1}, {"n": 1}])
+
+    def decide(run, context):
+        step = Step(f"a{len(store.steps) + 1}", "model_call", arguments=next(script))
+        store.steps.append(step)
+        return Decision(ACT, f"d{context.iteration}", (step,))
+
+    decider = type("D", (), {"decide": staticmethod(decide)})()
+    registry = _registry(model_call=lambda *a: {"observation": f"obs-{len(store.steps)}"})
+    _drive(store, Bare(store), decider, registry)
+    # Only the fresh observation reference differed: still a repeat.
+    assert _paused_on(store)["reason_code"] == "repeated_action"
+
+
 def test_a_deferred_finish_continues_without_counting_as_a_rejection():
     store = Store(Run())
     verdicts = [FinishVerdict(False, "packaging first", deferred=True), FinishVerdict(True)]
