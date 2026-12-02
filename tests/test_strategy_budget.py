@@ -133,7 +133,9 @@ def test_a_verified_deferred_finish_completes_without_another_model_call(pkg, tm
         OBJECTIVE,
         workspace=pkg,
         model=model,
-        mandate=reference_mandate(OBJECTIVE, run_commands=True, check=CHECK),
+        mandate=reference_mandate(
+            OBJECTIVE, run_commands=True, check=CHECK, budgets=Budgets(max_decisions=1)
+        ),
         runner=_runner(),
         check=CHECK,
         state_dir=state,
