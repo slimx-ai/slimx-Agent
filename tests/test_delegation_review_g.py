@@ -15,10 +15,12 @@ from slimx_agent.actions import EffectLevel
 from slimx_agent.delegation import (
     APPROVALS_NONE,
     COMPLETED,
+    ERROR_BUDGET,
     ERROR_DID_NOT_STOP,
     ERROR_INSPECTION,
     ERROR_INTERNAL,
     FAILED,
+    INTERRUPTED,
     READ,
     REPORTED,
     AgentCapabilities,
@@ -152,13 +154,66 @@ def test_a_result_well_inside_every_limit_is_unchanged(workspace):
 
 
 def test_a_session_that_raises_after_a_limit_is_over_it_too(workspace):
-    agent = FakeExternalAgent([Finish()], wait_error=RuntimeError("the session broke"))
+    # Still working (no terminal event) when the limit passes, then its wait raises.
+    agent = FakeExternalAgent([Block(seconds=5)], wait_error=RuntimeError("the session broke"))
     run = start_delegation(agent, request(workspace, max_wall_seconds=0.01), make_mandate())
     time.sleep(0.03)
-    outcome = run.wait()
+    try:
+        outcome = run.wait()
+    finally:
+        agent.session.close()
     result = outcome.result
     assert result.status == FAILED and result.error is not None
     assert result.error.code == ERROR_INTERNAL  # its own failure stands
+    assert result.over_budget == ("wall_seconds",)
+    assert [event.limit for event in budget_events(outcome)] == ["wall_seconds"]
+
+
+# --------------------------------------------------------------------------- the security review
+
+
+def test_the_wall_limit_is_judged_when_the_work_ended_not_after_the_clean_up(workspace):
+    """The reviewer's reproduction, scaled: the harness finishes at once, the adapter's clean-up
+    takes 0.3 s, the wall limit is 0.2 s. The runner even asks the session to stop while it
+    cleans up; that is no budget stop, and the result stays completed."""
+    agent = FakeExternalAgent([Finish("done", teardown=0.3)])
+    outcome = run_delegation(agent, request(workspace, max_wall_seconds=0.2), make_mandate())
+    result = outcome.result
+    assert (result.status, result.error, result.over_budget) == (COMPLETED, None, ())
+    assert budget_events(outcome) == []
+    assert result.consumed.wall_seconds is not None and result.consumed.wall_seconds < 0.2
+    assert agent.session.interrupted.is_set()  # asked to stop during its clean-up, harmlessly
+
+
+def test_a_result_produced_after_the_limit_is_still_over_it_with_a_clean_up(workspace):
+    """Codex's case with a clean-up after it: produced at 30 ms under a 10 ms limit."""
+    agent = FakeExternalAgent([slow(0.03), Finish("done", teardown=0.05)])
+    outcome = run_delegation(agent, request(workspace, max_wall_seconds=0.01), make_mandate())
+    result = outcome.result
+    assert result.status == FAILED and result.over_budget == ("wall_seconds",)
+    assert result.consumed.wall_seconds is not None
+    assert 0.03 <= result.consumed.wall_seconds < 0.08  # its end, not the end of its clean-up
+
+
+def test_a_clean_up_that_never_ends_is_still_given_up_on(workspace):
+    """A wall-clock stop after the work ended is no budget stop, but a session that never hands
+    back its result is still closed and given up on."""
+    agent = FakeExternalAgent([Finish("done", teardown=5.0)])
+    outcome = run_delegation(
+        agent, request(workspace, max_wall_seconds=0.05), make_mandate(), interrupt_grace=0.05
+    )
+    result = outcome.result
+    assert result.error is not None and result.error.code == ERROR_DID_NOT_STOP
+    assert "hand back its result" in result.error.message
+    assert result.over_budget == () and budget_events(outcome) == []
+
+
+def test_a_session_stopped_at_its_limit_names_it_in_over_budget(workspace):
+    agent = FakeExternalAgent([Block(seconds=5)])
+    outcome = run_delegation(agent, request(workspace, max_wall_seconds=0.05), make_mandate())
+    result = outcome.result
+    assert result.status == INTERRUPTED and result.error is not None
+    assert result.error.code == ERROR_BUDGET
     assert result.over_budget == ("wall_seconds",)
     assert [event.limit for event in budget_events(outcome)] == ["wall_seconds"]
 

@@ -672,8 +672,8 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     loaded, `@path` expansion on and no tool, whose transcript must show its own `CLAUDE.md` and
     `@path` file. So the probe runs up to five sessions.
   - Review of the pull request's first head. A session that ends between two of the runner's
-    checks can no longer slip past a limit: when its result arrives, or the runner gives up on
-    it (a session that raised, or did not stop), every limit already passed (the wall clock
+    checks can no longer slip past a limit: when its work ended (below), or the runner gave up
+    on it (a session that raised, or did not stop), every limit already passed (the wall clock
     beyond `max_wall_seconds`, or a token, cost or action count reported beyond its maximum) is
     recorded as a `budget_exhausted` event and named in `over_budget`, which now also names
     `wall_seconds` and `actions`; a session that otherwise completed is `failed`
@@ -683,6 +683,19 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     `progress` event) says why, never with the path. An executed call the adapter could not
     report lowers `observation` to `final_only`, and a reaper that fails is reported as a
     `progress` event.
+  - Security review of the pull request. The limits are judged at the end of the session's
+    work, its latest terminal event (`finished`, `failed`, `interrupted`) as the runner
+    timestamped it (without one, when its result arrived or the runner gave up), not after the
+    adapter's clean-up, and `consumed.wall_seconds` is that same span: a session whose harness
+    finished inside its wall limit is no longer failed because disconnecting and ending its
+    leftover processes took longer. A wall-clock stop after the work ended is no budget stop (a
+    session that never hands back its result is still given up as `did_not_stop`). A session
+    stopped at a limit names it in `over_budget` too. Claude Code: the resume token is handed
+    out only if the session's record, read back when the session ends, still holds; a record
+    removed or changed during the session means no token and says so. The probe: the
+    control's `CLAUDE.md` is inert, only transcript entries the model did not write count, and
+    a ROOT with a `CLAUDE.md` in it or above it is refused. The docs say that any `base_url`,
+    even the default endpoint's, leaves a cost budget unenforced.
 
 ### Changed
 

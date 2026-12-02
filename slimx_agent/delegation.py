@@ -636,7 +636,9 @@ def lower_bound(usage: DelegateUsage) -> DelegateUsage:
 class Consumption:
     """What one delegation consumed, in the units of :class:`RemainingBudget`, so the parent run
     can subtract it (:func:`remaining_after`). ``usage`` keeps each figure's basis (reported,
-    estimated, lower_bound, unknown); ``wall_seconds`` is measured by the runner; ``actions``
+    estimated, lower_bound, unknown); ``wall_seconds`` is measured by the runner, from the start
+    to the end of the session's work (the span its wall limit is judged on; an adapter's
+    clean-up afterwards, and the runner's own inspection, are not included); ``actions``
     counts the actions observed, and is ``None`` (unknown) when the agent does not observe each
     action. ``None`` everywhere means unknown, never zero; a lower bound is kept for display but
     counts as unknown for the parent (:attr:`unknown`), which must settle it."""
@@ -801,6 +803,9 @@ EVENT_CLASSES: tuple[type, ...] = (
     GuidanceEvent,
     BudgetEvent,
 )
+# The events that end a session's work: the runner's clock at the latest of them is when the
+# harness's work ended (the wall limit is judged there, not after the adapter's clean-up).
+_TERMINAL_EVENTS: tuple[type, ...] = (FinishedEvent, FailedEvent, InterruptedEvent)
 type Emit = Callable[[DelegateEvent], None]
 
 
@@ -1700,6 +1705,9 @@ class DelegationRun:
         self._observed = 0  # actions the agent reported as taken
         self._usage: DelegateUsage | None = None
         self._budget_stop: BudgetEvent | None = None
+        # When the harness's work ended: the latest terminal event the session emitted
+        # (finished, failed, interrupted), as this runner's clock read when it arrived.
+        self._ended_at: float | None = None
         self._finished = False
         self._outcome: DelegationOutcome | None = None
         self._started = time.monotonic()
@@ -1725,8 +1733,11 @@ class DelegationRun:
             return
         clean = _sanitized(event)
         with self._lock:
-            record = EventRecord(len(self._events) + 1, time.monotonic() - self._started, clean)
+            now = time.monotonic()
+            record = EventRecord(len(self._events) + 1, now - self._started, clean)
             self._events.append(record)
+            if isinstance(clean, _TERMINAL_EVENTS):
+                self._ended_at = now
             if isinstance(clean, UsageEvent):
                 self._usage = clean.usage
                 self._note_usage(clean.usage)
@@ -1851,21 +1862,43 @@ class DelegationRun:
 
     # -- completion -----------------------------------------------------------------------
 
-    def _limit_reached(self) -> BudgetEvent | None:
+    def _limit_reached(self, now: float) -> BudgetEvent | None:
+        """The limit to stop the session for at ``now``, if one is reached: a recorded token,
+        cost or action stop, or the wall clock at ``max_wall_seconds``."""
         with self._lock:
             if self._budget_stop is not None:
                 return self._budget_stop
         wall = self.request.budget.max_wall_seconds
-        elapsed = time.monotonic() - self._started
+        elapsed = now - self._started
         if wall is not None and elapsed >= wall:
-            return BudgetEvent("wall_seconds", round(elapsed, 3), wall)
+            return BudgetEvent(WALL_SECONDS, round(elapsed, 3), wall)
         return None
 
+    def _end(self, fallback: float) -> float:
+        """When the session's work ended: its latest terminal event as this runner timestamped
+        it, or ``fallback`` (when its result arrived, or the runner gave up on it) if it emitted
+        none. An adapter's clean-up after that (disconnecting, ending leftover processes,
+        writing its records) is not the delegate's time."""
+        with self._lock:
+            ended = self._ended_at
+        return fallback if ended is None else min(ended, fallback)
+
+    def _counts(self, stop: BudgetEvent) -> bool:
+        """Whether a stop is a budget stop: not a wall-clock stop that came after the harness's
+        work had already ended inside the limit (the session is then only slow to hand back its
+        result, and is still stopped, closed and given up on as usual)."""
+        wall = self.request.budget.max_wall_seconds
+        if stop.limit != WALL_SECONDS or wall is None:
+            return True
+        with self._lock:
+            ended = self._ended_at
+        return ended is None or ended - self._started > wall
+
     def _crossed(self, at: float) -> tuple[BudgetEvent, ...]:
-        """The limits already passed at ``at`` (a ``time.monotonic()`` value), when a result
-        arrives or the runner gives up on the session: a token, cost or action count the agent
-        reported over its maximum during the run, and the wall clock past ``max_wall_seconds``.
-        Every limit is inclusive: a figure exactly at its maximum is within it."""
+        """The limits already passed at ``at`` (a ``time.monotonic()`` value, the session's
+        end): a token, cost or action count the agent reported over its maximum during the run,
+        and the wall clock past ``max_wall_seconds``. Every limit is inclusive: a figure exactly
+        at its maximum is within it."""
         with self._lock:
             recorded = self._budget_stop
         crossed = [] if recorded is None else [recorded]
@@ -1884,35 +1917,38 @@ class DelegationRun:
         except Exception:  # noqa: BLE001, S110 - the close below still ends it
             pass
 
-    def _await_result(
-        self,
-    ) -> tuple[DelegationResult, BudgetEvent | None, bool, tuple[BudgetEvent, ...]]:
+    def _await_result(self) -> tuple[DelegationResult, BudgetEvent | None, bool, float]:
         """The session's result, the budget stop the runner issued if any, whether the result
-        is the session's own (``False`` when the runner had to make one up), and the limits
-        already passed when the result arrived or the runner gave up (:meth:`_crossed`): a
-        session that finishes between two polls cannot slip past a limit it crossed."""
+        is the session's own (``False`` when the runner had to make one up), and when the
+        session's work ended (:meth:`_end`), where its limits are judged: a session that
+        finishes between two polls cannot slip past a limit it crossed, and one whose adapter
+        is slow to clean up is not charged for it."""
         session = self._session
         if session is None:
             error = self._start_error or DelegateError(ERROR_START, "the session did not start")
-            return DelegationResult(FAILED, summary=error.message, error=error), None, False, ()
-        stop: BudgetEvent | None = None
+            failed = DelegationResult(FAILED, summary=error.message, error=error)
+            return failed, None, False, time.monotonic()
+        stopping: BudgetEvent | None = None  # why the runner is stopping the session, if it is
+        stop: BudgetEvent | None = None  # the same, when it is a budget stop (:meth:`_counts`)
         stopped_at = 0.0
         closed_at: float | None = None
         while True:
             try:
                 result = session.wait(timeout=_POLL_SECONDS)
             except Exception as exc:  # noqa: BLE001 - a failing session is a failed delegation
-                crossed = self._crossed(time.monotonic())
+                end = self._end(time.monotonic())
                 error = DelegateError(ERROR_INTERNAL, f"{type(exc).__name__}: {exc}")
                 failed = DelegationResult(FAILED, summary="the session failed", error=error)
-                return failed, stop, False, crossed
+                return failed, stop, False, end
             if result is not None:
-                return result, stop, True, self._crossed(time.monotonic())
+                return result, stop, True, self._end(time.monotonic())
             now = time.monotonic()
-            if stop is None:
-                stop = self._limit_reached()
-                if stop is not None:
-                    self._emit(stop)
+            if stopping is None:
+                stopping = self._limit_reached(now)
+                if stopping is not None:
+                    if self._counts(stopping):
+                        stop = stopping
+                        self._emit(stop)
                     self._stop(session)
                     stopped_at = now
             elif closed_at is None:
@@ -1923,25 +1959,33 @@ class DelegationRun:
                         pass
                     closed_at = now
             elif now - closed_at >= self._grace:
-                error = DelegateError(ERROR_DID_NOT_STOP, "the session did not stop when asked")
+                message = (
+                    "the session did not stop when asked"
+                    if stop is not None
+                    else "the session did not hand back its result after its work ended"
+                )
+                error = DelegateError(ERROR_DID_NOT_STOP, message)
                 failed = DelegationResult(FAILED, summary=error.message, error=error)
-                return failed, stop, False, self._crossed(now)
+                return failed, stop, False, self._end(now)
 
     def wait(self) -> DelegationOutcome:
         """Wait for the session, enforcing the wall-clock, token, cost and action budgets; then
         compute the delta from the workspace, check it against the policy, and return the
         outcome.
 
-        A result that arrives after a limit was passed is over that limit, however fast the
-        session finished: the limit is named in ``over_budget`` and recorded as a budget event,
-        and a ``completed`` result becomes ``failed`` (``over_budget``). Only a session that
-        stopped when the runner asked (``interrupted`` after the runner's budget stop) is
-        reported as stopped at the limit instead (``budget_exhausted``). Either way what was
-        consumed is reported, and the workspace is still inspected and its delta judged: the
-        work happened."""
+        The limits are judged when the session's work ended: its latest terminal event
+        (``finished``, ``failed``, ``interrupted``) as this runner timestamped it, or, without
+        one, when its result arrived or the runner gave up on it. An adapter's clean-up after
+        that is not counted; ``consumed.wall_seconds`` is the same span. A session that ended
+        after a limit was passed is over that limit, however fast its result then came: the
+        limit is named in ``over_budget`` and recorded as a budget event, and a ``completed``
+        result becomes ``failed`` (``over_budget``). A session that stopped when the runner
+        asked keeps ``interrupted`` (``budget_exhausted``), and names the limit in
+        ``over_budget`` too. Either way what was consumed is reported, and the workspace is
+        still inspected and its delta judged: the work happened."""
         if self._outcome is not None:
             return self._outcome
-        raw, stop, final, crossed = self._await_result()
+        raw, stop, final, end = self._await_result()
         self._finished = True
         delta, incomplete = self._inspect()
         violations = self.policy.check_delta(delta)
@@ -1953,23 +1997,20 @@ class DelegationRun:
             # the session gave no result at all (the runner gave up on it), it is only a lower
             # bound: the cut-off turn's usage is missing.
             usage = last_usage if final else lower_bound(last_usage)
-        # Limits already passed when the session ended count, unless it stopped for the runner.
-        stopped = stop is not None and raw.status == INTERRUPTED
-        late = () if stopped else crossed
-        for passed in late:
-            if stop is None or stop.limit != passed.limit:
-                self._emit(passed)
-        recorded = {passed.limit for passed in late}
-        if stop is not None:
-            recorded.add(stop.limit)
-        over = self._over_budget(usage, recorded)
-        for passed in late:
-            if passed.limit not in {figure for figure, _ in over}:
+        # Every limit passed by the session's end (the one the runner stopped it for included:
+        # a recorded count, or the wall clock, which its end lies beyond).
+        passed = self._crossed(end)
+        for crossing in passed:
+            if stop is None or stop.limit != crossing.limit:  # the stop was recorded when issued
+                self._emit(crossing)
+        over = self._over_budget(usage, {crossing.limit for crossing in passed})
+        for crossing in passed:
+            if crossing.limit not in {figure for figure, _ in over}:
                 text = (
-                    f"the {passed.limit} ({passed.value:g}) had passed the budget "
-                    f"({passed.maximum:g}) when the session ended"
+                    f"the {crossing.limit} ({crossing.value:g}) passed the budget "
+                    f"({crossing.maximum:g})"
                 )
-                over.append((passed.limit, text))
+                over.append((crossing.limit, text))
         with self._lock:
             events = tuple(self._events)
             refused = tuple(self._refused)
@@ -2010,7 +2051,7 @@ class DelegationRun:
             )
         consumed = Consumption(
             usage=usage,
-            wall_seconds=round(time.monotonic() - self._started, 3),
+            wall_seconds=round(max(end - self._started, 0.0), 3),
             actions=sum(counts.values()) if observation == OBSERVATION_PER_ACTION else None,
         )
         result = replace(

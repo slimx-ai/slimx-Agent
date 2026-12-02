@@ -448,9 +448,10 @@ adapter only writes its launcher, reads `/proc` (the status and environment of e
 the user, held in memory and never logged) to find what a session left running, and signals
 those processes of the harness it started (the whole surface is listed in
 [`docs/delegation.md`](docs/delegation.md)). A cost budget binds only where Claude Code prices
-the model: an unpriced model or a gateway leaves it in `unenforced_budgets`. The example and
-its live probe ([`examples/delegate_claude_code.py`](examples/delegate_claude_code.py)) are for
-a disposable container.
+the model: an unpriced model or any `base_url` (a gateway, even one set to the default
+endpoint) leaves it in `unenforced_budgets`. The example and its live probe
+([`examples/delegate_claude_code.py`](examples/delegate_claude_code.py)) are for a disposable
+container, and the probe runs only under a directory outside any project tree.
 
 ## Static contracts
 

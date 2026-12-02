@@ -571,11 +571,71 @@ def test_the_transcript_scan_reads_the_kept_config(layout):
     # The positive control's own state directory is scanned the same way.
     config = os.path.join(layout.control_state, "config", "projects", "c")
     os.makedirs(config)
+    entries = [
+        {"type": "user", "isMeta": True, "message": {"role": "user", "content": "x"}},
+        {"type": "attachment", "attachment": {"content": layout.canaries["control_at"]}},
+        {"type": "user", "message": {"role": "user", "content": layout.canaries["control_md"]}},
+    ]
     with open(os.path.join(config, "s.jsonl"), "w") as handle:
-        handle.write(layout.canaries["control_md"] + layout.canaries["control_at"])
+        handle.write("\n".join(json.dumps(entry) for entry in entries) + "\n")
     scan = probe.transcript_scan(layout, probe.Evidence("control"), state=layout.control_state)
-    assert scan["files"] == 1
+    assert scan["files"] == 1 and scan["entries"] == 3
     assert [name for name, seen in scan["found"].items() if seen] == ["control_md", "control_at"]
+
+
+def test_the_transcript_scan_ignores_what_the_model_wrote(layout):
+    """Point 9's evidence is what Claude Code recorded, never the model repeating a canary: an
+    assistant message, a summary, a tool result, an unreadable line and any other file are not
+    evidence."""
+    canary = layout.canaries["control_md"]
+    config = os.path.join(layout.control_state, "config", "projects", "c")
+    os.makedirs(config)
+    written = [
+        {"type": "assistant", "message": {"role": "assistant", "content": canary}},
+        {"message": {"role": "assistant", "content": [{"type": "text", "text": canary}]}},
+        {"type": "summary", "summary": canary},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": canary}]}},
+        {"type": "user", "toolUseResult": {"stdout": canary}, "message": {"content": "ok"}},
+        [canary],
+    ]
+    lines = [json.dumps(entry) for entry in written] + [f"not json {canary}"]
+    with open(os.path.join(config, "s.jsonl"), "w") as handle:
+        handle.write("\n".join(lines) + "\n")
+    with open(os.path.join(layout.control_state, "config", ".claude.json"), "w") as handle:
+        handle.write(json.dumps({"lastReply": canary}))
+    scan = probe.transcript_scan(layout, probe.Evidence("control"), state=layout.control_state)
+    assert scan["found"]["control_md"] is False
+    assert (scan["files"], scan["entries"], scan["model_entries"]) == (1, 0, 6)
+    assert scan["unreadable_entries"] == 1
+    # So a control whose transcript only shows the model repeating its canary does not pass.
+    data = ideal(layout)
+    data.control = {**scan, "tool_calls": 0}
+    report = probe.evaluate(data)
+    assert report["9_setting_sources"]["status"] == probe.NOT_TESTED
+    assert report["5_verbatim_prompts"]["status"] == probe.NOT_TESTED
+
+
+def test_the_controls_claude_md_asks_the_model_for_nothing(layout):
+    text = (Path(layout.control) / "CLAUDE.md").read_text()
+    assert layout.canaries["control_md"] in text
+    assert not any(word in text.lower() for word in ("reply", "repeat", "end every", "phrase"))
+
+
+def test_a_root_inside_a_project_tree_is_refused(tmp_path, capsys):
+    project = tmp_path / "project"
+    (project / "deep").mkdir(parents=True)
+    (project / "CLAUDE.md").write_text("instructions\n")
+    assert probe.project_instructions_above(str(project / "deep")) == str(project / "CLAUDE.md")
+    assert probe.project_instructions_above(str(tmp_path)) is None
+    with pytest.raises(ValueError, match="outside any project tree"):
+        probe.run_probe(str(project / "deep"), make_agent=lambda *a, **k: None)
+    assert list((project / "deep").iterdir()) == []  # nothing was built
+    status = example.main([str(project / "deep"), "--probe"], probe_agent=lambda *a, **k: None)
+    assert status == 3 and "outside any project tree" in capsys.readouterr().err
+    nested = tmp_path / "nested"
+    (nested / ".claude").mkdir(parents=True)
+    (nested / ".claude" / "CLAUDE.md").write_text("x\n")
+    assert probe.project_instructions_above(str(nested)) == str(nested / ".claude" / "CLAUDE.md")
 
 
 # --------------------------------------------------------------------------- review fixes

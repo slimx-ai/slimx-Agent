@@ -2429,3 +2429,65 @@ def test_review_g_a_reaper_that_fails_is_reported(workspace, fake_cli, monkeypat
     notes = [event.text for event in events_of(outcome, ProgressEvent)]
     assert "what the session left running could not be ended (RuntimeError)" in notes
     assert outcome.result.status == COMPLETED
+
+
+# --------------------------------------------------------------------------- review fixes: H
+
+
+def test_review_h_the_adapters_clean_up_is_not_the_delegates_time(workspace, fake_cli, monkeypatch):
+    """The reviewer's reproduction: Claude Code returns its result at once, the adapter's
+    clean-up (here the reaper) takes 1.5 s, and the wall limit is 1.0 s."""
+
+    def slow_reaper(marker, launcher, **kwargs):
+        time.sleep(1.5)
+        return 0
+
+    monkeypatch.setattr(claude_code, "reap_session_processes", slow_reaper)
+    harness = Harness(fake_cli, [lambda c: init_message(workspace), result_message])
+    request = request_for(workspace, budget=core.DelegationBudget(max_wall_seconds=1.0))
+    outcome = run_delegation(harness.agent, request, make_mandate())
+    result = outcome.result
+    assert (result.status, result.error, result.over_budget) == (COMPLETED, None, ())
+    assert result.consumed.wall_seconds is not None and result.consumed.wall_seconds < 1.0
+    assert [
+        record.event for record in outcome.events if isinstance(record.event, core.BudgetEvent)
+    ] == []
+
+
+def test_review_h_no_resume_token_for_a_record_removed_during_the_session(
+    workspace, fake_cli, tmp_path
+):
+    state = tmp_path / "state"
+
+    def remove_records(client):
+        for record in (state / "sessions").iterdir():  # what a delegate's command could do
+            record.unlink()
+        return result_message(client)
+
+    harness = Harness(
+        fake_cli, [lambda c: init_message(workspace), remove_records], state_dir=state
+    )
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    result = outcome.result
+    assert result.status == COMPLETED and result.resume_token is None
+    assert result.resume_unavailable == (
+        "its record in the state directory was removed or changed during the session"
+    )
+    notes = [event.text for event in events_of(outcome, ProgressEvent)]
+    assert f"this session cannot be resumed: {result.resume_unavailable}" in notes
+
+
+def test_review_h_no_resume_token_for_a_record_changed_during_the_session(
+    workspace, fake_cli, tmp_path
+):
+    state = tmp_path / "state"
+
+    def rebind(client):
+        for record in (state / "sessions").iterdir():
+            data = json.loads(record.read_text())
+            record.write_text(json.dumps({**data, "workspace_identity": "elsewhere"}))
+        return result_message(client)
+
+    harness = Harness(fake_cli, [lambda c: init_message(workspace), rebind], state_dir=state)
+    result = run_delegation(harness.agent, request_for(workspace), make_mandate()).result
+    assert result.resume_token is None and "removed or changed" in result.resume_unavailable

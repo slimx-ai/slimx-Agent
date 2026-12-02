@@ -1200,7 +1200,9 @@ class ClaudeCodeAgent:
     ``credential_variables``: which of :data:`CREDENTIAL_VARIABLES` the CLI may read its
     credential from. ``scrub_tool_credentials``: ask the CLI to keep its credential from the tools
     it spawns (on Linux it needs bubblewrap). ``base_url``: a gateway the CLI sends its model
-    traffic to instead of Anthropic's API, a destination the mandate must authorize.
+    traffic to instead of Anthropic's API, a destination the mandate must authorize; any
+    ``base_url``, even the default endpoint's, makes every cost a ``lower_bound`` (a cost budget
+    is then unenforced).
     ``decision_timeout``: seconds the CLI waits for the host's decision before the hook fails,
     which blocks the call. ``client_factory`` replaces ``ClaudeSDKClient`` (tests).
     """
@@ -1627,10 +1629,10 @@ class ClaudeCodeSession:
                 self._emit(ProgressEvent(text))
             self._record()
             release_state(self._state)
-        # The resume token is decided here, after the last attempt to record the session: a
-        # token is handed out only for a session whose record exists.
-        unavailable = self._resume_unavailable()
-        result = replace(result, resume_token=self._resume_token(), resume_unavailable=unavailable)
+        # The resume token is decided here, after the last attempt to record the session and
+        # after the delegate's processes were ended: only for a record that still holds.
+        token, unavailable = self._settle_resume()
+        result = replace(result, resume_token=token, resume_unavailable=unavailable)
         if unavailable:
             self._emit(ProgressEvent(f"this session cannot be resumed: {unavailable}"))
         with self._lock:
@@ -1678,20 +1680,22 @@ class ClaudeCodeSession:
         except Exception:  # noqa: BLE001 - a record that cannot be checked does not hold
             return False
 
-    def _resume_token(self) -> str | None:
-        """What a later request passes as ``resume``: ``<session>:<nonce>``, only for a session
-        whose record exists in the kept state directory (a token without one would be refused)."""
+    def _settle_resume(self) -> tuple[str | None, str]:
+        """The result's resume token (``<session>:<nonce>``, what a later request passes as
+        ``resume``) and, without one although the state directory is kept, why. A token is
+        handed out only while the session's record still holds: written by this session (or a
+        resumed one's earlier record) and, read back now, still accepting it. A record removed
+        or changed during the session (a command of the delegate can do that) means no token."""
         session = self._session_id
-        if self._state.temporary or not session or session not in self._recorded:
-            return None
-        return f"{session}:{self._nonce}"
-
-    def _resume_unavailable(self) -> str:
-        """Why this session gets no resume token although its state directory is kept, or ``""``
-        (a token, no state directory, or no session to resume)."""
-        if self._state.temporary or not self._session_id or self._session_id in self._recorded:
-            return ""
-        return self._record_error or "its record was not written to the state directory"
+        if self._state.temporary or not session:
+            return None, ""
+        if session not in self._recorded:
+            why = self._record_error or "its record was not written to the state directory"
+            return None, why
+        if not self._record_still_holds(session):
+            why = "its record in the state directory was removed or changed during the session"
+            return None, why
+        return f"{session}:{self._nonce}", ""
 
     def _labels(self) -> tuple[str, str]:
         if not self._connected:

@@ -97,8 +97,12 @@ class Block:
 
 @dataclass(frozen=True)
 class Finish:
+    """Finish: the ``finished`` event, then ``teardown`` seconds of clean-up before the result
+    is handed back (as an adapter's disconnect and reaping would take)."""
+
     text: str = "done"
     structured_output: Any = None
+    teardown: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -310,6 +314,7 @@ class FakeSession:
                     return
             elif isinstance(step, Finish):
                 self.emit(FinishedEvent(step.text, step.structured_output))
+                time.sleep(step.teardown)
                 self._finish(
                     COMPLETED,
                     summary=step.text,

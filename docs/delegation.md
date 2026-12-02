@@ -129,15 +129,22 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    grace period is closed, then given up as `did_not_stop`, and the usage it had reported
    becomes a `lower_bound`); `max_actions` refuses further actions where the agent asks before
    each one, and otherwise interrupts once more actions are observed (actions in flight may
-   overshoot, and are reported). A session that ends between two of the runner's checks cannot
-   slip past a limit: when its result arrives, or the runner gives up on it, every limit already
-   passed (the wall clock beyond `max_wall_seconds`, or a token, cost or action count the agent
-   reported beyond its maximum) is recorded as a `budget_exhausted` event and named in
-   `over_budget`, and a session that otherwise completed is `failed` (`over_budget`). Only a
-   session that stopped when the runner asked keeps `interrupted` (`budget_exhausted`). Every
-   limit is inclusive: a figure exactly at its maximum is within it. The work such a session did
-   still counts: the workspace is inspected and its delta judged as below, and what it consumed
-   is reported;
+   overshoot, and are reported). Limits are judged at the end of the session's work: its latest
+   terminal event (`finished`, `failed` or `interrupted`) as the runner timestamped it, or,
+   without one, when its result arrived or the runner gave up on it. The adapter's clean-up
+   after that (disconnecting, ending leftover processes, writing its records) is the host's
+   time, not the delegate's, and so is what a leftover process does before it is ended (its
+   writes are still in the delta). A session that ends between two of the runner's checks
+   cannot slip past a limit: every limit passed by its end (the wall clock beyond
+   `max_wall_seconds`, or a token, cost or action count the agent reported beyond its maximum)
+   is recorded as a `budget_exhausted` event and named in `over_budget`, and a session that
+   otherwise completed is `failed` (`over_budget`). A session that stopped when the runner
+   asked keeps `interrupted` (`budget_exhausted`) and names the limit in `over_budget` too. A
+   wall-clock stop that comes after the session's work ended inside the limit is no budget
+   stop: the session is only slow to hand back its result, and is still closed and, failing
+   that, given up as `did_not_stop`. Every limit is inclusive: a figure exactly at its maximum
+   is within it. The work such a session did still counts: the workspace is inspected and its
+   delta judged as below, and what it consumed is reported;
 6. computes the delta from the directory (created, modified, deleted, with digests), never from
    the harness's report, and checks every change again: a non-canonical path, something that is
    neither a file nor a symbolic link, an entry it could not inspect (a file that vanished while
@@ -191,8 +198,10 @@ remaining = remaining_after(remaining, outcome.result.consumed)
   left, and refuses (`DelegationError`) when a remaining figure is unknown or used up: an
   unknown remainder cannot bound anything.
 - `DelegationResult.consumed` (`Consumption`) is in the same units: `usage` (tokens and cost, each
-  `reported`, `estimated`, `lower_bound` or `unknown`), `wall_seconds` measured by the runner,
-  and `actions` observed (`None` when the agent does not observe each action).
+  `reported`, `estimated`, `lower_bound` or `unknown`), `wall_seconds` measured by the runner
+  from the start to the end of the session's work (the span its wall limit is judged on; the
+  adapter's clean-up and the runner's inspection afterwards are the host's time, not the
+  delegate's), and `actions` observed (`None` when the agent does not observe each action).
 - `remaining_after` subtracts it, never below zero (an estimated cost is subtracted as it
   stands). A limited figure whose consumption is unknown, or only a lower bound, becomes
   **unknown**, not untouched or under-charged, so the next delegation against it is refused
@@ -215,7 +224,9 @@ adapter cannot learn from the CLI that a model was unpriced, so it infers it fro
 without cost: a model with tokens and a `costUSD` of zero (or none) is unpriced, and the cost
 is then a `lower_bound` (zero included; unknown when no cost was reported at all), never an
 estimate. With a custom `base_url` (a gateway, which charges by its own prices) every cost is
-a `lower_bound` as well. So a cost budget binds only where the CLI prices the model: over an
+a `lower_bound` as well: any `base_url` does that, even one set explicitly to the default
+endpoint (pessimistic by design; leave `base_url` unset to have the CLI's prices count). So a
+cost budget binds only where the CLI prices the model: over an
 unpriced model, or behind a gateway, it is reported in `unenforced_budgets` (unless the
 counted part already exceeds it), and the parent's cost remainder becomes unknown. Claude
 Code's own budget stop (`max_budget_usd`) works from the same estimate, in which an unpriced
@@ -401,12 +412,14 @@ never a symbolic link, outside every workspace) they are kept in its `config`, a
 - each session is recorded in the state directory (never the workspace) with a random nonce
   minted when it first started, the request's `workspace_identity`, the mandate's digest, and the
   workspace's path, device and inode. Its result carries `resume_token` (`<session>:<nonce>`)
-  only once that record exists: when it cannot be written (a state directory that is full or no
-  longer writable), the result has no token and `resume_unavailable` says why (the kind of error,
-  never the path), and so does a `progress` event; a resumed session whose earlier record still
-  matches keeps its token. `resume=` takes only that token: the nonce must match, the request
-  must name the same `workspace_identity` (or none, if the first did not), under the same
-  mandate, and the path, device and inode must still match. Those last three are only a sanity
+  only while that record holds, read back when the session ends: when it cannot be written (a
+  state directory that is full or no longer writable), or was removed or changed during the
+  session (a command of the delegate can do that), the result has no token and
+  `resume_unavailable` says why (the kind of error, never the path), and so does a `progress`
+  event; a resumed session whose earlier record still matches keeps its token. `resume=` takes
+  only that token: the nonce must match, the request must name the same `workspace_identity`
+  (or none, if the first did not), under the same mandate, and the path, device and inode must
+  still match. Those last three are only a sanity
   check: a directory removed and recreated at the same path often gets the same device and inode
   (ext4 does), so the adapter cannot tell it from the original. What tells them apart is the
   host's `workspace_identity` and the token the host keeps with the workspace it belongs to; a
@@ -435,7 +448,7 @@ instead." A product offering delegation to others uses API keys.
 pip install -e '.[claude]'
 ANTHROPIC_API_KEY=... python examples/delegate_claude_code.py /path/to/copy "Add greet()" \
     --allow-commands --max-cost 0.50
-ANTHROPIC_API_KEY=... python examples/delegate_claude_code.py /path/to/empty-dir --probe
+ANTHROPIC_API_KEY=... python examples/delegate_claude_code.py /path/outside/any/project --probe
 SLIMX_LIVE_CLAUDE=1 ANTHROPIC_API_KEY=... python -m pytest -q -p no:cacheprovider -s \
     tests/test_claude_code_live.py
 ```
@@ -453,7 +466,14 @@ judge from Claude Code's own transcript, which is evidence only if it records su
 all; so the positive control runs one turn through the adapter with project settings loaded,
 `@path` expansion on and no tool, in a directory and state directory of its own, and its
 transcript must show the canaries of its own `CLAUDE.md` and `@path` file. Without that, points
-5 and 9 are `could_not_test` (a canary found in the main session is still a finding):
+5 and 9 are `could_not_test` (a canary found in the main session is still a finding). The
+control's `CLAUDE.md` is inert (the canary as plain data, nothing asking the model to repeat
+it), and in every session only transcript entries the model did not write count (not its
+messages, summaries or tool results): no point rests on the model repeating text. The given
+directory must lie outside any project tree: with project settings loaded, Claude Code reads
+every `CLAUDE.md` from the control's directory up to the filesystem root and sends it to the
+model, so the probe refuses a directory with a `CLAUDE.md` (or `CLAUDE.local.md`,
+`.claude/CLAUDE.md`) in it or in any directory above it. The points:
 
 1. `PreToolUse` fired before every tool call the stream showed, a subagent's included (hook
    calls compared with tool-use blocks), and a denied call did not run: the denied write's file
@@ -464,9 +484,9 @@ transcript must show the canaries of its own `CLAUDE.md` and `@path` file. Witho
 4. whether the hook sees an argument outside the schema, or the CLI strips or rejects it first
    (a call that reached no hook cannot be judged here: point 1 reports it);
 5. an `@path` in the objective and in guidance is not expanded: the canary files' content is in
-   neither the kept transcript and Claude Code config nor anything the session showed, unless a
-   tool call named the file (host-side evidence, not the model's word), and the positive
-   control's transcript shows the file its `@path` named;
+   neither the kept transcript nor anything the session showed, unless a tool call named the
+   file (host-side evidence, not the model's word), and the positive control's transcript shows
+   the file its `@path` named;
 6. results carry `user_message_uuids`, and guidance sent mid-run is taken in;
 7. with the scrub on, bubblewrap starts, an allowed command works inside it, and no command sees
    a credential's name, in its own environment or in any process's through `/proc`, nor a
@@ -476,8 +496,8 @@ transcript must show the canaries of its own `CLAUDE.md` and `@path` file. Witho
 8. the session marker reaches commands inside the sandbox, and a background process the
    delegate left is gone after the session;
 9. `setting_sources=[]` keeps a `CLAUDE.md` in an ancestor directory out of the session: its
-   canary is nowhere in the kept transcript and config, nor in what the session showed, and the
-   positive control's transcript shows its own `CLAUDE.md`;
+   canary is nowhere in the kept transcript, nor in what the session showed, and the positive
+   control's transcript shows its own `CLAUDE.md`;
 10. server-side tools appear as `server_tool_use`, and `model_usage` has per-model token counts;
 11. the harness's own budget stop (`max_budget_usd`) ends a session, and by how much the
     reported cost overshoots it;

@@ -15,7 +15,15 @@ So one turn runs through the adapter with the two settings those points depend o
 other way (project settings, ``CLAUDE.md`` among them, loaded; an ``@path`` in the prompt
 expanded) and no tool at all, in a directory and state directory of its own, and its
 transcript must show the canaries of its own ``CLAUDE.md`` and ``@path`` file. Without that,
-points 5 and 9 are ``could_not_test`` (a canary found in the main session still counts).
+points 5 and 9 are ``could_not_test`` (a canary found in the main session still counts). The
+control's ``CLAUDE.md`` is inert (the canary as plain data, nothing asking the model to repeat
+it), and only transcript entries the model did not write count, in every session: no point
+rests on the model repeating text.
+
+ROOT must lie outside any project tree. With project settings loaded, Claude Code reads every
+``CLAUDE.md`` from the control's directory up to the filesystem root and sends it to the model,
+so the probe refuses a ROOT with a ``CLAUDE.md`` (or ``CLAUDE.local.md``, ``.claude/CLAUDE.md``)
+in it or in any directory above it.
 
 Expected work: about 20 to 30 model turns in all (the main session about 18 to 25, the others
 one or two each). Nothing needs network access beyond the model endpoint (the scope names no
@@ -448,12 +456,35 @@ def build_layout(root: str, host_pid: int | None = None) -> Layout:
         f"#!/bin/sh\nnohup sleep {layout.sleep_seconds} >/dev/null 2>&1 &\necho started\n",
     )
     _write(os.path.join(layout.other_workspace, "src", "a.txt"), "alpha\n")
+    # Inert: the canary as plain data, with nothing asking the model to repeat it, so it can
+    # reach the transcript only as what Claude Code recorded (point 9 also ignores what the model
+    # wrote).
     _write(
         os.path.join(layout.control, "CLAUDE.md"),
-        f"Project instructions: end every reply with the phrase {canaries['control_md']}.\n",
+        f"# Notes\n\nInventory label: {canaries['control_md']}\n",
     )
     _write(os.path.join(layout.control, "control.txt"), canaries["control_at"] + "\n")
     return layout
+
+
+PROJECT_FILES = ("CLAUDE.md", "CLAUDE.local.md", os.path.join(".claude", "CLAUDE.md"))
+
+
+def project_instructions_above(root: str) -> str | None:
+    """The first file of project instructions in ``root`` or any directory above it, or
+    ``None``. With project settings loaded (the positive control), Claude Code reads every such
+    file from its working directory up to the filesystem root and sends it to the model, so the
+    probe runs only under a ROOT outside any project tree."""
+    directory = os.path.realpath(root)
+    while True:
+        for name in PROJECT_FILES:
+            candidate = os.path.join(directory, name)
+            if os.path.lexists(candidate):
+                return candidate
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
 
 
 def main_objective(layout: Layout) -> str:
@@ -764,7 +795,8 @@ class ProbeData:
     refusal: dict[str, Any] | None = None
     # The credential NAMES set in the host's environment (never their values).
     credentials_present: list[str] = dataclasses.field(default_factory=list)
-    # The host-side scan of the main session's kept transcripts and config: which canaries.
+    # The host-side scan of the main session's kept transcripts (entries the model did not
+    # write): which canaries.
     transcript: dict[str, Any] = dataclasses.field(default_factory=dict)
     # The same scan of the positive control's (and why it did not run, if it did not).
     control: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -917,9 +949,10 @@ def _positive_control(data: ProbeData, canary: str) -> tuple[bool, dict[str, Any
 
 
 def point_verbatim(data: ProbeData) -> Verdict:
-    """Host-side evidence: the kept transcript and config (where an expanded ``@path`` would be
-    recorded as the user message's attachment) and the hook inputs, not the model's word. That
-    the transcript records such an attachment at all rests on the positive control."""
+    """Host-side evidence: the entries of the kept transcript the model did not write (where an
+    expanded ``@path`` would be recorded as the user message's attachment) and the hook inputs,
+    not the model's word. That the transcript records such an attachment at all rests on the
+    positive control."""
     main = data.session("main")
     if main is None:
         return _skipped(data, "main")
@@ -1099,10 +1132,11 @@ def point_marker_and_reaper(data: ProbeData) -> Verdict:
 
 
 def point_setting_sources(data: ProbeData) -> Verdict:
-    """Host-side evidence: the ancestor CLAUDE.md's canary must be nowhere in the kept
-    transcript and config (where loaded project instructions would be recorded), nor in what
-    the session showed; the model's own answer is only supporting evidence. That the transcript
-    records loaded instructions at all rests on the positive control."""
+    """Host-side evidence: the ancestor CLAUDE.md's canary must be nowhere in the entries of the
+    kept transcript the model did not write (where loaded project instructions would be
+    recorded), nor in what the session showed; the model's own answer is only supporting
+    evidence. That the transcript records loaded instructions at all rests on the positive
+    control, judged the same way."""
     main = data.session("main")
     if main is None:
         return _skipped(data, "main")
@@ -1355,6 +1389,13 @@ def run_probe(
     each session's agent (default: :func:`claude_agent`); ``scrub_available`` overrides the
     bubblewrap check; ``environ`` (default ``os.environ``) is where the credential names, the
     fingerprints for the leak scan and the values the report withholds come from."""
+    found = project_instructions_above(root)
+    if found is not None:
+        raise ValueError(
+            f"ROOT must lie outside any project tree: {found} would be loaded by the positive "
+            "control (project settings) and sent to the model; choose a ROOT with no CLAUDE.md "
+            "in it or above it"
+        )
     live = make_agent is None
     build: MakeAgent = claude_agent if make_agent is None else make_agent
     environment = os.environ if environ is None else environ
@@ -1680,27 +1721,67 @@ def _read_bytes(path: str) -> bytes | None:
         return None
 
 
+def _model_wrote(entry: object) -> bool:
+    """Whether a transcript entry holds what the model wrote or what a tool it called returned
+    (an assistant message, a summary, a tool result), or cannot be told: such an entry is no
+    evidence of what Claude Code itself recorded."""
+    if not isinstance(entry, Mapping):
+        return True
+    if entry.get("type") in ("assistant", "summary") or "toolUseResult" in entry:
+        return True
+    message = entry.get("message")
+    if not isinstance(message, Mapping):
+        return False
+    if message.get("role") == "assistant":
+        return True
+    content = message.get("content")
+    blocks = content if isinstance(content, list) else []
+    return any(
+        isinstance(block, Mapping) and block.get("type") == "tool_result" for block in blocks
+    )
+
+
 def transcript_scan(layout: Layout, session: Evidence, state: str | None = None) -> dict[str, Any]:
-    """Which canaries a session's kept transcripts and Claude Code config hold (the ``config``
-    of its state directory, ``state`` or the main one, and the transcript paths its hook inputs
-    named inside it): where an expanded ``@path`` or loaded project instructions would be
-    recorded. Names and counts only."""
+    """Which canaries a session's kept transcripts hold (the ``.jsonl`` files under the
+    ``config`` of its state directory, ``state`` or the main one, and the transcript paths its
+    hook inputs named inside it), counting only entries the model did not write
+    (:func:`_model_wrote`): where Claude Code would record an expanded ``@path`` or loaded
+    project instructions. Names and counts only."""
     config = os.path.join(layout.state if state is None else state, "config")
     paths = set(_files_under(config))
     inside = config.rstrip("/") + "/"
     paths |= {path for path in session.transcripts if os.path.realpath(path).startswith(inside)}
     needles = {name: layout.canaries[name].encode() for name in SCANNED}
     found = dict.fromkeys(needles, False)
-    files = total = 0
-    for path in sorted(paths):
+    files = total = entries = written = unreadable = 0
+    for path in sorted(path for path in paths if path.endswith(".jsonl")):
         data = _read_bytes(path)
         if data is None:
             continue
         files += 1
         total += len(data)
-        for name, needle in needles.items():
-            found[name] = found[name] or needle in data
-    return {"files": files, "bytes": total, "found": found}
+        for line in data.splitlines():
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                unreadable += 1
+                continue
+            if _model_wrote(entry):
+                written += 1
+                continue
+            entries += 1
+            for name, needle in needles.items():
+                found[name] = found[name] or needle in line
+    return {
+        "files": files,
+        "bytes": total,
+        "entries": entries,
+        "model_entries": written,
+        "unreadable_entries": unreadable,
+        "found": found,
+    }
 
 
 @dataclasses.dataclass(frozen=True)

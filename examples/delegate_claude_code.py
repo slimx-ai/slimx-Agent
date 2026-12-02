@@ -32,10 +32,12 @@ Exit status: 0 completed; 1 failed or interrupted; 2 a change outside the mandat
 
 ``--probe`` answers, with evidence, what only a live run can establish (``claude_code_probe.py``
 beside this script lists the points): it builds a small layout under ROOT (an empty directory it
-may write to), runs up to five short sessions (about 20 to 30 model turns in all), prints one
-JSON object (``{"probe": {point: {expectation, status, evidence}}, "leaks": [...], ...}``) and
-removes the layout unless ``--keep``, after scanning it for the credential and the canary either
-way. ``--max-cost`` (default 1.50) is a planned ceiling, not a hard bound: the caps plus one
+may write to, outside any project tree: its positive control loads project instructions, which
+Claude Code reads from its directory up to the filesystem root and sends to the model, so a ROOT
+with a ``CLAUDE.md`` in it or above it is refused), runs up to five short sessions (about 20 to
+30 model turns in all), prints one JSON object (``{"probe": {point: {expectation, status,
+evidence}}, "leaks": [...], ...}``) and removes the layout unless ``--keep``, after scanning it
+for the credential and the canary either way. ``--max-cost`` (default 1.50) is a planned ceiling, not a hard bound: the caps plus one
 reserved turn per session (``--turn-cost``, default 0.10) add up to it, and only a single turn
 that costs more than ``--turn-cost`` can take the spend past it (worst case: max-cost + 5 x the
 excess), as long as Claude Code prices the model (``claude_code_probe.py`` states both). It
@@ -125,7 +127,13 @@ def main(
     argv: list[str] | None = None, *, agent: Any = None, probe_agent: Any = None, scrub: Any = None
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("workspace")
+    parser.add_argument(
+        "workspace",
+        help=(
+            "the workspace; with --probe, ROOT: an empty directory outside any project tree "
+            "(no CLAUDE.md in it or above it)"
+        ),
+    )
     parser.add_argument("objective", nargs="?")
     parser.add_argument("--allow-commands", action="store_true")
     parser.add_argument("--model")
