@@ -739,6 +739,17 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     and after the run the inspection is incomplete and the file an `uninspectable` violation.
     Both messages name the entries (workspace-relative, each as a JSON string, the first five
     and then how many more).
+  - The workspace root and the usage (review of the pull request's sixth head). The workspace's
+    identity (the directory itself, by device and inode) is pinned before the run and must
+    hold before the post-run walk, as the directory it lists, and after it: a root renamed away
+    and recreated, or swapped for a link, is a violation of its own (`workspace_replaced`), the
+    result is `failed`, and no delta is computed from the other tree. Every walk opens each
+    directory without following a link and checks it is the one listed, and reads files and
+    links through their directory's descriptor, so an entry swapped during the walk is an
+    error, never followed. The settled usage is never below the greatest cumulative figure the
+    agent reported: a lower final figure is replaced by it as a `lower_bound` and recorded as
+    `adapter_contract`, as is a cumulative counter that goes down; budgets and `consumed` use
+    the settled figures. `WorkspaceSnapshot` gains `root`, and `directory_identity` is new.
 
 ### Changed
 

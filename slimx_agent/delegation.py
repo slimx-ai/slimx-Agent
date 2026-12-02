@@ -182,6 +182,8 @@ REASON_UNINSPECTABLE: Final = "uninspectable"
 # runner record it forged); and a host capability called after the runner stopped the session.
 REASON_ADAPTER_CONTRACT: Final = "adapter_contract"
 REASON_STOPPED: Final = "delegation_stopped"
+# The workspace itself was replaced (renamed away and recreated, or swapped for a link).
+REASON_WORKSPACE_REPLACED: Final = "workspace_replaced"
 _NOT_JSON: Final = "Its arguments are not plain JSON values."
 
 _POLICY_TEXT: dict[str, str] = {
@@ -204,6 +206,10 @@ _POLICY_TEXT: dict[str, str] = {
     ),
     REASON_ADAPTER_CONTRACT: "The host did not approve this call, so it is refused.",
     REASON_STOPPED: "This delegation was stopped, so no host capability runs any more.",
+    REASON_WORKSPACE_REPLACED: (
+        "The workspace itself was replaced during the run (renamed away and recreated, or "
+        "swapped for a link), so nothing in it was compared."
+    ),
 }
 
 ASK_PREFIX: Final = "needs a person's approval: "
@@ -1428,9 +1434,35 @@ def _link_escapes(root: str, path: str, target: str) -> bool:
 # --------------------------------------------------------------------------- snapshots
 
 
-def _file_digest(path: str) -> str:
+_NO_FOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_FILE_READ: Final[int] = os.O_RDONLY | _NO_FOLLOW | getattr(os, "O_NONBLOCK", 0)
+_DIRECTORY_READ: Final[int] = os.O_RDONLY | _NO_FOLLOW | getattr(os, "O_DIRECTORY", 0)
+
+
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def directory_identity(path: str | os.PathLike[str]) -> tuple[int, int] | None:
+    """The device and inode of the directory ``path`` names, or ``None`` when it names no
+    directory, or names one through a symbolic link as its last component."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return _identity(info) if stat.S_ISDIR(info.st_mode) else None
+
+
+def _file_digest(name: str, expected: os.stat_result, directory: int) -> str:
+    """The digest of the regular file the walk saw as ``name`` in the open ``directory``
+    (``expected``, its ``lstat``): opened there without following a link and checked to be that
+    same file, so an entry swapped for a link, a FIFO or another file after it was seen is an
+    error, never hashed."""
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
+    with os.fdopen(os.open(name, _FILE_READ, dir_fd=directory), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or _identity(info) != _identity(expected):
+            raise OSError("the entry changed while it was inspected")
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return "sha256:" + digest.hexdigest()
@@ -1454,10 +1486,12 @@ class SnapshotLimits:
 class WorkspaceSnapshot:
     """One inspection: the state of every path it could see, and ``incomplete``, why it could
     not see everything (empty when it did). Entries it could not inspect (a vanished file, an
-    unlistable directory) are states of kind ``error``."""
+    unlistable directory) are states of kind ``error``. ``root`` is the device and inode of the
+    directory it listed as the workspace (``None`` when it could not open it)."""
 
     states: Mapping[str, FileState]
     incomplete: str = ""
+    root: tuple[int, int] | None = None
 
     @property
     def complete(self) -> bool:
@@ -1472,10 +1506,13 @@ def _entry_stat(entry: os.DirEntry[str]) -> os.stat_result:
     return entry.stat(follow_symlinks=False)
 
 
-def _state(entry: os.DirEntry[str], info: os.stat_result, budget: list[int]) -> FileState:
-    """The state of one non-directory entry; ``budget`` holds the bytes left to hash."""
+def _state(
+    entry: os.DirEntry[str], info: os.stat_result, budget: list[int], directory: int
+) -> FileState:
+    """The state of one non-directory entry of the open ``directory``; ``budget`` holds the
+    bytes left to hash."""
     if stat.S_ISLNK(info.st_mode):
-        target = os.readlink(entry.path)
+        target = os.readlink(entry.name, dir_fd=directory)
         text = target.encode("utf-8", "surrogateescape")
         return FileState("symlink", "sha256:" + hashlib.sha256(text).hexdigest(), target=target)
     if not stat.S_ISREG(info.st_mode):
@@ -1485,7 +1522,7 @@ def _state(entry: os.DirEntry[str], info: os.stat_result, budget: list[int]) -> 
         return FileState("file", f"unhashed:{info.st_size}:{info.st_mtime_ns}", executable)
     budget[0] -= info.st_size
     try:
-        digest = _file_digest(entry.path)
+        digest = _file_digest(entry.name, info, directory)
     except OSError as exc:
         # Not a state the delta can compare: a file rewritten while unreadable and given back
         # its size, time and mode would look unchanged. An inspection error, like an
@@ -1501,46 +1538,66 @@ def inspect_workspace(
     its state, walked iteratively without following symbolic links; ``.git`` and everything else
     is included. An entry that cannot be inspected is recorded as an ``error`` state, never
     raised; past a cap (``limits``) the inspection stops early and says why in ``incomplete``.
-    Empty directories are not tracked."""
+    Empty directories are not tracked.
+
+    Each directory is opened without following a link and must be the directory its parent's
+    listing showed (device and inode), and each file is read through its directory's descriptor
+    and must be the file the listing showed: an entry swapped while the walk ran is an error,
+    never followed elsewhere. The snapshot's ``root`` is the directory it listed."""
     caps = limits or SnapshotLimits()
     root = os.path.realpath(os.fspath(workspace))
     states: dict[str, FileState] = {}
     reasons: list[str] = []
     budget = [caps.max_bytes]
     entries_seen = 0
-    pending: list[tuple[str, int]] = [("", 0)]
+    listed_root: tuple[int, int] | None = None
+    pending: list[tuple[str, int, tuple[int, int] | None]] = [("", 0, None)]
     while pending:
-        prefix, depth = pending.pop()
+        prefix, depth, expected = pending.pop()
         try:
-            with os.scandir(f"{root}/{prefix}" if prefix else root) as listing:
-                entries = sorted(listing, key=lambda entry: entry.name)
+            directory = os.open(f"{root}/{prefix}" if prefix else root, _DIRECTORY_READ)
         except OSError as exc:
             states[prefix] = FileState("error", f"unlistable:{type(exc).__name__}")
             continue
-        for entry in entries:
-            entries_seen += 1
-            if entries_seen > caps.max_entries:
-                reasons.append(f"it holds more than {caps.max_entries} entries")
-                pending.clear()
-                break
-            relative = f"{prefix}/{entry.name}" if prefix else entry.name
+        try:
+            seen = _identity(os.fstat(directory))
+            if expected is not None and seen != expected:
+                states[prefix] = FileState("error", "unlistable:replaced")
+                continue
+            if not prefix:
+                listed_root = seen
             try:
-                info = _entry_stat(entry)
-                if stat.S_ISDIR(info.st_mode):
-                    if depth + 1 > caps.max_depth:
-                        states[relative] = FileState("error", "too_deep")
-                        message = f"a directory is nested more than {caps.max_depth} deep"
-                        if message not in reasons:
-                            reasons.append(message)
-                    else:
-                        pending.append((relative, depth + 1))
-                    continue
-                states[relative] = _state(entry, info, budget)
+                with os.scandir(directory) as listing:
+                    entries = sorted(listing, key=lambda entry: entry.name)
             except OSError as exc:
-                states[relative] = FileState("error", f"uninspectable:{type(exc).__name__}")
+                states[prefix] = FileState("error", f"unlistable:{type(exc).__name__}")
+                continue
+            for entry in entries:
+                entries_seen += 1
+                if entries_seen > caps.max_entries:
+                    reasons.append(f"it holds more than {caps.max_entries} entries")
+                    pending.clear()
+                    break
+                relative = f"{prefix}/{entry.name}" if prefix else entry.name
+                try:
+                    info = _entry_stat(entry)
+                    if stat.S_ISDIR(info.st_mode):
+                        if depth + 1 > caps.max_depth:
+                            states[relative] = FileState("error", "too_deep")
+                            message = f"a directory is nested more than {caps.max_depth} deep"
+                            if message not in reasons:
+                                reasons.append(message)
+                        else:
+                            pending.append((relative, depth + 1, _identity(info)))
+                        continue
+                    states[relative] = _state(entry, info, budget, directory)
+                except OSError as exc:
+                    states[relative] = FileState("error", f"uninspectable:{type(exc).__name__}")
+        finally:
+            os.close(directory)
     if budget[0] < 0 or any(state.digest.startswith("unhashed:") for state in states.values()):
         reasons.append(f"its files hold more than {caps.max_bytes} bytes")
-    return WorkspaceSnapshot(states, "; ".join(reasons))
+    return WorkspaceSnapshot(states, "; ".join(reasons), listed_root)
 
 
 def snapshot_workspace(
@@ -1822,7 +1879,16 @@ class DelegationRun:
         self.policy = policy
         self.capabilities = agent.capabilities
         self._limits = snapshot_limits
+        # The workspace's identity is pinned here (the directory, not a link to one: device and
+        # inode) and must still hold before and after the post-run walk (:meth:`_inspect`).
+        self._root_identity = directory_identity(policy.root)
         before = inspect_workspace(policy.root, snapshot_limits)
+        if (
+            self._root_identity is None
+            or before.root != self._root_identity
+            or directory_identity(policy.root) != self._root_identity
+        ):
+            raise DelegationError("the workspace changed while it was inspected before the run")
         if not before.complete or before.errors:
             why = _incomplete(before.incomplete, before.errors)
             raise DelegationError(
@@ -1855,6 +1921,10 @@ class DelegationRun:
         self._allowed = 0  # distinct actions the host allowed (the action budget counts them)
         self._observed = 0  # actions the agent reported as taken
         self._usage: DelegateUsage | None = None
+        # The greatest cumulative token and cost figures the agent reported: the settled usage
+        # is never below them (:meth:`_at_least_observed`).
+        self._most_tokens: int | None = None
+        self._most_cost: float | None = None
         self._budget_stop: BudgetEvent | None = None
         # When the session said its work ended: the latest terminal event it emitted (finished,
         # failed, interrupted), and the latest sign of work (a decision, an approval request, an
@@ -1898,8 +1968,47 @@ class DelegationRun:
         """Record that the adapter broke the runner's contract: a refusal with reason code
         ``adapter_contract``, and no per-action control for the result."""
         with self._lock:
-            self._breaches.append(reason)
-            self._refused.append(Refusal(kind, tool, reason, REASON_ADAPTER_CONTRACT, reason))
+            self._breach_held(kind, tool, reason)
+
+    def _breach_held(self, kind: str, tool: str, reason: str) -> None:
+        """:meth:`_breach`, with the lock already held."""
+        self._breaches.append(reason)
+        self._refused.append(Refusal(kind, tool, reason, REASON_ADAPTER_CONTRACT, reason))
+
+    def _note_most(self, usage: DelegateUsage) -> None:
+        """Keep the greatest cumulative figures reported (with the lock held). A cumulative
+        counter that goes down is the adapter contradicting itself: a breach."""
+        if usage.tokens is not None:
+            if self._most_tokens is not None and usage.tokens < self._most_tokens:
+                said = f"its tokens figure went down from {self._most_tokens} to {usage.tokens}"
+                self._breach_held(OTHER, "usage", said)
+            self._most_tokens = max(usage.tokens, self._most_tokens or 0)
+        if usage.cost is not None:
+            if self._most_cost is not None and usage.cost < self._most_cost:
+                said = f"its cost figure went down from {self._most_cost:g} to {usage.cost:g}"
+                self._breach_held(OTHER, "usage", said)
+            self._most_cost = max(usage.cost, self._most_cost or 0.0)
+
+    def _at_least_observed(self, usage: DelegateUsage) -> DelegateUsage:
+        """``usage`` with each figure no lower than the greatest cumulative one reported during
+        the run: a final figure below it is replaced by it, as a ``lower_bound``, and recorded as
+        a breach (the adapter contradicted itself); a final figure that is unknown takes it, as a
+        ``lower_bound``. Budgets are judged on what this returns."""
+        with self._lock:
+            figures = (
+                (TOKENS, usage.tokens, usage.tokens_basis, self._most_tokens),
+                (COST, usage.cost, usage.cost_basis, self._most_cost),
+            )
+            settled: list[tuple[Any, str]] = []
+            for name, value, basis, most in figures:
+                if most is not None and (value is None or value < most):
+                    if value is not None:
+                        said = f"its final {name} figure ({value:g}) is below its earlier {most:g}"
+                        self._breach_held(OTHER, "usage", said)
+                    value, basis = most, LOWER_BOUND
+                settled.append((value, basis))
+        (tokens, tokens_basis), (cost, cost_basis) = settled
+        return DelegateUsage(tokens, tokens_basis, cost, cost_basis)
 
     def _emit(self, event: DelegateEvent) -> None:
         if not isinstance(event, EVENT_CLASSES):
@@ -1916,6 +2025,7 @@ class DelegationRun:
             if isinstance(clean, UsageEvent):
                 self._usage = clean.usage
                 self._note_usage(clean.usage)
+                self._note_most(clean.usage)
             elif isinstance(clean, ActionEvent):
                 self._observed += 1
                 limit = self.request.budget.max_actions
@@ -2350,8 +2460,19 @@ class DelegationRun:
         with self._lock:
             self._finished = True
             self._stopped = True  # no host capability runs once the session is over
-        delta, incomplete = self._inspect()
+        delta, incomplete, replaced = self._inspect()
         violations = self.policy.check_delta(delta)
+        if replaced:
+            # Nothing in another tree is compared, and no deletion is reported: the workspace
+            # itself is what changed.
+            violations = (
+                Violation(
+                    ".",
+                    "replaced",
+                    REASON_WORKSPACE_REPLACED,
+                    _reason(REASON_WORKSPACE_REPLACED),
+                ),
+            )
         with self._lock:
             last_usage = self._usage
         usage = raw.usage
@@ -2360,6 +2481,7 @@ class DelegationRun:
             # the session gave no result at all (the runner gave up on it), it is only a lower
             # bound: the cut-off turn's usage is missing.
             usage = last_usage if final else lower_bound(last_usage)
+        usage = self._at_least_observed(usage)
         # Every limit passed by the session's end (the one the runner stopped it for included:
         # a recorded count, or the wall clock, which its end lies beyond).
         passed = self._crossed(end)
@@ -2408,6 +2530,8 @@ class DelegationRun:
                 ERROR_POLICY_VIOLATION,
                 f"{len(violations)} change(s) outside what the delegation allowed",
             )
+        if replaced:
+            error = DelegateError(ERROR_POLICY_VIOLATION, _reason(REASON_WORKSPACE_REPLACED))
         if incomplete:
             status = FAILED
             error = DelegateError(
@@ -2456,21 +2580,30 @@ class DelegationRun:
             if maximum is not None and figure not in flagged and basis in (UNKNOWN, LOWER_BOUND)
         )
 
-    def _inspect(self) -> tuple[WorkspaceDelta, str]:
-        """The delta against the pre-run snapshot and why the post-run inspection was
-        incomplete (empty when it was not). Never raises. An inspection is incomplete when it
-        stopped at a cap, or met an entry it could not inspect (an unlistable directory, an entry
-        that vanished while it looked). A deletion it could not verify is not reported: after a
-        cap none is (a path it did not reach cannot be told from a deleted one); after an error,
-        none under the entry it could not inspect."""
+    def _inspect(self) -> tuple[WorkspaceDelta, str, bool]:
+        """The delta against the pre-run snapshot, why the post-run inspection was incomplete
+        (empty when it was not), and whether the workspace itself was replaced. Never raises.
+
+        The workspace must still be the directory pinned before the run (device and inode, and
+        not a link) before the walk, as the directory the walk listed, and after it; otherwise
+        it was replaced or re-pointed, and no delta is computed from whatever the path names
+        now. An inspection is incomplete when it stopped at a cap, or met an entry it could not
+        inspect (an unlistable directory, an entry that vanished while it looked). A deletion it
+        could not verify is not reported: after a cap none is (a path it did not reach cannot be
+        told from a deleted one); after an error, none under the entry it could not inspect."""
+        root = self.policy.root
+        if directory_identity(root) != self._root_identity:
+            return WorkspaceDelta(), "", True
         try:
-            after = inspect_workspace(self.policy.root, self._limits)
+            after = inspect_workspace(root, self._limits)
         except Exception as exc:  # noqa: BLE001 - the outcome is still returned
-            return WorkspaceDelta(), f"the inspection failed ({type(exc).__name__})"
+            return WorkspaceDelta(), f"the inspection failed ({type(exc).__name__})", False
+        if after.root != self._root_identity or directory_identity(root) != self._root_identity:
+            return WorkspaceDelta(), "", True
         delta = workspace_delta(self._before.states, after.states)
         errors = after.errors
         if after.complete and not errors:
-            return delta, ""
+            return delta, "", False
 
         def unverified(change: FileChange) -> bool:
             if change.change != "deleted":
@@ -2483,7 +2616,7 @@ class DelegationRun:
             )
 
         kept = tuple(change for change in delta.changes if not unverified(change))
-        return WorkspaceDelta(kept), _incomplete(after.incomplete, errors)
+        return WorkspaceDelta(kept), _incomplete(after.incomplete, errors), False
 
     def _over_budget(self, usage: DelegateUsage, recorded: set[str]) -> list[tuple[str, str]]:
         """Each final usage figure over its limit, with a sentence naming its basis; recorded as

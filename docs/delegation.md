@@ -109,7 +109,8 @@ What the runner still takes on the adapter's word (recorded limits):
 - that `interrupt` and `close` really stop the harness (the runner gives up on a session that
   does not stop, as `did_not_stop`, but cannot end its processes);
 - how many actions an agent that does not ask reports (its action budget counts those reports);
-- usage figures and their basis;
+- usage figures and their basis (the runner never settles a figure below one the agent already
+  reported, but cannot know a figure it never reported);
 - when its work ended: the runner takes the later of its terminal event and its last decision,
   approval request, action or usage event (refusing decisions after the terminal event), so work
   it reports is on the clock, and work it does not report is not;
@@ -186,7 +187,12 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    readable baseline, a file rewritten while unreadable and given back its size, time and mode
    would look unchanged afterwards. The refusal names the entries (workspace-relative, each as a
    JSON string so a file name cannot add text of its own, the first five and then how many
-   more), and so does the post-run `inspection_incomplete` error below;
+   more), and so does the post-run `inspection_incomplete` error below. The workspace's own
+   identity is pinned here: the directory itself, not a link to one, by device and inode. Every
+   walk opens each directory without following a link and checks that it is the directory its
+   parent's listing showed, and reads each file and link through its directory's descriptor,
+   checking the file is the one listed: an entry swapped while the walk runs is an error, never
+   followed elsewhere;
 4. starts the session with the policy as `decide`, records every decision, refusal and event
    (bounded and redacted), and routes capability calls to host handlers, checking each call
    against the capability's schema again and against its own approvals (the adapter seam,
@@ -228,8 +234,17 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    above), and the delta and violations cover what was inspected. A deletion it could not
    verify is not reported: after a cap none is, since a path it did not reach cannot be told
    from a deleted one, and after an entry it could not inspect, none under that entry (the
-   entry itself is still a violation, `uninspectable`);
-7. checks the final usage against `max_tokens` and `max_cost`: a figure over its limit (a lower
+   entry itself is still a violation, `uninspectable`). Before the walk, as the directory the
+   walk listed, and after it, the workspace must still be the directory pinned at the start: one
+   renamed away and recreated, or swapped for a link (even to the original directory), is a
+   violation of its own (`workspace_replaced`, path `.`), the result is `failed`, and no delta is
+   computed from whatever the path names now, so no deletion is reported either;
+7. settles the usage: each figure is never below the greatest cumulative figure the agent
+   reported during the run. A final figure below it is replaced by it, as a `lower_bound`, and
+   recorded as `adapter_contract` (the adapter contradicted itself, as it does when a
+   cumulative counter it reports goes down); an unknown final figure takes it as a
+   `lower_bound`. Then checks the settled usage against `max_tokens` and `max_cost`: a figure
+   over its limit (a lower
    bound over it included) is recorded (`over_budget`, a `budget_exhausted` event, the error
    naming its basis), and a session that otherwise completed is `failed` (`over_budget`). For a
    harness that reports cost only at the end (Claude Code), the cost budget is checked after the
