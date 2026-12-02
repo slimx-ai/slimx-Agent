@@ -697,7 +697,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     a ROOT with project instructions in it or above it is refused. The docs say that any
     `base_url`, even the default endpoint's, leaves a cost budget unenforced.
   - The runner no longer trusts an adapter to order its calls (review of the pull request's
-    second head). `invoke` runs a host capability only for a call the runner itself approved,
+    third head). `invoke` runs a host capability only for a call the runner itself approved,
     with the same arguments, once, and not after a budget stop or the session's end; a call
     without an approval is refused and recorded with the new reason code `adapter_contract`
     (one after a stop as `delegation_stopped`), and the result then claims no `per_action`
@@ -716,25 +716,29 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     `delegation_stopped`, as host capability calls already were. The end of the session's work
     is the later of its terminal event and its last decision, approval request, action or usage
     event, so work an adapter reports after saying it finished is on the clock (the adapter's
-    own clean-up still is not). Arguments are compared in a canonical form that equates an
-    integral float and its integer (`1.0` and `1`), but not `true` and `1` or a string and a
-    number. The probe also refuses a ROOT with a `.claude/rules` directory in it or above it.
-    The docs list more of what the runner takes on the adapter's word (that the harness obeys a
-    refusal, gets only the allowlisted environment and stops when asked; the result's status,
-    summary and structured output) and two things only a live run shows (whether the CLI sends
-    a host capability exactly the allowed input; whether it reports a hook-denied call as a
-    failure).
-  - Asks at the same time, and unreadable files (review of the pull request's sixth head). Each
+    own clean-up still is not). Arguments are compared in a canonical form that equates only
+    what a JSON round trip may change (an integral float and its integer, `1.0` and `1`), not
+    `true` and `1` or a string and a number; a value that is not plain JSON matches nothing
+    (an action claiming one is refused as `invalid_arguments`). The probe also refuses a ROOT
+    with a `.claude/rules` directory in it or above it. The docs list more of what the runner
+    takes on the adapter's word (that the harness obeys a refusal, gets only the allowlisted
+    environment and stops when asked; the result's status, summary and structured output) and
+    two things only a live run shows (whether the CLI sends a host capability exactly the
+    allowed input; whether it reports a hook-denied call as a failure).
+  - Asks at the same time, and unreadable files (review of the pull request's fifth head). Each
     decision is committed under one lock with everything it depends on, checked again there:
     the stop, the action budget, the approvals by id and the host capability approvals. Two
     asks at once can no longer both take the last action, nor one action asked twice at once
     count twice, and a person's approval of a file is recorded for the delta check only when
     its decision is committed as allowed (`DelegatePolicy.judge` decides without recording;
     `record_approval` records; `decide` still does both). `DelegationRun.wait` may be called
-    from several threads. A file the inspection cannot read is now an inspection error (state
-    `error`, `unreadable:<error>`), not a file state: in the baseline the delegation refuses to
-    start, and after the run the inspection is incomplete and the file an `uninspectable`
-    violation.
+    from several threads, and from the host's `on_event`: events reach `on_event` once, in the
+    log's order, outside every lock of the run, those recorded while the outcome settles after
+    settlement. A file the inspection cannot read is now an inspection error (state `error`,
+    `unreadable:<error>`), not a file state: in the baseline the delegation refuses to start,
+    and after the run the inspection is incomplete and the file an `uninspectable` violation.
+    Both messages name the entries (workspace-relative, each as a JSON string, the first five
+    and then how many more).
 
 ### Changed
 

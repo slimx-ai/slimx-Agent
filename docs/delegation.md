@@ -68,11 +68,15 @@ adapter's:
   the arguments), so the approval is matched by capability and arguments. A call without one is
   refused (`adapter_contract`), recorded in `refused`, and the result claims no `per_action`
   control.
-- Arguments and claims are compared by a digest of a canonical form. It equates what a JSON
-  round trip may change: the order of keys, a key and its text (JSON keys are strings), a list
-  and a tuple, and an integral float and its integer (`1.0` and `1`; a JavaScript harness writes
-  `1.0` as `1`). It does not equate `true` and `1`, a string value and a number (`"1"` and `1`),
-  `null` and a missing key, or a non-integral float and anything else.
+- Arguments and claims are compared by a digest of a canonical form. It equates only what a JSON
+  round trip may change: the order of keys, an integer key and its text (JSON keys are
+  strings), a list and a tuple, and an integral float and its integer (`1.0` and `1`; a
+  JavaScript harness writes `1.0` as `1`). It does not equate `true` and `1`, a string and a
+  number (`"1"` and `1`), `null` and a missing key, or a non-integral float and anything else.
+  A value that is not plain JSON (a `Decimal`, bytes, a path, a set, a non-finite number, a key
+  that is neither a string nor an integer, two keys with the same text) matches nothing: an
+  action claiming one is refused (`invalid_arguments`), and a host capability called with one
+  does not run (`adapter_contract`).
 - An action id names what was approved under it (kind, tool and a digest of every claim). The
   same action asked about again before it ran (a hook and a permission callback, say) is one
   action, and so is the confirmation of an input the host changed; anything else under that id,
@@ -88,6 +92,10 @@ adapter's:
   a person, runs outside it). Two asks at once cannot both take the last action, one action
   asked about twice at once counts once, and a person's approval of a file counts for the delta
   check only when its decision is committed as allowed.
+- The host's `on_event` gets every recorded event once, in the log's order, from one thread at
+  a time and outside every lock of the run; the events recorded while the outcome settles reach
+  it after settlement. A callback may therefore call `wait()` (it gets the outcome),
+  `send_guidance()` or `interrupt()`, from any thread, the settling one included.
 
 What the runner still takes on the adapter's word (recorded limits):
 
@@ -176,7 +184,9 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    entries, bytes hashed); an inspection that cannot see everything, or that meets an entry it
    cannot inspect (an unlistable directory, a file it cannot read), refuses to start: without a
    readable baseline, a file rewritten while unreadable and given back its size, time and mode
-   would look unchanged afterwards;
+   would look unchanged afterwards. The refusal names the entries (workspace-relative, each as a
+   JSON string so a file name cannot add text of its own, the first five and then how many
+   more), and so does the post-run `inspection_incomplete` error below;
 4. starts the session with the policy as `decide`, records every decision, refusal and event
    (bounded and redacted), and routes capability calls to host handlers, checking each call
    against the capability's schema again and against its own approvals (the adapter seam,
@@ -214,11 +224,11 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    the workspace for inspection. The inspection never raises. It is incomplete when it stops at
    a cap, or meets an entry it cannot inspect (an unlistable directory, a file it cannot read,
    an entry that vanished while it looked): the result is then `failed`
-   (`inspection_incomplete`, "the workspace could not be fully inspected"), and the delta and
-   violations cover what was inspected. A deletion
-   it could not verify is not reported: after a cap none is, since a path it did not reach
-   cannot be told from a deleted one, and after an entry it could not inspect, none under that
-   entry (the entry itself is still a violation, `uninspectable`);
+   (`inspection_incomplete`, "the workspace could not be fully inspected", naming the entries as
+   above), and the delta and violations cover what was inspected. A deletion it could not
+   verify is not reported: after a cap none is, since a path it did not reach cannot be told
+   from a deleted one, and after an entry it could not inspect, none under that entry (the
+   entry itself is still a violation, `uninspectable`);
 7. checks the final usage against `max_tokens` and `max_cost`: a figure over its limit (a lower
    bound over it included) is recorded (`over_budget`, a `budget_exhausted` event, the error
    naming its basis), and a session that otherwise completed is `failed` (`over_budget`). For a

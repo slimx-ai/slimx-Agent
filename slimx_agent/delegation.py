@@ -60,11 +60,13 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import re
 import stat
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Final, Protocol
@@ -180,6 +182,7 @@ REASON_UNINSPECTABLE: Final = "uninspectable"
 # runner record it forged); and a host capability called after the runner stopped the session.
 REASON_ADAPTER_CONTRACT: Final = "adapter_contract"
 REASON_STOPPED: Final = "delegation_stopped"
+_NOT_JSON: Final = "Its arguments are not plain JSON values."
 
 _POLICY_TEXT: dict[str, str] = {
     REASON_OUTSIDE_WORKSPACE: "It reaches outside the delegated workspace.",
@@ -1700,29 +1703,66 @@ def _weaker(claimed: str, ceiling: str, order: Sequence[str]) -> str:
     return order[min(order.index(claimed), order.index(ceiling))]
 
 
+class NotJson(ValueError):
+    """A value that is not plain JSON where only JSON may be compared (an action's claims, a
+    host capability's arguments)."""
+
+
 def _canonical(value: object) -> object:
-    """The form two JSON-like values are compared in. It equates what a JSON round trip may
-    change: the order of keys, a key and its text (JSON keys are strings), a list and a tuple,
-    and an integral float and its integer (``1.0`` and ``1``: a JavaScript harness writes
-    ``1.0`` as ``1``); any other value is compared as its text. It does not equate ``true`` and
-    ``1``, a string value and a number (``"1"`` and ``1``), ``null`` and a missing key, or a
-    non-integral float and anything else."""
-    if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
+    """The form two JSON values are compared in. It equates only what a JSON round trip may
+    change: the order of keys, an integer key and its text (JSON keys are strings), a list and
+    a tuple, and an integral float and its integer (``1.0`` and ``1``: a JavaScript harness
+    writes ``1.0`` as ``1``). It does not equate ``true`` and ``1``, a string and a number
+    (``"1"`` and ``1``), ``null`` and a missing key, or a non-integral float and anything else.
+    A value that is not plain JSON (a ``Decimal``, bytes, a path, a set, a non-finite float, a
+    key that is neither a string nor an integer, two keys with the same text) raises
+    :class:`NotJson`: it matches nothing."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
         return value
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise NotJson("a non-finite number is not JSON")
         return int(value) if value.is_integer() else value
     if isinstance(value, Mapping):
-        return {str(key): _canonical(item) for key, item in value.items()}
+        canonical: dict[str, object] = {}
+        for key, item in value.items():
+            if isinstance(key, bool) or not isinstance(key, (str, int)):
+                raise NotJson(f"a key of type {type(key).__name__} is not JSON")
+            if str(key) in canonical:
+                raise NotJson("two keys with the same text are not JSON")
+            canonical[str(key)] = _canonical(item)
+        return canonical
     if isinstance(value, (list, tuple)):
         return [_canonical(item) for item in value]
-    return str(value)
+    raise NotJson(f"a value of type {type(value).__name__} is not JSON")
 
 
 def _digest(value: object) -> str:
-    """A stable digest of a JSON-like value in its canonical form (:func:`_canonical`), to
-    compare what was approved with what is asked for or run."""
+    """A stable digest of a JSON value in its canonical form (:func:`_canonical`), to compare
+    what was approved with what is asked for or run. Raises :class:`NotJson`."""
     text = json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _named(paths: Sequence[str], shown: int = 5, longest: int = 200) -> str:
+    """Paths for a message: each as a JSON string (so a file name cannot add text of its own;
+    the workspace itself is ``"."``; a name past ``longest`` characters clipped with ``…``),
+    the first ``shown``, then how many more."""
+    clipped = (path if len(path) <= longest else path[: longest - 1] + "…" for path in paths)
+    names = ", ".join(json.dumps(path or ".") for path in list(clipped)[:shown])
+    more = len(paths) - shown
+    return names if more <= 0 else f"{names} and {more} more"
+
+
+def _incomplete(reason: str, errors: Sequence[str]) -> str:
+    """Why an inspection could not see everything: the cap it stopped at, and the entries it
+    could not inspect, named (:func:`_named`)."""
+    parts = [reason] if reason else []
+    if errors:
+        parts.append(f"{len(errors)} entries could not be inspected: {_named(sorted(errors))}")
+    return "; ".join(parts)
 
 
 def _action_digest(action: DelegateAction) -> str:
@@ -1784,7 +1824,7 @@ class DelegationRun:
         self._limits = snapshot_limits
         before = inspect_workspace(policy.root, snapshot_limits)
         if not before.complete or before.errors:
-            why = before.incomplete or f"{len(before.errors)} entries could not be inspected"
+            why = _incomplete(before.incomplete, before.errors)
             raise DelegationError(
                 f"the workspace could not be fully inspected before the run: {why}"
             )
@@ -1795,6 +1835,12 @@ class DelegationRun:
         self._grace = interrupt_grace
         self._lock = threading.Lock()
         self._waiting = threading.Lock()  # one wait() computes the outcome; others get it
+        # Records for the host's on_event, delivered in their order by one thread at a time
+        # (:meth:`_deliver`), never while this run holds a lock: a callback may call wait(),
+        # send_guidance() or interrupt().
+        self._undelivered: deque[EventRecord] = deque()
+        self._delivering: int | None = None  # the thread delivering now
+        self._settling: int | None = None  # the thread settling the outcome (delivers after)
         self._events: list[EventRecord] = []
         self._refused: list[Refusal] = []
         # What the runner approved, by action id (an id reused for another action is another
@@ -1881,11 +1927,42 @@ class DelegationRun:
                 if clean.decided and approval is not None:
                     approval.reported = True
                     self._matched.add(record.sequence)
-        if self._on_event is not None:
-            try:
-                self._on_event(record)
-            except Exception:  # noqa: BLE001, S110 - an observer cannot break the run
-                pass
+            if self._on_event is not None:
+                self._undelivered.append(record)
+        self._deliver()
+
+    def _deliver(self) -> None:
+        """Hand the recorded events to the host's ``on_event``, in their order, outside every
+        lock of this run. One thread delivers at a time; another that finds it busy leaves its
+        records to it. The thread settling the outcome delivers only after settlement, so a
+        callback on it may call :meth:`wait` (which would otherwise wait for itself)."""
+        if self._on_event is None:
+            return
+        me = threading.get_ident()
+        with self._lock:
+            if self._settling == me or self._delivering not in (None, me):
+                return
+            outer = self._delivering is None
+            self._delivering = me
+        try:
+            while True:
+                with self._lock:
+                    if not self._undelivered or self._settling == me:
+                        # Given up in the same lock that saw the queue empty: a record appended
+                        # after this is delivered by the thread that appended it.
+                        if outer:
+                            self._delivering = None
+                        return
+                    record = self._undelivered.popleft()
+                try:
+                    self._on_event(record)
+                except Exception:  # noqa: BLE001, S110 - an observer cannot break the run
+                    pass
+        except BaseException:
+            if outer:
+                with self._lock:
+                    self._delivering = None
+            raise
 
     def _note_usage(self, usage: DelegateUsage) -> None:
         budget = self.request.budget
@@ -1931,10 +2008,13 @@ class DelegationRun:
 
     def _decide(self, action: DelegateAction) -> ActionDecision:
         limit = self.request.budget.max_actions
-        digest = _action_digest(action)
+        try:
+            digest: str | None = _action_digest(action)
+        except NotJson:
+            digest = None  # claims that are not plain JSON match nothing: refused below
         with self._lock:
             halted = self._halted()
-            earlier = self._earlier(action, digest)
+            earlier = None if digest is None else self._earlier(action, digest)
             spent = limit is not None and earlier is None and self._allowed >= limit
         # An action already allowed (asked again, or confirming its changed input) is not
         # counted twice; an id reused for another action counts as the new action it is. Once
@@ -1943,6 +2023,8 @@ class DelegationRun:
         approved_writes: tuple[str, ...] = ()
         if halted:
             decision = _refuse(REASON_STOPPED)
+        elif digest is None:
+            decision = _refuse(REASON_INVALID_ARGUMENTS, _NOT_JSON)
         elif spent:
             decision = _refuse(REASON_ACTION_BUDGET)
         else:
@@ -1950,12 +2032,18 @@ class DelegationRun:
         summary = action.describe()
         changed = decision.updated_input
         runs = dict(changed) if changed is not None else action.arguments
+        runs_digest: str | None = None
+        if decision.allowed and action.kind == TOOL_CALL and action.capability:
+            try:
+                runs_digest = _digest(None if runs is None else dict(runs))
+            except NotJson:  # a changed input that is not plain JSON could never be matched
+                decision, approved_writes = _refuse(REASON_INVALID_ARGUMENTS, _NOT_JSON), ()
         with self._lock:
             # Checked again with the commit, under one lock: while the host decided, another ask
             # may have taken the last action or approved this same action, and the session may
             # have been stopped. Nothing is reserved, so nothing has to be released; a person's
             # approval of files is recorded only for a decision committed as allowed.
-            earlier = self._earlier(action, digest)
+            earlier = None if digest is None else self._earlier(action, digest)
             if decision.allowed and self._halted():
                 decision = _refuse(REASON_STOPPED)
             elif (
@@ -1980,7 +2068,9 @@ class DelegationRun:
                         action.action_id,
                     )
                 )
-            elif earlier is None:
+            elif earlier is not None:
+                earlier.digest = digest or earlier.digest  # an earlier approval had a digest
+            elif digest is not None:  # an allowed decision always has one
                 self._allowed += 1
                 approval = _Approval(action.kind, action.tool, digest)
                 if action.action_id:
@@ -1988,13 +2078,11 @@ class DelegationRun:
                 if action.kind == TOOL_CALL and action.capability:
                     self._grants.append(approval)
                 earlier = approval
-            else:
-                earlier.digest = digest
             if decision.allowed and earlier is not None:
                 earlier.confirming = changed is not None
                 if action.kind == TOOL_CALL and action.capability:
                     earlier.capability = action.capability
-                    earlier.arguments = _digest(None if runs is None else dict(runs))
+                    earlier.arguments = runs_digest
         self._emit(
             DecisionEvent(
                 action.kind,
@@ -2023,14 +2111,18 @@ class DelegationRun:
         problem = schema_error(capability.input_schema, dict(arguments), "arguments")
         if problem is not None:
             return CapabilityResult(problem, is_error=True)
-        wanted = _digest(dict(arguments))
+        try:
+            wanted: str | None = _digest(dict(arguments))
+        except NotJson:
+            wanted = None  # arguments that are not plain JSON match no approval
         with self._lock:
             stopped = self._halted()
             grant = next(
                 (
                     approval
                     for approval in self._grants
-                    if approval.capability == name
+                    if wanted is not None
+                    and approval.capability == name
                     and approval.arguments == wanted
                     and not (approval.invoked or approval.revoked)
                 ),
@@ -2044,7 +2136,8 @@ class DelegationRun:
                 self._refused.append(Refusal(TOOL_CALL, name, name, REASON_STOPPED, reason))
             return CapabilityResult(reason, is_error=True)
         if grant is None:
-            self._breach(TOOL_CALL, name, f"host capability {name} was called without an approval")
+            how = "without an approval" if wanted is not None else "with arguments not plain JSON"
+            self._breach(TOOL_CALL, name, f"host capability {name} was called {how}")
             return CapabilityResult(_reason(REASON_ADAPTER_CONTRACT), is_error=True)
         try:
             value = handler(arguments)
@@ -2221,7 +2314,9 @@ class DelegationRun:
     def wait(self) -> DelegationOutcome:
         """Wait for the session, enforcing the wall-clock, token, cost and action budgets; then
         compute the delta from the workspace, check it against the policy, and return the
-        outcome. Safe to call from several threads: one computes the outcome, the others get it.
+        outcome. Safe to call from several threads (one computes the outcome, the others get
+        it) and from the host's ``on_event``: the events recorded while the outcome settles
+        reach ``on_event`` only after settlement (:meth:`_deliver`).
 
         The limits are judged when the session's work ended (:meth:`_work_end`): the later of
         its latest terminal event (``finished``, ``failed``, ``interrupted``) and its last
@@ -2234,10 +2329,21 @@ class DelegationRun:
         when the runner asked keeps ``interrupted`` (``budget_exhausted``), and names the limit
         in ``over_budget`` too. Either way what was consumed is reported, and the workspace is
         still inspected and its delta judged: the work happened."""
+        me = threading.get_ident()
         with self._waiting:
             if self._outcome is None:
-                self._outcome = self._settle()
-            return self._outcome
+                with self._lock:
+                    self._settling = me
+                try:
+                    self._outcome = self._settle()
+                finally:
+                    with self._lock:
+                        self._settling = None
+            outcome = self._outcome
+        # The events of the settlement reach on_event only now, outside every lock: a callback
+        # may call wait() (it gets this outcome), send_guidance() or interrupt().
+        self._deliver()
+        return outcome
 
     def _settle(self) -> DelegationOutcome:
         raw, stop, final, end = self._await_result()
@@ -2377,10 +2483,7 @@ class DelegationRun:
             )
 
         kept = tuple(change for change in delta.changes if not unverified(change))
-        reasons = [after.incomplete] if after.incomplete else []
-        if errors:
-            reasons.append(f"{len(errors)} entries could not be inspected")
-        return WorkspaceDelta(kept), "; ".join(reasons)
+        return WorkspaceDelta(kept), _incomplete(after.incomplete, errors)
 
     def _over_budget(self, usage: DelegateUsage, recorded: set[str]) -> list[tuple[str, str]]:
         """Each final usage figure over its limit, with a sentence naming its basis; recorded as
