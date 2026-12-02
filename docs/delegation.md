@@ -77,6 +77,17 @@ adapter's:
   that is neither a string nor an integer, two keys with the same text) matches nothing: an
   action claiming one is refused (`invalid_arguments`), and a host capability called with one
   does not run (`adapter_contract`).
+- What the adapter or the host's asker hands the runner is copied once, where it crosses, and
+  never read through their reference again: a host capability's arguments before anything is
+  checked (the schema check, the approval's digest and the handler all get that one copy), an
+  ask before it is judged (the policy and the asker get a copy of their own), a changed input
+  as the decision is committed (the adapter is handed the copy that was digested), every event
+  as it is recorded (text and numbers as built-in types, a usage made again, a structured
+  output copied), and the result's usage, error and structured output. An adapter that changes
+  a mapping or list it passed, from any thread, changes nothing the runner checked, ran or
+  recorded. A structured output that is not plain JSON is dropped (`adapter_contract`). The
+  adapter is handed copies of the host capabilities' schemas and of `output_schema`, which must
+  be plain JSON, so changing them changes no check.
 - An action id names what was approved under it (kind, tool and a digest of every claim). The
   same action asked about again before it ran (a hook and a permission callback, say) is one
   action, and so is the confirmation of an input the host changed; anything else under that id,

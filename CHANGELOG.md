@@ -763,6 +763,20 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     walk's limits: mounts inside the workspace are crossed, renaming the workspace's parent
     reads as `workspace_replaced`, and so would a file system whose directory inode numbers
     change; a harness whose cumulative counter resets loses `per_action` control.
+  - What crosses into the runner is copied once, where it crosses (review of the pull request's
+    seventh head). A host capability's arguments are copied as plain JSON before anything is
+    checked, and the schema check, the approval's digest and the handler all get that copy, so
+    an adapter changing the mapping it passed (from another thread) can no longer make an
+    approved call run with other, or schema-invalid, arguments. An ask is copied before it is
+    judged: what is judged, digested, counted and recorded is the copy, and the policy and the
+    host's asker get one of their own. A changed input is copied once and handed on as decided;
+    the asker's decision is made again from one read of each field. Events are recorded as new
+    events of their exact class (text and numbers as built-in types, a field that is not one as
+    its text, a usage made again, a structured output copied), and so are the result's usage,
+    error and structured output: a structured output that is not plain JSON is dropped and
+    recorded as `adapter_contract`. The adapter is handed copies of the host capabilities'
+    schemas and of `output_schema`, which must be plain JSON. Arguments, paths or destinations
+    that are not plain JSON (or not a mapping, or not a list) are refused instead of raising.
 
 ### Changed
 

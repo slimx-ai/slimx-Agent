@@ -69,7 +69,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar, Final, Protocol
+from typing import Any, ClassVar, Final, Protocol, cast
 
 from slimx_agent.actions import (
     EffectLevel,
@@ -333,9 +333,10 @@ class DelegationUnsupported(Exception):
 
 @dataclass(frozen=True)
 class HostCapability:
-    """A host capability offered to the delegate. ``input_schema`` uses the engine's JSON-schema
-    subset (:data:`~slimx_agent.actions.SUPPORTED_SCHEMA_KEYWORDS`), so the host checks every
-    call against it; ``level`` is its effect level, which the policy's level gate reads."""
+    """A host capability offered to the delegate. ``input_schema`` is plain JSON in the engine's
+    JSON-schema subset (:data:`~slimx_agent.actions.SUPPORTED_SCHEMA_KEYWORDS`), so the host
+    checks every call against it (an adapter is handed a copy); ``level`` is its effect level,
+    which the policy's level gate reads."""
 
     name: str
     description: str
@@ -356,6 +357,12 @@ class HostCapability:
                 f"host capability {self.name!r} uses unsupported schema keywords: "
                 + ", ".join(unsupported)
             )
+        try:
+            _json_copy(schema)  # an adapter is handed a copy of it (:func:`_handed`)
+        except NotJson as exc:
+            raise ValueError(
+                f"host capability {self.name!r}: the schema is not plain JSON"
+            ) from exc
         level: object = self.level
         if not isinstance(level, EffectLevel):
             raise TypeError(f"host capability {self.name!r}: level must be an EffectLevel")
@@ -459,8 +466,8 @@ class DelegationRequest:
     ``resume_token`` an earlier result carried. ``workspace_identity`` is the host's name for
     this prepared workspace (ControlRoom passes the source snapshot's digest), which an adapter
     binds a session to, since a directory recreated at the same path cannot be told from the
-    original. ``variant`` a model or agent variant; ``output_schema`` a JSON schema for a
-    structured final answer, where the harness supports one.
+    original. ``variant`` a model or agent variant; ``output_schema`` a JSON schema (plain JSON)
+    for a structured final answer, where the harness supports one.
     """
 
     objective: str
@@ -504,6 +511,11 @@ class DelegationRequest:
         budget: object = self.budget
         if not isinstance(budget, DelegationBudget):
             raise TypeError("budget must be a DelegationBudget")
+        if self.output_schema is not None:
+            try:
+                _json_object(self.output_schema)  # an adapter is handed a copy of it
+            except NotJson as exc:
+                raise ValueError("output_schema must be a plain JSON object or null") from exc
 
 
 # --------------------------------------------------------------------------- actions
@@ -1117,19 +1129,50 @@ def redact(text: object, limit: int) -> str:
     return value
 
 
-def _sanitized(event: DelegateEvent) -> DelegateEvent:
-    if isinstance(event, ProgressEvent):
-        return replace(event, text=redact(event.text, MAX_PROGRESS))
-    if isinstance(event, ActionEvent | ApprovalRequestedEvent | DecisionEvent):
-        return replace(event, summary=redact(event.summary, MAX_SUMMARY))
-    if isinstance(event, FinishedEvent):
-        return replace(event, text=redact(event.text, MAX_FINAL_TEXT))
-    if isinstance(event, FailedEvent):
-        message = redact(event.error.message, MAX_ERROR_TEXT)
-        return replace(event, error=replace(event.error, message=message))
-    if isinstance(event, GuidanceEvent):
-        return replace(event, text=redact(event.text, MAX_GUIDANCE))
-    return event
+# The free text of each event, redacted and bounded to its limit when it is recorded.
+_EVENT_TEXT: Mapping[tuple[type, str], int] = {
+    (ProgressEvent, "text"): MAX_PROGRESS,
+    (ActionEvent, "summary"): MAX_SUMMARY,
+    (ApprovalRequestedEvent, "summary"): MAX_SUMMARY,
+    (DecisionEvent, "summary"): MAX_SUMMARY,
+    (FinishedEvent, "text"): MAX_FINAL_TEXT,
+    (GuidanceEvent, "text"): MAX_GUIDANCE,
+}
+
+
+def _sanitized(event: DelegateEvent) -> tuple[DelegateEvent, str]:
+    """The event as the runner records it, and what in it broke the adapter's contract (``""``
+    when nothing did). It is a new event of the event's exact class, each field read once: its
+    free text redacted and bounded, a usage made again (:func:`_held_usage`), an error's message
+    bounded, a structured output copied as plain JSON (:func:`_json_copy`; one that is not is
+    dropped, and named in the second value), every other field as :func:`_kept` keeps it.
+    Nothing the adapter still holds is part of it: changing an emitted event's mappings or lists
+    afterwards changes neither the log nor what ``on_event`` was handed."""
+    kind: Any = next(cls for cls in EVENT_CLASSES if isinstance(event, cls))
+    held: dict[str, Any] = {}
+    problem = ""
+    for item in dataclasses.fields(kind):
+        name, value = item.name, getattr(event, item.name)
+        limit = _EVENT_TEXT.get((kind, name))
+        if limit is not None:
+            held[name] = _text(value, limit)
+        elif name == "structured_output":
+            try:
+                held[name] = _json_copy(value)
+            except NotJson:
+                held[name] = None
+                problem = (
+                    f"the adapter emitted a {kind.type} event whose structured output is not "
+                    "plain JSON (it is dropped)"
+                )
+        elif name == "usage":
+            held[name] = _held_usage(value)
+        elif name == "error":
+            held[name] = DelegateError(_exact(value.code), _text(value.message, MAX_ERROR_TEXT))
+        else:
+            held[name] = _kept(value)
+    clean: DelegateEvent = kind(**held)
+    return clean, problem
 
 
 # --------------------------------------------------------------------------- the policy
@@ -1360,9 +1403,12 @@ class DelegatePolicy:
             return ActionDecision.deny(
                 decision.reason or _reason(REASON_ASKER_DENIED), REASON_ASKER_DENIED
             )
-        if decision.updated_input is None:
+        # Made again from one read of each field: the asker's own object could read otherwise
+        # later. A changed input is copied by the runner, once, when it commits the decision.
+        changed = decision.updated_input
+        if changed is None:
             approved.extend(written)
-        return decision
+        return ActionDecision(True, _exact(decision.reason), _exact(decision.reason_code), changed)
 
     def _ask_reason(
         self, action: DelegateAction, written: Sequence[str], level: EffectLevel
@@ -1843,6 +1889,159 @@ def _digest(value: object) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+_JSON_DEPTH: Final = 100  # deeper than any value a harness sends; a cycle reaches it too
+
+
+def _exact[T](value: T) -> T:
+    """``value`` as its exact built-in type when it is text or a number, any other value as it
+    is: a subclass of ``str``, ``int`` or ``float`` may compare, hash or print differently each
+    time it is read, and the copy cannot."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return cast(T, str.__str__(value))
+    if isinstance(value, int):
+        return cast(T, int.__int__(value))
+    if isinstance(value, float):
+        return cast(T, float.__float__(value))
+    return value
+
+
+def _json_copy(value: object) -> Any:
+    """A copy of a plain JSON value that nobody else holds, read once: mappings become dicts,
+    lists lists and tuples tuples, text and numbers their exact built-in types (:func:`_exact`).
+    Nothing else is converted, so the copy is checked, digested and used exactly as the value
+    read when it was copied, whatever its holder does with the original afterwards. What
+    :func:`_canonical` refuses raises :class:`NotJson` here too, and so does a value nested
+    deeper than 100 levels or a mapping that cannot be read (one changed while it was copied)."""
+    try:
+        return _copied(value, 0)
+    except Exception as exc:
+        if isinstance(exc, NotJson):
+            raise
+        raise NotJson(f"a value that could not be read ({type(exc).__name__})") from exc
+
+
+def _copied(value: object, depth: int) -> Any:
+    if value is None or isinstance(value, (bool, str, int)):
+        return _exact(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise NotJson("a non-finite number is not JSON")
+        return _exact(value)
+    if depth >= _JSON_DEPTH:
+        raise NotJson(f"a value nested deeper than {_JSON_DEPTH} levels is not plain JSON")
+    if isinstance(value, Mapping):
+        copied: dict[str | int, Any] = {}
+        texts: set[str] = set()
+        for key, item in list(value.items()):  # one read of the whole mapping
+            if isinstance(key, bool) or not isinstance(key, (str, int)):
+                raise NotJson(f"a key of type {type(key).__name__} is not JSON")
+            name = _exact(key)
+            if str(name) in texts:
+                raise NotJson("two keys with the same text are not JSON")
+            texts.add(str(name))
+            copied[name] = _copied(item, depth + 1)
+        return copied
+    if isinstance(value, tuple):
+        return tuple(_copied(item, depth + 1) for item in tuple(value))
+    if isinstance(value, list):
+        return [_copied(item, depth + 1) for item in list(value)]
+    raise NotJson(f"a value of type {type(value).__name__} is not JSON")
+
+
+def _json_object(value: object) -> dict[str, Any]:
+    """:func:`_json_copy` of a JSON object: a host capability's arguments, a changed input."""
+    if not isinstance(value, Mapping):
+        raise NotJson(f"a value of type {type(value).__name__} is not a JSON object")
+    return cast(dict[str, Any], _json_copy(value))
+
+
+def _json_items(value: object) -> tuple[Any, ...]:
+    """:func:`_json_copy` of a JSON array, as a tuple: an action's paths or destinations."""
+    copied = _json_copy(value)
+    if not isinstance(copied, (list, tuple)):
+        raise NotJson(f"a value of type {type(value).__name__} is not a JSON array")
+    return tuple(copied)
+
+
+def _held_action(action: DelegateAction) -> DelegateAction:
+    """A copy of ``action`` that its adapter holds no reference to, each field read once and
+    copied as plain JSON (:func:`_json_copy`; its paths and destinations as tuples). The adapter
+    keeps the action it passed and may change its mappings and lists at any time, from any
+    thread: what the runner judges, digests, counts and records is this copy. Raises
+    :class:`NotJson`."""
+    arguments = action.arguments
+    return DelegateAction(
+        _json_copy(action.kind),
+        _json_copy(action.tool),
+        _json_copy(action.action_id),
+        reads=_json_items(action.reads),
+        writes=_json_items(action.writes),
+        command=_json_copy(action.command),
+        destinations=_json_items(action.destinations),
+        capability=_json_copy(action.capability),
+        arguments=None if arguments is None else _json_object(arguments),
+        summary=_json_copy(action.summary),
+    )
+
+
+def _handed(request: DelegationRequest) -> DelegationRequest:
+    """The request as an adapter is handed it: its schemas are copies of their own
+    (:func:`_json_copy`), so nothing the adapter does to them (adapting one to its SDK in place,
+    say) changes the schemas the policy and the runner check host capability calls against."""
+    schema = request.output_schema
+    return replace(
+        request,
+        capabilities=tuple(
+            replace(capability, input_schema=_json_object(capability.input_schema))
+            for capability in request.capabilities
+        ),
+        output_schema=None if schema is None else _json_object(schema),
+    )
+
+
+def _stand_in(action: DelegateAction) -> DelegateAction:
+    """What is recorded of an action whose claims are not plain JSON (it is refused): its kind,
+    tool, id, capability and summary where each is text, and no other claim."""
+
+    def text(value: object) -> str:
+        return str.__str__(value) if isinstance(value, str) else ""
+
+    return DelegateAction(
+        text(action.kind),
+        text(action.tool),
+        text(action.action_id),
+        capability=text(action.capability) or None,
+        summary=text(action.summary),
+    )
+
+
+def _kept(value: object) -> object:
+    """A field of an event as the runner records it: text, a number or a flag as its exact
+    built-in type (:func:`_exact`), anything else (which no event field declares) as its bounded
+    text."""
+    if value is None or isinstance(value, (bool, str, int, float)):
+        return _exact(value)
+    return redact(value, MAX_SUMMARY)
+
+
+def _text(value: object, limit: int) -> str:
+    """Free text as the runner records it: redacted, bounded, an exact ``str``."""
+    return _exact(redact(value, limit))
+
+
+def _held_usage(usage: DelegateUsage) -> DelegateUsage:
+    """``usage`` made again, each figure and basis read once as its exact type (:func:`_exact`):
+    a subclass could report one figure to a budget check and another to the record."""
+    return DelegateUsage(
+        _exact(usage.tokens),
+        _exact(usage.tokens_basis),
+        _exact(usage.cost),
+        _exact(usage.cost_basis),
+    )
+
+
 def _named(paths: Sequence[str], shown: int = 5, longest: int = 200) -> str:
     """Paths for a message: each as a JSON string (so a file name cannot add text of its own;
     the workspace itself is ``"."``; a name past ``longest`` characters clipped with ``…``),
@@ -1978,7 +2177,7 @@ class DelegationRun:
         self._start_error: DelegateError | None = None
         try:
             self._session = agent.start(
-                request,
+                _handed(request),
                 self._decide,
                 self._agent_emit,
                 environment=dict(environment),
@@ -2053,7 +2252,9 @@ class DelegationRun:
     def _emit(self, event: DelegateEvent) -> None:
         if not isinstance(event, EVENT_CLASSES):
             return
-        clean = _sanitized(event)
+        clean, problem = _sanitized(event)
+        if problem:
+            self._breach(OTHER, clean.type, problem)
         with self._lock:
             now = time.monotonic()
             record = EventRecord(len(self._events) + 1, now - self._started, clean)
@@ -2162,13 +2363,17 @@ class DelegationRun:
 
     def _decide(self, action: DelegateAction) -> ActionDecision:
         limit = self.request.budget.max_actions
+        # One copy of the action, taken before anything is checked (:func:`_held_action`):
+        # what is judged, digested, counted and recorded below is this copy, never the
+        # adapter's action, whose mappings and lists it may change at any time.
         try:
-            digest: str | None = _action_digest(action)
-        except NotJson:
-            digest = None  # claims that are not plain JSON match nothing: refused below
+            asked = _held_action(action)
+            digest: str | None = _action_digest(asked)
+        except NotJson:  # claims that are not plain JSON match nothing: refused below
+            asked, digest = _stand_in(action), None
         with self._lock:
             halted = self._halted()
-            earlier = None if digest is None else self._earlier(action, digest)
+            earlier = None if digest is None else self._earlier(asked, digest)
             spent = limit is not None and earlier is None and self._allowed >= limit
         # An action already allowed (asked again, or confirming its changed input) is not
         # counted twice; an id reused for another action counts as the new action it is. Once
@@ -2182,22 +2387,30 @@ class DelegationRun:
         elif spent:
             decision = _refuse(REASON_ACTION_BUDGET)
         else:
-            decision, approved_writes = self.policy.judge(action)
-        summary = action.describe()
-        changed = decision.updated_input
-        runs = dict(changed) if changed is not None else action.arguments
-        runs_digest: str | None = None
-        if decision.allowed and action.kind == TOOL_CALL and action.capability:
+            # The policy, and the host's asker behind it, are handed a copy of their own:
+            # nothing they do with it reaches what is recorded here.
+            decision, approved_writes = self.policy.judge(_held_action(asked))
+        summary = asked.describe()
+        changed: dict[str, Any] | None = None
+        if decision.allowed and decision.updated_input is not None:
+            # The host's changed input, copied once: the adapter is handed the copy that is
+            # digested here, and the asker keeps no reference to it.
             try:
-                runs_digest = _digest(None if runs is None else dict(runs))
+                changed = _json_object(decision.updated_input)
             except NotJson:  # a changed input that is not plain JSON could never be matched
                 decision, approved_writes = _refuse(REASON_INVALID_ARGUMENTS, _NOT_JSON), ()
+            else:
+                decision = replace(decision, updated_input=changed)
+        runs = changed if changed is not None else asked.arguments
+        runs_digest: str | None = None
+        if decision.allowed and asked.kind == TOOL_CALL and asked.capability:
+            runs_digest = _digest(runs)  # plain JSON: both are copies
         with self._lock:
             # Checked again with the commit, under one lock: while the host decided, another ask
             # may have taken the last action or approved this same action, and the session may
             # have been stopped. Nothing is reserved, so nothing has to be released; a person's
             # approval of files is recorded only for a decision committed as allowed.
-            earlier = None if digest is None else self._earlier(action, digest)
+            earlier = None if digest is None else self._earlier(asked, digest)
             if decision.allowed and self._halted():
                 decision = _refuse(REASON_STOPPED)
             elif (
@@ -2214,38 +2427,38 @@ class DelegationRun:
                     earlier.revoked = True  # asked again and refused: nothing of it may run
                 self._refused.append(
                     Refusal(
-                        action.kind,
-                        action.tool,
+                        asked.kind,
+                        asked.tool,
                         summary,
                         decision.reason_code,
                         decision.reason,
-                        action.action_id,
+                        asked.action_id,
                     )
                 )
             elif earlier is not None:
                 earlier.digest = digest or earlier.digest  # an earlier approval had a digest
             elif digest is not None:  # an allowed decision always has one
                 self._allowed += 1
-                approval = _Approval(action.kind, action.tool, digest)
-                if action.action_id:
-                    self._approved.setdefault(action.action_id, []).append(approval)
-                if action.kind == TOOL_CALL and action.capability:
+                approval = _Approval(asked.kind, asked.tool, digest)
+                if asked.action_id:
+                    self._approved.setdefault(asked.action_id, []).append(approval)
+                if asked.kind == TOOL_CALL and asked.capability:
                     self._grants.append(approval)
                 earlier = approval
             if decision.allowed and earlier is not None:
                 earlier.confirming = changed is not None
-                if action.kind == TOOL_CALL and action.capability:
-                    earlier.capability = action.capability
+                if asked.kind == TOOL_CALL and asked.capability:
+                    earlier.capability = asked.capability
                     earlier.arguments = runs_digest
         self._emit(
             DecisionEvent(
-                action.kind,
-                action.tool,
+                asked.kind,
+                asked.tool,
                 summary,
                 decision.allowed,
                 decision.reason_code,
                 decision.reason,
-                action.action_id,
+                asked.action_id,
             )
         )
         return decision
@@ -2257,18 +2470,29 @@ class DelegationRun:
         (:meth:`_halted`). The seam
         carries no action id (an SDK's in-process tool handler gets only the arguments), so the
         approval is matched by capability and arguments. A call without one is refused and
-        recorded as a breach of the runner's contract by the adapter."""
+        recorded as a breach of the runner's contract by the adapter.
+
+        The arguments are copied once, before anything is checked (:func:`_json_object`): the
+        schema check, the approval's digest and the handler all get that copy, which the adapter
+        holds no reference to, so changing the mapping it passed (from another thread, say)
+        cannot make an approved call run with other arguments."""
+        named: object = name
+        if not isinstance(named, str):
+            return CapabilityResult(_reason(REASON_CAPABILITY_NOT_OFFERED), is_error=True)
+        name = _exact(named)
         capability = self._offered.get(name)
         handler = self._handlers.get(name)
         if capability is None or handler is None:
             return CapabilityResult(_reason(REASON_CAPABILITY_NOT_OFFERED), is_error=True)
-        problem = schema_error(capability.input_schema, dict(arguments), "arguments")
-        if problem is not None:
-            return CapabilityResult(problem, is_error=True)
         try:
-            wanted: str | None = _digest(dict(arguments))
+            called: dict[str, Any] | None = _json_object(arguments)
         except NotJson:
-            wanted = None  # arguments that are not plain JSON match no approval
+            called = None  # arguments that are not plain JSON match no approval
+        if called is not None:
+            problem = schema_error(capability.input_schema, called, "arguments")
+            if problem is not None:
+                return CapabilityResult(problem, is_error=True)
+        wanted = None if called is None else _digest(called)
         with self._lock:
             stopped = self._halted()
             grant = next(
@@ -2289,12 +2513,12 @@ class DelegationRun:
             with self._lock:
                 self._refused.append(Refusal(TOOL_CALL, name, name, REASON_STOPPED, reason))
             return CapabilityResult(reason, is_error=True)
-        if grant is None:
-            how = "without an approval" if wanted is not None else "with arguments not plain JSON"
+        if grant is None or called is None:
+            how = "without an approval" if called is not None else "with arguments not plain JSON"
             self._breach(TOOL_CALL, name, f"host capability {name} was called {how}")
             return CapabilityResult(_reason(REASON_ADAPTER_CONTRACT), is_error=True)
         try:
-            value = handler(arguments)
+            value = handler(called)  # the copy that was checked and digested, never the adapter's
         except Exception as exc:  # noqa: BLE001 - a failing capability is an error result
             return CapabilityResult(f"the host capability failed ({type(exc).__name__})", True)
         if isinstance(value, CapabilityResult):
@@ -2507,6 +2731,26 @@ class DelegationRun:
         with self._lock:
             self._finished = True
             self._stopped = True  # no host capability runs once the session is over
+        # The adapter's result is read once, here, and nothing of it that the adapter still
+        # holds is kept: its usage and error are made again, and its structured output copied
+        # as plain JSON (one that is not is dropped, a breach of the adapter's contract).
+        reported = _held_usage(raw.usage)
+        failure = raw.error
+        held_error = (
+            None
+            if failure is None
+            else DelegateError(_exact(failure.code), _exact(failure.message))
+        )
+        try:
+            output = _json_copy(raw.structured_output)
+        except NotJson:
+            output = None
+            self._breach(
+                OTHER,
+                "result",
+                "the adapter's result carried a structured output that is not plain JSON (it is "
+                "dropped)",
+            )
         delta, incomplete, replaced = self._inspect()
         violations = self.policy.check_delta(delta)
         if replaced:
@@ -2522,7 +2766,7 @@ class DelegationRun:
             )
         with self._lock:
             last_usage = self._usage
-        usage = raw.usage
+        usage = reported
         if usage == UNKNOWN_USAGE and last_usage is not None:
             # The last figure the agent reported stands in for a result that carried none, only
             # as a lower bound: a session whose result says nothing about usage has not reported
@@ -2564,7 +2808,7 @@ class DelegationRun:
         observation = _weaker(
             raw.observation, self.capabilities.observation_ceiling, OBSERVATION_LABELS
         )
-        status, error = raw.status, raw.error
+        status, error = _exact(raw.status), held_error
         if stop is not None and status == INTERRUPTED:
             error = DelegateError(
                 ERROR_BUDGET, f"the {stop.limit} budget ({stop.maximum:g}) was reached"
@@ -2594,10 +2838,10 @@ class DelegationRun:
             wall_seconds=round(end - self._started, 3),
             actions=sum(counts.values()) if observation == OBSERVATION_PER_ACTION else None,
         )
-        result = replace(
-            raw,
-            status=status,
-            summary=redact(raw.summary, MAX_FINAL_TEXT),
+        result = DelegationResult(
+            status,
+            summary=_text(raw.summary, MAX_FINAL_TEXT),
+            session=_exact(raw.session),
             usage=usage,
             actions=counts,
             control=control,
@@ -2605,11 +2849,14 @@ class DelegationRun:
             refused=refused,
             violations=violations,
             error=error,
-            agent=raw.agent or self.agent.name,
+            structured_output=output,
+            agent=_exact(raw.agent) or self.agent.name,
+            model=_exact(raw.model),
             consumed=consumed,
             over_budget=tuple(figure for figure, _ in over),
+            resume_token=_exact(raw.resume_token),
             unenforced_budgets=self._unenforced(usage, over),
-            resume_unavailable=redact(raw.resume_unavailable, MAX_ERROR_TEXT),
+            resume_unavailable=_text(raw.resume_unavailable, MAX_ERROR_TEXT),
         )
         return DelegationOutcome(result, delta, events)
 
