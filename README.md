@@ -417,7 +417,8 @@ from the mandate, budgets, an optional session to resume), a stream of events, a
 `DelegatePolicy` derived from the mandate (writes by `Mandate.write_verdict`, commands by
 `command_allowed`, destinations by the scope; reads confined to the workspace; non-canonical,
 symbolic-link and unclassifiable paths and actions refused; an ask becomes a refusal the delegate
-can read unless the host gives an asker), enforces the wall-clock budget by interrupting, then
+can read unless the host gives an asker), enforces the wall-clock budget by interrupting, waits
+for admitted host handlers to return (the host owns their deadlines), then
 computes the source delta **itself** from the directory and checks it again. A change the policy
 would not have allowed — for example a file a shell command wrote — is a violation: the result is
 `failed` and the delta is kept for inspection. Only an explicit allowlist of the parent

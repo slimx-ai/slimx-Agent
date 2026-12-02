@@ -67,8 +67,9 @@ import stat
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from typing import Any, ClassVar, Final, Protocol, cast
 
 from slimx_agent.actions import (
@@ -351,18 +352,19 @@ class HostCapability:
         schema: object = self.input_schema
         if not isinstance(schema, Mapping) or schema.get("type") != "object":
             raise ValueError(f"host capability {self.name!r}: the schema must describe an object")
+        try:
+            # Before anything walks it: within the copy's budget (an adapter is handed a copy).
+            _json_copy(schema)
+        except NotJson as exc:
+            raise ValueError(
+                f"host capability {self.name!r}: the schema is not plain JSON"
+            ) from exc
         unsupported = unsupported_schema_keywords(schema)
         if unsupported:
             raise ValueError(
                 f"host capability {self.name!r} uses unsupported schema keywords: "
                 + ", ".join(unsupported)
             )
-        try:
-            _json_copy(schema)  # an adapter is handed a copy of it (:func:`_handed`)
-        except NotJson as exc:
-            raise ValueError(
-                f"host capability {self.name!r}: the schema is not plain JSON"
-            ) from exc
         level: object = self.level
         if not isinstance(level, EffectLevel):
             raise TypeError(f"host capability {self.name!r}: level must be an EffectLevel")
@@ -545,21 +547,24 @@ class DelegateAction:
     summary: str = ""
 
     def describe(self) -> str:
-        """A short, bounded and redacted description for logs."""
-        if self.summary:
-            text = self.summary
-        elif self.kind == COMMAND and self.command:
-            text = f"run: {self.command}"
-        elif self.kind == FILE_CHANGE and self.writes:
-            text = "change " + ", ".join(self.writes)
-        elif self.kind == READ and self.reads:
-            text = "read " + ", ".join(self.reads)
-        elif self.kind == WEB and self.destinations:
-            text = "reach " + ", ".join(self.destinations)
-        elif self.kind == TOOL_CALL and self.capability:
-            text = f"call host capability {self.capability}"
+        """A short, bounded and redacted description for logs. Only text is shown: a claim that
+        is not text shows as :data:`NOT_TEXT`, never converted."""
+        kind = _as_text(self.kind)
+        summary = _as_text(self.summary)
+        if summary:
+            text = summary
+        elif kind == COMMAND and self.command:
+            text = f"run: {_shown(self.command)}"
+        elif kind == FILE_CHANGE and self.writes:
+            text = "change " + ", ".join(_as_text(path) or NOT_TEXT for path in self.writes)
+        elif kind == READ and self.reads:
+            text = "read " + ", ".join(_as_text(path) or NOT_TEXT for path in self.reads)
+        elif kind == WEB and self.destinations:
+            text = "reach " + ", ".join(_as_text(host) or NOT_TEXT for host in self.destinations)
+        elif kind == TOOL_CALL and self.capability:
+            text = f"call host capability {_shown(self.capability)}"
         else:
-            text = f"{self.kind}: {self.tool}"
+            text = f"{_shown(self.kind)}: {_shown(self.tool)}"
         return redact(text, MAX_SUMMARY)
 
 
@@ -1112,13 +1117,33 @@ _SECRET_ASSIGNMENT = re.compile(
     r"credential)[A-Za-z0-9_\-]*)(\s*[:=]\s*)(bearer\s+|basic\s+)?(\"[^\"]*\"|'[^']*'|\S+)"
 )
 REDACTED: Final = "[redacted]"
+# What stands in for a value that should have been text and is not: it is never converted.
+NOT_TEXT: Final = "[not text]"
+
+
+def _shown(value: object) -> str:
+    """``value`` when it is text, a flag or an exact built-in number (an integer up to 4096
+    bits), printed by the built-in types' own methods; :data:`NOT_TEXT` for anything else."""
+    text = _as_text(value)
+    if text is not None:
+        return text
+    kind = type(value)
+    if kind is bool:
+        return "True" if value else "False"
+    if kind is int and int.bit_length(cast(int, value)) <= _JSON_BITS:
+        return int.__repr__(cast(int, value))
+    if kind is float:
+        return float.__repr__(cast(float, value))
+    return NOT_TEXT
 
 
 def redact(text: object, limit: int) -> str:
     """``text`` with credential-shaped values replaced and bounded to ``limit`` characters (a
-    clipped text ends with ``…``). A best effort for logs and never a boundary: the environment
-    keeps credentials away from the delegate in the first place."""
-    value = text if isinstance(text, str) else str(text)
+    clipped text ends with ``…``). Only text and exact built-in numbers are shown: anything else
+    is :data:`NOT_TEXT`, never converted (no ``str()`` or ``repr()`` of a value someone else
+    supplied). A best effort for logs and never a boundary: the environment keeps credentials
+    away from the delegate in the first place."""
+    value = _shown(text)
     for pattern in _SECRET_PATTERNS:
         value = pattern.sub(REDACTED, value)
     value = _SECRET_ASSIGNMENT.sub(
@@ -1140,39 +1165,52 @@ _EVENT_TEXT: Mapping[tuple[type, str], int] = {
 }
 
 
-def _sanitized(event: DelegateEvent) -> tuple[DelegateEvent, str]:
-    """The event as the runner records it, and what in it broke the adapter's contract (``""``
-    when nothing did). It is a new event of the event's exact class, each field read once: its
-    free text redacted and bounded, a usage made again (:func:`_held_usage`), an error's message
-    bounded, a structured output copied as plain JSON (:func:`_json_copy`; one that is not is
-    dropped, and named in the second value), every other field as :func:`_kept` keeps it.
-    Nothing the adapter still holds is part of it: changing an emitted event's mappings or lists
-    afterwards changes neither the log nor what ``on_event`` was handed."""
-    kind: Any = next(cls for cls in EVENT_CLASSES if isinstance(event, cls))
+# Why a field of an adapter's event was not kept as it came (the default: it is not text).
+_UNFIT: Mapping[str, str] = {
+    "structured_output": "is not plain JSON (it is dropped)",
+    "usage": "is not a valid usage (recorded as unknown)",
+    "error": f"is not an error of text (recorded with {NOT_TEXT})",
+}
+
+
+def _sanitized(event: DelegateEvent) -> tuple[DelegateEvent, tuple[str, ...]]:
+    """The event as the runner records it, and what in it broke the adapter's contract. It is a
+    new event of the event's exact class, each field read once: its free text redacted and
+    bounded, a usage made again (:func:`_held_usage`), an error made again
+    (:func:`_held_error`), a structured output copied as plain JSON (:func:`_json_copy`), every
+    other field as :func:`_scalar` keeps it. A field that is not what it should be (free text
+    that is not text, a structured output that is not plain JSON) is never converted: it is
+    recorded as :data:`NOT_TEXT` (``None`` for a structured output, an unknown usage) and named
+    in the second value. Nothing the adapter still holds is part of the event: changing an
+    emitted event's mappings or lists afterwards changes neither the log nor what ``on_event``
+    was handed."""
+    kind: Any = next(cls for cls in EVENT_CLASSES if issubclass(type(event), cls))
     held: dict[str, Any] = {}
-    problem = ""
+    problems: list[str] = []
     for item in dataclasses.fields(kind):
-        name, value = item.name, getattr(event, item.name)
+        name = item.name
+        value = getattr(event, name)
         limit = _EVENT_TEXT.get((kind, name))
+        fits = True
         if limit is not None:
-            held[name] = _text(value, limit)
+            held[name], fits = _free_text(value, limit)
         elif name == "structured_output":
             try:
                 held[name] = _json_copy(value)
             except NotJson:
-                held[name] = None
-                problem = (
-                    f"the adapter emitted a {kind.type} event whose structured output is not "
-                    "plain JSON (it is dropped)"
-                )
+                held[name], fits = None, False
         elif name == "usage":
-            held[name] = _held_usage(value)
+            usage = _held_usage(value)
+            held[name], fits = (UNKNOWN_USAGE, False) if usage is None else (usage, True)
         elif name == "error":
-            held[name] = DelegateError(_exact(value.code), _text(value.message, MAX_ERROR_TEXT))
+            held[name], fits = _held_error(value)
         else:
-            held[name] = _kept(value)
+            held[name], fits = _scalar(value)
+        if not fits:
+            why = _UNFIT.get(name, f"is not text (recorded as {NOT_TEXT})")
+            problems.append(f"the adapter emitted a {kind.type} event whose {name} {why}")
     clean: DelegateEvent = kind(**held)
-    return clean, problem
+    return clean, tuple(problems)
 
 
 # --------------------------------------------------------------------------- the policy
@@ -1581,109 +1619,172 @@ def inspect_workspace(
     workspace: str | os.PathLike[str], limits: SnapshotLimits | None = None
 ) -> WorkspaceSnapshot:
     """Every path under ``workspace`` that is not a directory (relative, ``/``-separated), with
-    its state, walked iteratively without following symbolic links; ``.git`` and everything else
-    is included. An entry that cannot be inspected is recorded as an ``error`` state, never
+    its state, walked depth first without following symbolic links; ``.git`` and everything
+    else is included. An entry that cannot be inspected is recorded as an ``error`` state, never
     raised; past a cap (``limits``) the inspection stops early and says why in ``incomplete``.
     Empty directories are not tracked.
 
-    The walk is relative to descriptors all the way down. The workspace is opened once; every
-    other directory is reached from it one component at a time, each opened relative to its
-    parent's descriptor without following a link and checked to be the directory its parent's
-    listing showed (device and inode); files and links are read through their directory's
-    descriptor, and a file must be the one the listing showed. So an entry swapped while the
-    walk runs, a directory on the way to another included, is an error (at the entry that
-    changed), never followed elsewhere. At most three descriptors are open at once, whatever
-    the depth. The snapshot's ``root`` is the directory it listed."""
+    The walk is relative to descriptors all the way down, and never reads through a link. The
+    workspace is opened once; every other directory is opened once, relative to its parent's
+    descriptor (which stays open while anything below it is walked) without following a link,
+    and checked to be the directory its parent's listing showed (device and inode); files and
+    links are read through their directory's descriptor, and a file must be the one the listing
+    showed. Once the walk is done inside a directory, its name in its parent must still name it
+    (the same device and inode, not a link). So a directory replaced before the walk reaches it,
+    or while the walk is inside it, is an error at that entry, and nothing read below it is
+    kept; one replaced after the walk has left it is not seen. The descriptors open at once are
+    the current directory and its ancestors, at most ``max_depth + 1``, and one more while a
+    directory is listed or a file read: at most ``max_depth + 2`` (130 under the default caps),
+    and each directory is opened once, whatever the depth. The snapshot's ``root`` is the
+    directory it listed."""
     caps = limits or SnapshotLimits()
     root = os.path.realpath(os.fspath(workspace))
-    states: dict[str, FileState] = {}
-    reasons: list[str] = []
-    budget = [caps.max_bytes]
-    entries_seen = 0
     try:
         workspace_fd = os.open(root, _DIRECTORY_READ)
     except OSError as exc:
         return WorkspaceSnapshot({"": FileState("error", f"unlistable:{type(exc).__name__}")})
-    listed: dict[str, tuple[int, int]] = {}  # every directory listed, as its parent showed it
+    walk = _Walk(caps)
     try:
         listed_root = _identity(os.fstat(workspace_fd))
-        pending: list[tuple[str, int]] = [("", 0)]
-        while pending:
-            prefix, depth = pending.pop()
-            if prefix:
-                directory, reached, why = _open_below(workspace_fd, prefix, listed)
-                if directory is None:
-                    states.setdefault(reached, FileState("error", why))
-                    continue
-            else:
-                directory = workspace_fd
-            try:
-                try:
-                    with os.scandir(directory) as listing:
-                        entries = sorted(listing, key=lambda entry: entry.name)
-                except OSError as exc:
-                    states[prefix] = FileState("error", f"unlistable:{type(exc).__name__}")
-                    continue
-                for entry in entries:
-                    entries_seen += 1
-                    if entries_seen > caps.max_entries:
-                        reasons.append(f"it holds more than {caps.max_entries} entries")
-                        pending.clear()
-                        break
-                    relative = f"{prefix}/{entry.name}" if prefix else entry.name
-                    try:
-                        info = _entry_stat(entry)
-                        if stat.S_ISDIR(info.st_mode):
-                            if depth + 1 > caps.max_depth:
-                                states[relative] = FileState("error", "too_deep")
-                                message = f"a directory is nested more than {caps.max_depth} deep"
-                                if message not in reasons:
-                                    reasons.append(message)
-                            else:
-                                listed[relative] = _identity(info)
-                                pending.append((relative, depth + 1))
-                            continue
-                        states[relative] = _state(entry, info, budget, directory)
-                    except OSError as exc:
-                        states[relative] = FileState("error", f"uninspectable:{type(exc).__name__}")
-            finally:
-                if directory != workspace_fd:
-                    os.close(directory)
+        walk.run(workspace_fd, listed_root)
     finally:
         os.close(workspace_fd)
-    if budget[0] < 0 or any(state.digest.startswith("unhashed:") for state in states.values()):
+    states, reasons = walk.states, walk.reasons
+    if walk.budget[0] < 0 or any(state.digest.startswith("unhashed:") for state in states.values()):
         reasons.append(f"its files hold more than {caps.max_bytes} bytes")
     return WorkspaceSnapshot(states, "; ".join(reasons), listed_root)
 
 
-def _open_below(
-    workspace: int, prefix: str, listed: Mapping[str, tuple[int, int]]
-) -> tuple[int | None, str, str]:
-    """Open the directory ``prefix`` from the workspace's descriptor, one component at a time,
-    each relative to its parent's descriptor without following a link and checked to be the
-    directory its parent's listing showed: ``(descriptor, prefix, "")``, or ``(None, the
-    component that failed, why)``. Never more than two descriptors of its own at once."""
-    parent = workspace
-    reached = ""
-    for name in prefix.split("/"):
-        reached = f"{reached}/{name}" if reached else name
+@dataclass
+class _Held:
+    """A directory the walk holds open: its path, depth and name in its parent, its descriptor
+    and identity (as its parent's listing showed it), where its entries begin in the walk's
+    record, and the subdirectories still to walk (taken from the end)."""
+
+    prefix: str
+    depth: int
+    name: str
+    descriptor: int
+    identity: tuple[int, int]
+    start: int
+    below: list[tuple[str, tuple[int, int]]]
+
+
+class _Walk:
+    """One walk of :func:`inspect_workspace`: depth first, each directory opened once, relative
+    to its parent's descriptor, which stays open while anything below it is walked."""
+
+    def __init__(self, caps: SnapshotLimits) -> None:
+        self.caps = caps
+        self.states: dict[str, FileState] = {}
+        self.paths: list[str] = []  # every path recorded, in order: a subtree is a run of it
+        self.reasons: list[str] = []
+        self.budget = [caps.max_bytes]
+        self.entries = 0
+        self.stopped = False
+
+    def record(self, path: str, state: FileState) -> None:
+        if path not in self.states:
+            self.paths.append(path)
+        self.states[path] = state
+
+    def run(self, workspace: int, identity: tuple[int, int]) -> None:
+        held = [_Held("", 0, "", workspace, identity, 0, [])]
         try:
-            child = os.open(name, _DIRECTORY_READ, dir_fd=parent)
+            held[0].below = self.list(workspace, "", 0)
+            while held and not self.stopped:
+                current = held[-1]
+                if current.below:
+                    name, listed = current.below.pop()
+                    child = self.enter(current, name, listed)
+                    if child is not None:
+                        held.append(child)
+                    continue
+                held.pop()
+                if current.prefix:
+                    try:
+                        self.leave(current, held[-1].descriptor)
+                    finally:
+                        os.close(current.descriptor)
+        finally:
+            for directory in held:
+                if directory.descriptor != workspace:
+                    os.close(directory.descriptor)
+
+    def enter(self, parent: _Held, name: str, listed: tuple[int, int]) -> _Held | None:
+        """Open the subdirectory ``name`` of ``parent`` relative to its descriptor, without
+        following a link, check it is the directory the listing showed, and list it."""
+        prefix = f"{parent.prefix}/{name}" if parent.prefix else name
+        try:
+            descriptor = os.open(name, _DIRECTORY_READ, dir_fd=parent.descriptor)
         except OSError as exc:
-            if parent != workspace:
-                os.close(parent)
-            return None, reached, f"unlistable:{type(exc).__name__}"
-        if parent != workspace:
-            os.close(parent)
+            self.record(prefix, FileState("error", f"unlistable:{type(exc).__name__}"))
+            return None
         try:
-            same = _identity(os.fstat(child)) == listed.get(reached)
+            same = _identity(os.fstat(descriptor)) == listed
         except OSError:
             same = False
         if not same:
-            os.close(child)
-            return None, reached, "unlistable:replaced"
-        parent = child
-    return parent, prefix, ""
+            os.close(descriptor)
+            self.record(prefix, FileState("error", "unlistable:replaced"))
+            return None
+        directory = _Held(prefix, parent.depth + 1, name, descriptor, listed, len(self.paths), [])
+        try:
+            directory.below = self.list(descriptor, prefix, directory.depth)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        return directory
+
+    def leave(self, directory: _Held, parent: int) -> None:
+        """Once the walk is done inside ``directory``: its name in its parent must still name it
+        (the same device and inode, not a link). One replaced while the walk was inside it is an
+        error at that entry, and nothing recorded below it is kept."""
+        try:
+            info = os.stat(directory.name, dir_fd=parent, follow_symlinks=False)
+            same = stat.S_ISDIR(info.st_mode) and _identity(info) == directory.identity
+        except OSError:
+            same = False
+        if not same:
+            for path in self.paths[directory.start :]:
+                self.states.pop(path, None)
+            del self.paths[directory.start :]
+            self.record(directory.prefix, FileState("error", "unlistable:replaced"))
+
+    def list(self, directory: int, prefix: str, depth: int) -> list[tuple[str, tuple[int, int]]]:
+        """List the open ``directory``: record the state of each entry that is not a directory,
+        and return its subdirectories (name, and identity as listed) in name order, to be walked
+        from the end."""
+        caps = self.caps
+        try:
+            with os.scandir(directory) as listing:
+                entries = sorted(listing, key=lambda entry: entry.name)
+        except OSError as exc:
+            self.record(prefix, FileState("error", f"unlistable:{type(exc).__name__}"))
+            return []
+        below: list[tuple[str, tuple[int, int]]] = []
+        for entry in entries:
+            self.entries += 1
+            if self.entries > caps.max_entries:
+                self.reasons.append(f"it holds more than {caps.max_entries} entries")
+                self.stopped = True
+                break
+            relative = f"{prefix}/{entry.name}" if prefix else entry.name
+            try:
+                info = _entry_stat(entry)
+                if stat.S_ISDIR(info.st_mode):
+                    if depth + 1 > caps.max_depth:
+                        self.record(relative, FileState("error", "too_deep"))
+                        message = f"a directory is nested more than {caps.max_depth} deep"
+                        if message not in self.reasons:
+                            self.reasons.append(message)
+                    else:
+                        below.append((entry.name, _identity(info)))
+                    continue
+                self.record(relative, _state(entry, info, self.budget, directory))
+            except OSError as exc:
+                self.record(relative, FileState("error", f"uninspectable:{type(exc).__name__}"))
+        return below
 
 
 def snapshot_workspace(
@@ -1890,99 +1991,174 @@ def _digest(value: object) -> str:
 
 
 _JSON_DEPTH: Final = 100  # deeper than any value a harness sends; a cycle reaches it too
+_JSON_VALUES: Final = 1_000_000  # the parts (keys included) one copy may visit
+_JSON_BITS: Final = 4096  # an integer longer than this is no value a harness sends
+
+
+class _Visits:
+    """What one copy may still visit (:data:`_JSON_VALUES`), shared by all of its parts. A value
+    whose parts are shared (``v = [v, v]``, again and again) is small in memory but exponential
+    to walk: the copy is bounded by the work it does, not by the memory it found."""
+
+    __slots__ = ("left",)
+
+    def __init__(self) -> None:
+        self.left = _JSON_VALUES
+
+    def take(self, count: int = 1) -> None:
+        self.left -= count
+        if self.left < 0:
+            raise NotJson(f"a value of more than {_JSON_VALUES} parts is not plain JSON here")
+
+
+def _as_text(value: object) -> str | None:
+    """``value`` as an exact ``str`` when it is text, else ``None``. A subclass of ``str`` is
+    read through ``str``'s own method, which runs none of the subclass's code. Nothing else is
+    ever converted: no ``str()``, ``repr()`` or format of a value someone else supplied, whose
+    cost and result are theirs to choose."""
+    return str.__str__(cast(str, value)) if issubclass(type(value), str) else None
 
 
 def _exact[T](value: T) -> T:
     """``value`` as its exact built-in type when it is text or a number, any other value as it
     is: a subclass of ``str``, ``int`` or ``float`` may compare, hash or print differently each
-    time it is read, and the copy cannot."""
-    if value is None or isinstance(value, bool):
+    time it is read, and the copy cannot. Only the built-in types' own methods are called."""
+    kind = type(value)
+    if value is None or kind is bool:
         return value
-    if isinstance(value, str):
-        return cast(T, str.__str__(value))
-    if isinstance(value, int):
-        return cast(T, int.__int__(value))
-    if isinstance(value, float):
-        return cast(T, float.__float__(value))
+    if issubclass(kind, str):
+        return cast(T, str.__str__(cast(str, value)))
+    if issubclass(kind, int):
+        return cast(T, int.__int__(cast(int, value)))
+    if issubclass(kind, float):
+        return cast(T, float.__float__(cast(float, value)))
     return value
 
 
-def _json_copy(value: object) -> Any:
+def _json_int(value: int) -> int:
+    number = int.__int__(value)
+    if number.bit_length() > _JSON_BITS:
+        raise NotJson(f"an integer longer than {_JSON_BITS} bits is not plain JSON here")
+    return number
+
+
+def _json_copy(value: object, visits: _Visits | None = None) -> Any:
     """A copy of a plain JSON value that nobody else holds, read once: mappings become dicts,
     lists lists and tuples tuples, text and numbers their exact built-in types (:func:`_exact`).
     Nothing else is converted, so the copy is checked, digested and used exactly as the value
     read when it was copied, whatever its holder does with the original afterwards. What
     :func:`_canonical` refuses raises :class:`NotJson` here too, and so does a value nested
-    deeper than 100 levels or a mapping that cannot be read (one changed while it was copied)."""
+    deeper than 100 levels, an integer longer than 4096 bits, a mapping that cannot be read
+    (one changed while it was copied), and a value of more than a million parts, keys included
+    (:class:`_Visits`; ``visits`` is shared when the parts of one value are copied one by one).
+    The copy never visits more than that many, so a value whose parts are shared is refused in
+    bounded time, and nothing of it is ever printed."""
     try:
-        return _copied(value, 0)
+        return _copied(value, 0, visits or _Visits())
     except Exception as exc:
         if isinstance(exc, NotJson):
             raise
-        raise NotJson(f"a value that could not be read ({type(exc).__name__})") from exc
+        raise NotJson("a value that could not be read") from exc
 
 
-def _copied(value: object, depth: int) -> Any:
-    if value is None or isinstance(value, (bool, str, int)):
-        return _exact(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
+def _copied(value: object, depth: int, visits: _Visits) -> Any:
+    visits.take()
+    kind = type(value)
+    if value is None or kind is bool:
+        return value
+    if issubclass(kind, str):
+        return str.__str__(cast(str, value))
+    if issubclass(kind, int):
+        return _json_int(cast(int, value))
+    if issubclass(kind, float):
+        real = float.__float__(cast(float, value))
+        if not math.isfinite(real):
             raise NotJson("a non-finite number is not JSON")
-        return _exact(value)
+        return real
     if depth >= _JSON_DEPTH:
         raise NotJson(f"a value nested deeper than {_JSON_DEPTH} levels is not plain JSON")
-    if isinstance(value, Mapping):
+    if issubclass(kind, Mapping):
+        # One read of the whole mapping, never more pairs than the copy may still visit.
+        pairs = list(islice(cast(Mapping[object, object], value).items(), visits.left + 1))
+        visits.take(len(pairs))  # the keys
         copied: dict[str | int, Any] = {}
         texts: set[str] = set()
-        for key, item in list(value.items()):  # one read of the whole mapping
-            if isinstance(key, bool) or not isinstance(key, (str, int)):
-                raise NotJson(f"a key of type {type(key).__name__} is not JSON")
-            name = _exact(key)
-            if str(name) in texts:
+        for key, item in pairs:
+            key_kind = type(key)
+            name: str | int
+            if issubclass(key_kind, str):
+                text = str.__str__(cast(str, key))
+                name = text
+            elif issubclass(key_kind, int) and key_kind is not bool:
+                number = _json_int(cast(int, key))
+                name, text = number, int.__repr__(number)
+            else:
+                raise NotJson("a key that is neither text nor an integer is not JSON")
+            if text in texts:
                 raise NotJson("two keys with the same text are not JSON")
-            texts.add(str(name))
-            copied[name] = _copied(item, depth + 1)
+            texts.add(text)
+            copied[name] = _copied(item, depth + 1, visits)
         return copied
-    if isinstance(value, tuple):
-        return tuple(_copied(item, depth + 1) for item in tuple(value))
-    if isinstance(value, list):
-        return [_copied(item, depth + 1) for item in list(value)]
-    raise NotJson(f"a value of type {type(value).__name__} is not JSON")
+    if issubclass(kind, (list, tuple)):
+        items = list(islice(cast(Iterable[object], value), visits.left + 1))
+        if len(items) > visits.left:
+            visits.take(len(items))  # past the budget: refused before any item is copied
+        copies = [_copied(item, depth + 1, visits) for item in items]
+        return tuple(copies) if issubclass(kind, tuple) else copies
+    raise NotJson("a value that is not text, a number, a flag, null, a list or a mapping")
 
 
-def _json_object(value: object) -> dict[str, Any]:
+def _json_object(value: object, visits: _Visits | None = None) -> dict[str, Any]:
     """:func:`_json_copy` of a JSON object: a host capability's arguments, a changed input."""
-    if not isinstance(value, Mapping):
-        raise NotJson(f"a value of type {type(value).__name__} is not a JSON object")
-    return cast(dict[str, Any], _json_copy(value))
+    if not issubclass(type(value), Mapping):
+        raise NotJson("a value that is not a mapping is not a JSON object")
+    return cast(dict[str, Any], _json_copy(value, visits))
 
 
-def _json_items(value: object) -> tuple[Any, ...]:
+def _json_items(value: object, visits: _Visits | None = None) -> tuple[Any, ...]:
     """:func:`_json_copy` of a JSON array, as a tuple: an action's paths or destinations."""
-    copied = _json_copy(value)
+    copied = _json_copy(value, visits)
     if not isinstance(copied, (list, tuple)):
-        raise NotJson(f"a value of type {type(value).__name__} is not a JSON array")
+        raise NotJson("a value that is not a list is not a JSON array")
     return tuple(copied)
 
 
+_CLAIMS_ARE_TEXT: Final = (
+    "an action's kind, tool, id, summary, command, capability, paths and destinations are text"
+)
+
+
+def _claim(value: object) -> str:
+    text = _as_text(value)
+    if text is None:
+        raise NotJson(_CLAIMS_ARE_TEXT)
+    return text
+
+
+def _claims(value: object, visits: _Visits) -> tuple[str, ...]:
+    return tuple(_claim(item) for item in _json_items(value, visits))
+
+
 def _held_action(action: DelegateAction) -> DelegateAction:
-    """A copy of ``action`` that its adapter holds no reference to, each field read once and
-    copied as plain JSON (:func:`_json_copy`; its paths and destinations as tuples). The adapter
+    """A copy of ``action`` that its adapter holds no reference to, each field read once: its
+    text claims as exact ``str`` (its paths and destinations as tuples of them), its arguments
+    copied as plain JSON (:func:`_json_copy`), all of it within one budget of parts. The adapter
     keeps the action it passed and may change its mappings and lists at any time, from any
     thread: what the runner judges, digests, counts and records is this copy. Raises
-    :class:`NotJson`."""
-    arguments = action.arguments
+    :class:`NotJson` (a claim that is not text included)."""
+    visits = _Visits()
+    command, capability, arguments = action.command, action.capability, action.arguments
     return DelegateAction(
-        _json_copy(action.kind),
-        _json_copy(action.tool),
-        _json_copy(action.action_id),
-        reads=_json_items(action.reads),
-        writes=_json_items(action.writes),
-        command=_json_copy(action.command),
-        destinations=_json_items(action.destinations),
-        capability=_json_copy(action.capability),
-        arguments=None if arguments is None else _json_object(arguments),
-        summary=_json_copy(action.summary),
+        _claim(action.kind),
+        _claim(action.tool),
+        _claim(action.action_id),
+        reads=_claims(action.reads, visits),
+        writes=_claims(action.writes, visits),
+        command=None if command is None else _claim(command),
+        destinations=_claims(action.destinations, visits),
+        capability=None if capability is None else _claim(capability),
+        arguments=None if arguments is None else _json_object(arguments, visits),
+        summary=_claim(action.summary),
     )
 
 
@@ -2004,42 +2180,172 @@ def _handed(request: DelegationRequest) -> DelegationRequest:
 def _stand_in(action: DelegateAction) -> DelegateAction:
     """What is recorded of an action whose claims are not plain JSON (it is refused): its kind,
     tool, id, capability and summary where each is text, and no other claim."""
-
-    def text(value: object) -> str:
-        return str.__str__(value) if isinstance(value, str) else ""
-
     return DelegateAction(
-        text(action.kind),
-        text(action.tool),
-        text(action.action_id),
-        capability=text(action.capability) or None,
-        summary=text(action.summary),
+        _as_text(action.kind) or "",
+        _as_text(action.tool) or "",
+        _as_text(action.action_id) or "",
+        capability=_as_text(action.capability) or None,
+        summary=_as_text(action.summary) or "",
     )
 
 
-def _kept(value: object) -> object:
-    """A field of an event as the runner records it: text, a number or a flag as its exact
-    built-in type (:func:`_exact`), anything else (which no event field declares) as its bounded
-    text."""
-    if value is None or isinstance(value, (bool, str, int, float)):
-        return _exact(value)
-    return redact(value, MAX_SUMMARY)
+def _scalar(value: object) -> tuple[object, bool]:
+    """A field of an event as the runner records it, and whether it was one an event may hold:
+    text, a flag, ``None`` or a number, as its exact built-in type (:func:`_exact`). Anything
+    else (an integer longer than 4096 bits included) is :data:`NOT_TEXT`, never converted."""
+    kind = type(value)
+    if value is None or kind is bool or issubclass(kind, (str, float)):
+        return _exact(value), True
+    if issubclass(kind, int):
+        try:
+            return _json_int(cast(int, value)), True
+        except NotJson:
+            return NOT_TEXT, False
+    return NOT_TEXT, False
 
 
-def _text(value: object, limit: int) -> str:
-    """Free text as the runner records it: redacted, bounded, an exact ``str``."""
-    return _exact(redact(value, limit))
+def _free_text(value: object, limit: int) -> tuple[str, bool]:
+    """Free text as the runner records it, redacted and bounded, and whether it was text:
+    anything else is :data:`NOT_TEXT` (:func:`_as_text`)."""
+    text = _as_text(value)
+    return (NOT_TEXT, False) if text is None else (redact(text, limit), True)
 
 
-def _held_usage(usage: DelegateUsage) -> DelegateUsage:
-    """``usage`` made again, each figure and basis read once as its exact type (:func:`_exact`):
-    a subclass could report one figure to a budget check and another to the record."""
-    return DelegateUsage(
-        _exact(usage.tokens),
-        _exact(usage.tokens_basis),
-        _exact(usage.cost),
-        _exact(usage.cost_basis),
+def _held_usage(usage: object) -> DelegateUsage | None:
+    """``usage`` made again, each figure and basis read once as its exact type (:func:`_exact`),
+    or ``None`` when it is not a valid :class:`DelegateUsage`: a subclass could report one
+    figure to a budget check and another to the record."""
+    if not issubclass(type(usage), DelegateUsage):
+        return None
+    held = cast(DelegateUsage, usage)
+    try:
+        return DelegateUsage(
+            _exact(held.tokens),
+            _exact(held.tokens_basis),
+            _exact(held.cost),
+            _exact(held.cost_basis),
+        )
+    except Exception:  # noqa: BLE001 - a usage that cannot be read is no usage
+        return None
+
+
+def _held_error(error: object) -> tuple[DelegateError, bool]:
+    """``error`` made again, its code as text and its message redacted and bounded
+    (:data:`MAX_ERROR_TEXT`), and whether it was a :class:`DelegateError` of text: what is not
+    is :data:`NOT_TEXT`."""
+    if not issubclass(type(error), DelegateError):
+        return DelegateError(ERROR_INTERNAL, NOT_TEXT), False
+    held = cast(DelegateError, error)
+    code = _as_text(held.code)
+    message, readable = _free_text(held.message, MAX_ERROR_TEXT)
+    return DelegateError(NOT_TEXT if code is None else code, message), code is not None and readable
+
+
+def _exception_name(exc: BaseException) -> str:
+    return _as_text(type(exc).__name__) or "Exception"
+
+
+def _exception_args(exc: BaseException) -> str:
+    """The text arguments of an exception someone else raised (the first four), joined; nothing
+    else of it is read."""
+    try:
+        args: object = exc.args
+    except Exception:  # noqa: BLE001 - an exception whose arguments cannot be read has none
+        return ""
+    if type(args) is not tuple:
+        return ""
+    texts = (_as_text(arg) for arg in args[:4])
+    return "; ".join(text for text in texts if text)
+
+
+def exception_text(exc: BaseException) -> str:
+    """What is recorded of an exception someone else raised (an adapter, a harness's SDK): its
+    class's name and its text arguments, redacted and bounded (:data:`MAX_ERROR_TEXT`). Never
+    its ``str()`` or ``repr()``, which run its own code at a cost it chooses: an argument whose
+    parts are shared prints in exponential time."""
+    name, text = _exception_name(exc), _exception_args(exc)
+    return redact(f"{name}: {text}" if text else name, MAX_ERROR_TEXT)
+
+
+def _held_result(handed: object) -> tuple[DelegationResult, tuple[str, ...]]:
+    """The adapter's result as the runner keeps it, each field read once, and what in it broke
+    the adapter's contract. Nothing the adapter still holds is kept: its usage and error are
+    made again (:func:`_held_usage`, :func:`_held_error`), its structured output copied as plain
+    JSON, its text read as text (:func:`_as_text`). What is not what it should be is never
+    converted: a status that is not one is ``failed``, a control or observation label that is
+    not one the lowest; free text that is not text, and a model, is :data:`NOT_TEXT`; a session
+    or resume token that is not text is ``None``; a usage that is not one is unknown; a
+    structured output that is not plain JSON is ``None``. Labels are lowered afterwards
+    (:meth:`DelegationRun._settle`)."""
+    if not issubclass(type(handed), DelegationResult):
+        wrong = DelegateError(ERROR_INTERNAL, "the session handed back something not a result")
+        failed = DelegationResult(FAILED, summary=wrong.message, error=wrong)
+        return failed, ("the adapter's session handed back something that is not a result",)
+    result = cast(DelegationResult, handed)
+    problems: list[str] = []
+
+    def unfit(name: str, why: str = f"is not text (recorded as {NOT_TEXT})") -> None:
+        problems.append(f"the adapter's result has a {name} that {why}")
+
+    def label(name: str, value: object, labels: Collection[str], lowest: str) -> str:
+        text = _as_text(value)
+        if text is None or text not in labels:
+            unfit(name, f"is not one of its labels (taken as {lowest})")
+            return lowest
+        return text
+
+    def optional(name: str, value: object) -> str | None:
+        text = _as_text(value)
+        if text is None and value is not None:
+            unfit(name, "is not text (recorded as null)")
+        return text
+
+    status = label("status", result.status, STATUSES, FAILED)
+    control = label("control", result.control, CONTROL_LABELS, CONTROL_ENVIRONMENT_ONLY)
+    observation = label(
+        "observation", result.observation, OBSERVATION_LABELS, OBSERVATION_FINAL_ONLY
     )
+    summary, fits = _free_text(result.summary, MAX_FINAL_TEXT)
+    if not fits:
+        unfit("summary")
+    unavailable, fits = _free_text(result.resume_unavailable, MAX_ERROR_TEXT)
+    if not fits:
+        unfit("resume_unavailable")
+    model = _as_text(result.model)
+    if model is None:
+        unfit("model")
+    agent = _as_text(result.agent)
+    if agent is None:
+        unfit("agent", "is not text (the agent's own name is recorded)")
+    usage = _held_usage(result.usage)
+    if usage is None:
+        unfit("usage", _UNFIT["usage"])
+    failure = result.error
+    error: DelegateError | None = None
+    if failure is not None:
+        error, fits = _held_error(failure)
+        if not fits:
+            unfit("error", _UNFIT["error"])
+    try:
+        output = _json_copy(result.structured_output)
+    except NotJson:
+        output = None
+        unfit("structured_output", _UNFIT["structured_output"])
+    held = DelegationResult(
+        status,
+        summary=summary,
+        session=optional("session", result.session),
+        usage=UNKNOWN_USAGE if usage is None else usage,
+        control=control,
+        observation=observation,
+        error=error,
+        structured_output=output,
+        agent=agent or "",
+        model=NOT_TEXT if model is None else model,
+        resume_token=optional("resume_token", result.resume_token),
+        resume_unavailable=unavailable,
+    )
+    return held, tuple(problems)
 
 
 def _named(paths: Sequence[str], shown: int = 5, longest: int = 200) -> str:
@@ -2117,6 +2423,8 @@ class DelegationRun:
         self.request = request
         self.policy = policy
         self.capabilities = agent.capabilities
+        # The agent's name, read once, as text (anything else is never converted).
+        self._agent_name = _as_text(agent.name) or NOT_TEXT
         self._limits = snapshot_limits
         # The workspace's identity is pinned here (the directory, not a link to one: device and
         # inode) and must still hold before and after the post-run walk (:meth:`_inspect`).
@@ -2139,6 +2447,10 @@ class DelegationRun:
         self._on_event = on_event
         self._grace = interrupt_grace
         self._lock = threading.Lock()
+        self._quiescent = threading.Condition(self._lock)
+        # Admission and settlement share this lock: every admitted handler is drained before
+        # the final workspace inspection, even if an adapter hands back its result early.
+        self._handler_threads: dict[int, int] = {}
         self._waiting = threading.Lock()  # one wait() computes the outcome; others get it
         # Records for the host's on_event, delivered in their order by one thread at a time
         # (:meth:`_deliver`), never while this run holds a lock: a callback may call wait(),
@@ -2184,8 +2496,7 @@ class DelegationRun:
                 invoke=self._invoke,
             )
         except Exception as exc:  # noqa: BLE001 - a failed start is a failed delegation
-            message = redact(f"{type(exc).__name__}: {exc}", MAX_ERROR_TEXT)
-            self._start_error = DelegateError(ERROR_START, message)
+            self._start_error = DelegateError(ERROR_START, exception_text(exc))
             self._emit(FailedEvent(self._start_error))
 
     # -- callbacks the adapter calls, from any thread -------------------------------------
@@ -2194,13 +2505,14 @@ class DelegationRun:
         """The emit the adapter gets. The runner's own records (``decision``,
         ``budget_exhausted``) cannot come from it: such an event is dropped and recorded as a
         breach of the runner's contract."""
-        if isinstance(event, (DecisionEvent, BudgetEvent)):
-            self._breach(
-                OTHER,
-                type(event).__name__,
-                f"the adapter emitted a {event.type} record, which only the runner makes",
-            )
-            return
+        for record in (DecisionEvent, BudgetEvent):
+            if issubclass(type(event), record):
+                self._breach(
+                    OTHER,
+                    record.__name__,
+                    f"the adapter emitted a {record.type} record, which only the runner makes",
+                )
+                return
         self._emit(event)
 
     def _breach(self, kind: str, tool: str, reason: str) -> None:
@@ -2250,10 +2562,10 @@ class DelegationRun:
         return DelegateUsage(tokens, tokens_basis, cost, cost_basis)
 
     def _emit(self, event: DelegateEvent) -> None:
-        if not isinstance(event, EVENT_CLASSES):
+        if not issubclass(type(event), EVENT_CLASSES):
             return
-        clean, problem = _sanitized(event)
-        if problem:
+        clean, problems = _sanitized(event)
+        for problem in problems:
             self._breach(OTHER, clean.type, problem)
         with self._lock:
             now = time.monotonic()
@@ -2295,7 +2607,11 @@ class DelegationRun:
             return
         me = threading.get_ident()
         with self._lock:
-            if self._settling == me or self._delivering not in (None, me):
+            if (
+                self._settling == me
+                or me in self._handler_threads
+                or self._delivering not in (None, me)
+            ):
                 return
             outer = self._delivering is None
             self._delivering = me
@@ -2508,6 +2824,8 @@ class DelegationRun:
             )
             if grant is not None and not stopped:
                 grant.invoked = True
+                thread = threading.get_ident()
+                self._handler_threads[thread] = self._handler_threads.get(thread, 0) + 1
         if stopped:
             reason = _reason(REASON_STOPPED)
             with self._lock:
@@ -2518,14 +2836,27 @@ class DelegationRun:
             self._breach(TOOL_CALL, name, f"host capability {name} was called {how}")
             return CapabilityResult(_reason(REASON_ADAPTER_CONTRACT), is_error=True)
         try:
-            value = handler(called)  # the copy that was checked and digested, never the adapter's
-        except Exception as exc:  # noqa: BLE001 - a failing capability is an error result
-            return CapabilityResult(f"the host capability failed ({type(exc).__name__})", True)
-        if isinstance(value, CapabilityResult):
-            return value
-        if isinstance(value, str):
-            return CapabilityResult(value)
-        return CapabilityResult(json.dumps(value, sort_keys=True, default=str))
+            try:
+                value = handler(called)  # the checked copy, never the adapter's reference
+            except Exception as exc:  # noqa: BLE001 - a failing capability is an error result
+                return CapabilityResult(
+                    f"the host capability failed ({_exception_name(exc)})", True
+                )
+            if isinstance(value, CapabilityResult):
+                return value
+            if isinstance(value, str):
+                return CapabilityResult(value)
+            return CapabilityResult(json.dumps(value, sort_keys=True, default=str))
+        finally:
+            with self._quiescent:
+                remaining = self._handler_threads[thread] - 1
+                if remaining:
+                    self._handler_threads[thread] = remaining
+                else:
+                    del self._handler_threads[thread]
+                self._worked_at = time.monotonic()
+                self._quiescent.notify_all()
+            self._deliver()
 
     # -- host controls --------------------------------------------------------------------
 
@@ -2547,9 +2878,10 @@ class DelegationRun:
             try:
                 session.send_guidance(text)
             except GuidanceRefused as exc:
-                reason = str(exc) or "the agent refused the guidance"
+                said = _exception_args(exc)  # its text, never its str()
+                reason = redact(said, MAX_ERROR_TEXT) if said else "the agent refused the guidance"
             except Exception as exc:  # noqa: BLE001 - reported as refused, never dropped
-                reason = f"the agent could not take the guidance ({type(exc).__name__})"
+                reason = f"the agent could not take the guidance ({_exception_name(exc)})"
         # ``delivered`` means handed to the agent; an agent that later ends without taking it in
         # reports a second, undelivered event.
         self._emit(
@@ -2561,7 +2893,7 @@ class DelegationRun:
     def interrupt(self) -> None:
         """Ask the delegate to stop its current work, where the agent supports it."""
         if not self.capabilities.interrupt:
-            raise DelegationUnsupported(f"{self.agent.name} cannot be interrupted; close it")
+            raise DelegationUnsupported(f"{self._agent_name} cannot be interrupted; close it")
         if self._session is not None and not self._finished:
             self._session.interrupt()
 
@@ -2656,7 +2988,7 @@ class DelegationRun:
                 result = session.wait(timeout=_POLL_SECONDS)
             except Exception as exc:  # noqa: BLE001 - a failing session is a failed delegation
                 end = self._end(time.monotonic())
-                error = DelegateError(ERROR_INTERNAL, f"{type(exc).__name__}: {exc}")
+                error = DelegateError(ERROR_INTERNAL, exception_text(exc))
                 failed = DelegationResult(FAILED, summary="the session failed", error=error)
                 return failed, stop, False, end
             if result is not None:
@@ -2706,11 +3038,19 @@ class DelegationRun:
         adapter's clean-up after that is not counted; ``consumed.wall_seconds`` is the same
         span. A session that ended after a limit was passed is over that limit, however fast its
         result then came: the limit is named in ``over_budget`` and recorded as a budget event,
-        and a ``completed`` result becomes ``failed`` (``over_budget``). A session that stopped
+        and a ``completed`` result becomes ``failed`` (``over_budget``). Admitted host handlers
+        must return before final inspection; their completion counts as work, even after an
+        adapter's terminal event. The host owns their cancellation/deadlines: this runner cannot
+        terminate arbitrary Python callbacks, and settlement waits if one does not return.
+        A handler cannot wait for its own delegation; its event callbacks run after it returns.
+        A session that stopped
         when the runner asked keeps ``interrupted`` (``budget_exhausted``), and names the limit
         in ``over_budget`` too. Either way what was consumed is reported, and the workspace is
         still inspected and its delta judged: the work happened."""
         me = threading.get_ident()
+        with self._lock:
+            if me in self._handler_threads:
+                raise DelegationError("a host capability cannot wait for its own delegation")
         with self._waiting:
             if self._outcome is None:
                 with self._lock:
@@ -2727,30 +3067,19 @@ class DelegationRun:
         return outcome
 
     def _settle(self) -> DelegationOutcome:
-        raw, stop, _final, end = self._await_result()
-        with self._lock:
+        handed, stop, _final, end = self._await_result()
+        with self._quiescent:
+            self._stopped = True  # no new capability can enter while admitted handlers drain
+            while self._handler_threads:
+                self._quiescent.wait()
             self._finished = True
-            self._stopped = True  # no host capability runs once the session is over
-        # The adapter's result is read once, here, and nothing of it that the adapter still
-        # holds is kept: its usage and error are made again, and its structured output copied
-        # as plain JSON (one that is not is dropped, a breach of the adapter's contract).
-        reported = _held_usage(raw.usage)
-        failure = raw.error
-        held_error = (
-            None
-            if failure is None
-            else DelegateError(_exact(failure.code), _exact(failure.message))
-        )
-        try:
-            output = _json_copy(raw.structured_output)
-        except NotJson:
-            output = None
-            self._breach(
-                OTHER,
-                "result",
-                "the adapter's result carried a structured output that is not plain JSON (it is "
-                "dropped)",
-            )
+            if self._worked_at is not None:
+                end = max(end, self._worked_at)
+        # The adapter's result is read once, here (:func:`_held_result`); what in it breaks the
+        # adapter's contract is recorded as a breach.
+        raw, problems = _held_result(handed)
+        for problem in problems:
+            self._breach(OTHER, "result", problem)
         delta, incomplete, replaced = self._inspect()
         violations = self.policy.check_delta(delta)
         if replaced:
@@ -2766,7 +3095,7 @@ class DelegationRun:
             )
         with self._lock:
             last_usage = self._usage
-        usage = reported
+        usage = raw.usage
         if usage == UNKNOWN_USAGE and last_usage is not None:
             # The last figure the agent reported stands in for a result that carried none, only
             # as a lower bound: a session whose result says nothing about usage has not reported
@@ -2808,7 +3137,7 @@ class DelegationRun:
         observation = _weaker(
             raw.observation, self.capabilities.observation_ceiling, OBSERVATION_LABELS
         )
-        status, error = _exact(raw.status), held_error
+        status, error = raw.status, raw.error
         if stop is not None and status == INTERRUPTED:
             error = DelegateError(
                 ERROR_BUDGET, f"the {stop.limit} budget ({stop.maximum:g}) was reached"
@@ -2838,10 +3167,9 @@ class DelegationRun:
             wall_seconds=round(end - self._started, 3),
             actions=sum(counts.values()) if observation == OBSERVATION_PER_ACTION else None,
         )
-        result = DelegationResult(
-            status,
-            summary=_text(raw.summary, MAX_FINAL_TEXT),
-            session=_exact(raw.session),
+        result = replace(
+            raw,
+            status=status,
             usage=usage,
             actions=counts,
             control=control,
@@ -2849,14 +3177,10 @@ class DelegationRun:
             refused=refused,
             violations=violations,
             error=error,
-            structured_output=output,
-            agent=_exact(raw.agent) or self.agent.name,
-            model=_exact(raw.model),
+            agent=raw.agent or self._agent_name,
             consumed=consumed,
             over_budget=tuple(figure for figure, _ in over),
-            resume_token=_exact(raw.resume_token),
             unenforced_budgets=self._unenforced(usage, over),
-            resume_unavailable=_text(raw.resume_unavailable, MAX_ERROR_TEXT),
         )
         return DelegationOutcome(result, delta, events)
 
@@ -2892,7 +3216,7 @@ class DelegationRun:
         try:
             after = inspect_workspace(root, self._limits)
         except Exception as exc:  # noqa: BLE001 - the outcome is still returned
-            return WorkspaceDelta(), f"the inspection failed ({type(exc).__name__})", False
+            return WorkspaceDelta(), f"the inspection failed ({_exception_name(exc)})", False
         if after.root != self._root_identity or directory_identity(root) != self._root_identity:
             return WorkspaceDelta(), "", True
         delta = workspace_delta(self._before.states, after.states)
@@ -2971,18 +3295,19 @@ def start_delegation(
         raise DelegationError(f"no host handler for offered capabilities: {', '.join(missing)}")
     budget = effective_budget(request.budget, mandate, remaining)
     capabilities = agent.capabilities
+    named = _as_text(agent.name) or NOT_TEXT  # never converted when it is not text
     if request.resume is not None and not capabilities.resume:
-        raise DelegationUnsupported(f"{agent.name} cannot resume a session")
+        raise DelegationUnsupported(f"{named} cannot resume a session")
     if request.output_schema is not None and not capabilities.structured_output:
-        raise DelegationUnsupported(f"{agent.name} cannot return structured output")
+        raise DelegationUnsupported(f"{named} cannot return structured output")
     if request.capabilities and not capabilities.host_tools:
-        raise DelegationUnsupported(f"{agent.name} cannot call host capabilities")
+        raise DelegationUnsupported(f"{named} cannot call host capabilities")
     environment = delegation_environment(env_allowlist, environ, unsafe=unsafe_env)
     for name, value in environment.items():
         if _TRAFFIC_VARIABLE.search(name):
             _authorized_destination(name, value, mandate)
     for endpoint in capabilities.model_endpoints:
-        _authorized_destination(f"{agent.name}'s model endpoint", endpoint, mandate)
+        _authorized_destination(f"{named}'s model endpoint", endpoint, mandate)
     policy = DelegatePolicy(
         mandate,
         root,

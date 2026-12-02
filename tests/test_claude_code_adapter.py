@@ -1233,6 +1233,33 @@ def test_a_factory_that_raises_ends_the_session_as_failed(workspace, fake_cli):
     assert outcome.result.status == FAILED and outcome.result.error.code == ERROR_INTERNAL
 
 
+@pytest.mark.parametrize("phase", ["factory", "connect", "receive"])
+def test_sdk_exception_formatting_is_never_called(workspace, fake_cli, phase):
+    class BrokenError(RuntimeError):
+        def __str__(self):
+            raise AssertionError("SDK-owned formatting must not run")
+
+    failure = BrokenError("authorization: Bearer " + SECRET)
+    if phase == "factory":
+
+        def factory(options):
+            raise failure
+
+        agent = ClaudeCodeAgent(cli_path=fake_cli, client_factory=factory)
+    else:
+        harness = Harness(
+            fake_cli,
+            [lambda client: init_message(workspace), "raise"],
+            **{phase + "_error": failure},
+        )
+        agent = harness.agent
+    outcome = run_delegation(agent, request_for(workspace), make_mandate())
+    assert outcome.result.status == FAILED
+    assert outcome.result.error.code == (ERROR_START if phase == "connect" else ERROR_INTERNAL)
+    assert "BrokenError" in outcome.result.error.message
+    assert SECRET not in outcome.result.error.message
+
+
 # --------------------------------------------------------------------------- host tools
 
 

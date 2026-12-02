@@ -1,6 +1,6 @@
 """The workspace walk is relative to descriptors all the way down: a directory on the way to
 another, swapped for a link while the walk runs, is an error at that directory and never
-followed; the walk keeps a fixed number of descriptors open whatever the depth; and a result that
+followed; the walk's descriptor count is bounded by the depth cap; and a result that
 carries no usage settles the reported figures as lower bounds. The commit that adds this counts
 how many failed before it."""
 
@@ -68,9 +68,8 @@ def test_a_directory_on_the_way_swapped_for_a_link_is_never_followed(tmp_path, m
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="counts /proc/self/fd")
-def test_the_walk_keeps_a_fixed_number_of_descriptors_whatever_the_depth(tmp_path, monkeypatch):
-    """A chain 140 directories deep (past the default cap of 128): never more than three
-    descriptors of the walk's own open at once."""
+def test_the_walk_holds_each_ancestor_once_within_the_depth_cap(tmp_path, monkeypatch):
+    """A chain past the depth cap is walked linearly, with every descriptor released."""
     workspace = tmp_path / "ws"
     deepest = workspace.joinpath(*["d"] * 140)
     deepest.mkdir(parents=True)
@@ -78,17 +77,22 @@ def test_the_walk_keeps_a_fixed_number_of_descriptors_whatever_the_depth(tmp_pat
     (workspace.joinpath(*["d"] * 60) / "g.txt").write_text("g\n")
     baseline = len(os.listdir("/proc/self/fd"))
     most = [0]
+    directory_opens = []
     real_open = os.open
 
     def counting_open(*args, **kwargs):
         descriptor = real_open(*args, **kwargs)
+        if args[1] & os.O_DIRECTORY:
+            directory_opens.append(descriptor)
         most[0] = max(most[0], len(os.listdir("/proc/self/fd")) - baseline)
         return descriptor
 
     monkeypatch.setattr(delegation.os, "open", counting_open)
     snapshot = inspect_workspace(str(workspace))
     monkeypatch.undo()
-    assert most[0] <= 3
+    assert most[0] <= SnapshotLimits().max_depth + 2
+    assert len(directory_opens) == SnapshotLimits().max_depth + 1
+    assert len(os.listdir("/proc/self/fd")) == baseline
     assert snapshot.states["/".join(["d"] * 129)].digest == "too_deep"
     assert "/".join(["d"] * 60) + "/g.txt" in snapshot.states
     assert "nested more than 128 deep" in snapshot.incomplete

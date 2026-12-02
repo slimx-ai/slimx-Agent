@@ -357,16 +357,15 @@ def test_a_usage_is_recorded_as_it_was_judged(workspace):
     assert outcome.result.unenforced_budgets == ("tokens",)
 
 
-def test_an_event_field_that_is_not_text_is_recorded_as_text(workspace):
-    """An action event whose kind is a list (no field of an event is one) is recorded with its
-    text: it cannot change afterwards, and the run still settles."""
+def test_an_event_field_that_is_not_text_is_recorded_as_a_marker(workspace):
+    """An invalid field is never formatted by adapter-owned code or retained by reference."""
     kind = ["read"]
     script = [Emit(ActionEvent(kind, "Read", "looked")), Finish()]
     run, _agent = start(workspace, script)
     outcome = run.wait()
     kind.append("write")
     (event,) = [r.event for r in outcome.events if isinstance(r.event, ActionEvent)]
-    assert event.kind == "['read']" and outcome.result.actions == {"['read']": 1}
+    assert event.kind == "[not text]" and outcome.result.actions == {"[not text]": 1}
 
 
 # --------------------------------------------------------------------------- the copy itself

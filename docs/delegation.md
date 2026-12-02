@@ -68,6 +68,12 @@ adapter's:
   the arguments), so the approval is matched by capability and arguments. A call without one is
   refused (`adapter_contract`), recorded in `refused`, and the result claims no `per_action`
   control.
+- Settlement closes admission and waits for every already admitted host handler before final
+  workspace inspection. A handler's completion counts as work even if the adapter returned its
+  result earlier. The host must give handlers their own cancellation and deadlines: the runner
+  cannot terminate arbitrary Python callbacks, and settlement waits if one does not return.
+  Calling `wait()` from a handler itself raises `DelegationError`; event callbacks produced on
+  that handler's thread are deferred until the handler returns, so they may call `wait()`.
 - Arguments and claims are compared by a digest of a canonical form. It equates only what a JSON
   round trip may change: the order of keys, an integer key and its text (JSON keys are
   strings), a list and a tuple, and an integral float and its integer (`1.0` and `1`; a
@@ -88,6 +94,11 @@ adapter's:
   recorded. A structured output that is not plain JSON is dropped (`adapter_contract`). The
   adapter is handed copies of the host capabilities' schemas and of `output_schema`, which must
   be plain JSON, so changing them changes no check.
+  Each copy allows at most 100 levels, one million visited parts (keys included), and 4096 bits
+  per integer. Shared nested values count on every visit; all of an action's claims share one
+  budget. Text fields containing other values become `[not text]` and a contract breach instead
+  of invoking adapter-owned formatting. Exceptions retain only their class name and text
+  arguments, bounded and redacted. These are value-copy bounds, not a sandbox for adapter code.
 - An action id names what was approved under it (kind, tool and a digest of every claim). The
   same action asked about again before it ran (a hook and a permission callback, say) is one
   action, and so is the confirmation of an input the host changed; anything else under that id,
@@ -215,12 +226,14 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    more), and so does the post-run `inspection_incomplete` error below. The workspace's own
    identity is pinned here: the directory itself, not a link to one, by device and inode. Every
    walk is relative to descriptors all the way down: the workspace is opened once, and every
-   other directory is reached from it one component at a time, each opened relative to its
+   other directory is opened once, relative to its
    parent's descriptor without following a link and checked to be the directory its parent's
    listing showed; each file and link is read through its directory's descriptor, and a file
-   must be the one listed. An entry swapped while the walk runs, a directory on the way to
-   another included, is an error at that entry, never followed elsewhere. The walk keeps at most
-   three descriptors open at once, whatever the depth;
+   must be the one listed. Parent descriptors stay open while descendants are inspected. On
+   leaving a directory, its parent's entry must still name that directory; otherwise all
+   observations below it are discarded and the entry is an error. Replacement after leaving
+   a directory is not detected. The walk keeps at most `max_depth + 2` descriptors open at once
+   (130 with default caps), and opens each directory once;
 4. starts the session with the policy as `decide`, records every decision, refusal and event
    (bounded and redacted), and routes capability calls to host handlers, checking each call
    against the capability's schema again and against its own approvals (the adapter seam,
@@ -233,7 +246,8 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    overshoot, and are reported). Once the session is stopped (any of these limits, or its own
    terminal event), every further decision is refused as `delegation_stopped`. Limits are
    judged at the end of the session's work: the later of its latest terminal event (`finished`,
-   `failed` or `interrupted`) and its last decision, approval request, action or usage event,
+   `failed` or `interrupted`) and its last decision, approval request, action, usage event or
+   admitted host-handler completion,
    as the runner timestamped them, or, without a terminal event, when its result arrived or the
    runner gave up on it. The adapter's clean-up
    after that (disconnecting, ending leftover processes, writing its records) is the host's

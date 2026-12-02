@@ -181,6 +181,7 @@ from slimx_agent.delegation import (
     INTERRUPTED,
     LOWER_BOUND,
     MAX_ERROR_TEXT,
+    NOT_TEXT,
     OBSERVATION_FINAL_ONLY,
     OBSERVATION_PER_ACTION,
     OTHER,
@@ -217,6 +218,7 @@ from slimx_agent.delegation import (
     ProgressEvent,
     StartedEvent,
     UsageEvent,
+    exception_text,
     path_inside,
     redact,
     url_destination,
@@ -418,6 +420,12 @@ def _text(data: Mapping[str, Any], key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _said(value: object, default: str = "") -> str:
+    """``value`` when the harness sent text, else ``default``: what it sends is never converted
+    (no ``str()`` or format of a value it chose)."""
+    return str.__str__(value) if isinstance(value, str) else default
+
+
 def _home_relative(name: str, data: Mapping[str, Any]) -> bool:
     """Whether a file tool names a path starting with ``~``."""
     if name not in _READ_FIELDS and name not in _WRITE_FIELDS and name not in _SEARCH_TOOLS:
@@ -430,7 +438,7 @@ def _unknown_arguments(name: str, data: Mapping[str, Any]) -> list[str]:
     known = KNOWN_ARGUMENTS.get(name)
     if known is None:
         return []
-    return sorted(str(key) for key in data if key not in known)
+    return sorted(_said(key, NOT_TEXT) for key in data if key not in known)
 
 
 def _not_boolean(name: str, data: Mapping[str, Any]) -> list[str]:
@@ -1558,8 +1566,8 @@ class ClaudeCodeSession:
         try:
             data: Mapping[str, object] = hook_input
             failed = data.get("hook_event_name") == "PostToolUseFailure"
-            ident = str(data.get("tool_use_id") or tool_use_id or "")
-            name = str(data.get("tool_name") or "unknown")
+            ident = _said(data.get("tool_use_id"), _said(tool_use_id))
+            name = _said(data.get("tool_name"), "unknown")
             with self._lock:
                 action = self._decided.get(ident)
             decided = action is not None
@@ -1615,7 +1623,7 @@ class ClaudeCodeSession:
         try:
             result = asyncio.run(self._main())
         except BaseException as exc:  # noqa: BLE001 - the session must always end with a result
-            result = self._failure(ERROR_INTERNAL, f"{type(exc).__name__}: {exc}")
+            result = self._failure(ERROR_INTERNAL, exception_text(exc))
         finally:
             # Before the result (and so before the runner's final inspection): what the session
             # left running is killed, so no late write lands after the delta is computed.
@@ -1725,9 +1733,9 @@ class ClaudeCodeSession:
         try:
             await client.connect()
         except CLINotFoundError as exc:
-            return self._failure(ERROR_HARNESS_UNAVAILABLE, str(exc))
+            return self._failure(ERROR_HARNESS_UNAVAILABLE, exception_text(exc))
         except Exception as exc:  # noqa: BLE001 - a session that cannot start fails
-            return self._failure(ERROR_START, f"{type(exc).__name__}: {exc}")
+            return self._failure(ERROR_START, exception_text(exc))
         self._connected = True
         try:
             if self._close_requested:
@@ -1738,9 +1746,11 @@ class ClaudeCodeSession:
             await self._send(client, objective_prompt(self.request), first)
             return await self._drive(client)
         except ProcessError as exc:
-            return self._failure(ERROR_EXECUTION, f"the harness process failed: {exc}")
+            return self._failure(
+                ERROR_EXECUTION, f"the harness process failed: {exception_text(exc)}"
+            )
         except Exception as exc:  # noqa: BLE001 - reported as a failed session
-            return self._failure(ERROR_INTERNAL, f"{type(exc).__name__}: {exc}")
+            return self._failure(ERROR_INTERNAL, exception_text(exc))
         finally:
             with suppress(Exception):
                 await client.disconnect()
@@ -1788,7 +1798,11 @@ class ClaudeCodeSession:
                 else:
                     await self._send(client, text, ident)
             except Exception as exc:  # noqa: BLE001 - reported; the runner's limits still apply
-                self._emit(ProgressEvent(f"the host's {kind} did not reach Claude Code: {exc}"))
+                self._emit(
+                    ProgressEvent(
+                        f"the host's {kind} did not reach Claude Code: {exception_text(exc)}"
+                    )
+                )
 
     async def _receive(self, client: SdkClient) -> DelegationResult:
         async for message in client.receive_messages():
@@ -1831,12 +1845,12 @@ class ClaudeCodeSession:
     def _on_message(self, message: Message) -> None:
         if isinstance(message, SystemMessage) and message.subtype == "init":
             data = message.data
-            self._session_id = str(data.get("session_id") or self._session_id)
+            self._session_id = _said(data.get("session_id"), self._session_id)
             self._record()
             if self._launcher is None:  # read before any tool of the delegate has run
                 self._launcher = read_launcher_pid(self._state.pidfile)
-            self._model = str(data.get("model") or "")
-            version = str(data.get("claude_code_version") or "")
+            self._model = _said(data.get("model"))
+            version = _said(data.get("claude_code_version"))
             self._emit(StartedEvent(self._session_id, AGENT_NAME, version, self._model))
             if self._refusal is None:
                 self._refusal = cli_version_problem(data.get("claude_code_version"))

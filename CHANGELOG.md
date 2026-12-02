@@ -756,7 +756,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     without following a link and checked to be the one listed, so a directory on the way to
     another swapped for a link while the walk runs is an error at that directory, never
     followed (subdirectories were opened by full path, which no-follow guarded only at the last
-    component). The walk keeps at most three descriptors open at once, whatever the depth. A
+    component). The later held-ancestor walk below supersedes its descriptor bound. A
     result that carries no usage settles the figures reported during the run as lower bounds,
     whatever their own basis (no breach). The docs record that `on_event` may get the last
     settlement events after `wait()` returns (the outcome's own log is complete), and the
@@ -771,12 +771,21 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     judged: what is judged, digested, counted and recorded is the copy, and the policy and the
     host's asker get one of their own. A changed input is copied once and handed on as decided;
     the asker's decision is made again from one read of each field. Events are recorded as new
-    events of their exact class (text and numbers as built-in types, a field that is not one as
-    its text, a usage made again, a structured output copied), and so are the result's usage,
+    events of their exact class (text and numbers as built-in types, invalid text as a marker,
+    a usage made again, a structured output copied), and so are the result's usage,
     error and structured output: a structured output that is not plain JSON is dropped and
     recorded as `adapter_contract`. The adapter is handed copies of the host capabilities'
     schemas and of `output_schema`, which must be plain JSON. Arguments, paths or destinations
     that are not plain JSON (or not a mapping, or not a list) are refused instead of raising.
+  - Copies count every visit to shared nested values within one million parts, 100 levels and
+    4096 bits per integer. Text and exception logging never formats arbitrary adapter values;
+    invalid text is `[not text]` and a contract breach. The workspace walk holds ancestors open,
+    opens each directory once and rejects a replaced parent on exit, discarding its subtree;
+    its descriptor bound is now `max_depth + 2`, with no claim to an atomic snapshot.
+  - An adapter's early result cannot settle an admitted host handler. Admission closes before
+    draining handlers; final inspection and wall-time accounting include their completion.
+    Handler callbacks are delivered after they return and direct self-wait is refused. The
+    host owns callback cancellation/deadlines; the runner cannot terminate a stuck callback.
 
 ### Changed
 
