@@ -18,7 +18,7 @@ import json
 import os
 import shlex
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
@@ -36,7 +36,12 @@ from slimx_agent.native import MemoryCheckpoints, MemoryObservations, NativeDeci
 from slimx_agent.native.decider import StrategySettings
 from slimx_agent.native.ports import CheckpointStore, ObservationReader
 from slimx_agent.native.render import arguments_text
-from slimx_agent.reference.host import ReferenceHost, StoreSink, finish_check_pack
+from slimx_agent.reference.host import (
+    FINISH_CHECK,
+    ReferenceHost,
+    StoreSink,
+    finish_check_pack,
+)
 from slimx_agent.reference.state import (
     FileCheckpoints,
     FileObservations,
@@ -112,6 +117,8 @@ class RunOutcome:
     actions: int = 0
     decisions: int = 0
     notes: tuple[Note, ...] = ()
+    # What happened, rendered from the run's records (not from the model's summary).
+    evidence: tuple[str, ...] = ()
     state_dir: str | None = None
 
     @property
@@ -132,6 +139,7 @@ class RunOutcome:
             "actions": self.actions,
             "decisions": self.decisions,
             "notes": [vars(note) for note in self.notes],
+            "evidence": list(self.evidence),
             "state_dir": self.state_dir,
         }
 
@@ -411,7 +419,53 @@ def _run(
     final = engine.execute_run(
         state.store, registry, run, profile=None, decider=decider, host=host, catalog=catalog
     )
-    return _outcome(state, final, host)
+    outcome = _outcome(state, final, host)
+    return replace(outcome, evidence=_evidence(state, final, root, meter, check_argv))
+
+
+def _evidence(
+    state: _State,
+    run: RunRecord,
+    root: Workspace,
+    meter: UsageMeter,
+    check: Sequence[str] | None,
+) -> tuple[str, ...]:
+    """What the run did, from its own records: files changed with their sizes now, the finish
+    check and its result, actions refused or waiting, and the budget used."""
+    steps = state.store.get_steps(run.id)
+    changed: dict[str, str] = {}
+    for step in steps:
+        refs = step.output_refs or {}
+        if step.status != "completed":
+            continue
+        path = refs.get("path")
+        if step.type in ("write_file", "edit_file") and isinstance(path, str):
+            changed[path] = "created" if refs.get("created") else "changed"
+        if refs.get("applied") is True:
+            for item in refs.get("changed") or []:
+                changed[str(item)] = "changed by a command"
+            for item in refs.get("deleted") or []:
+                changed[str(item)] = "deleted by a command"
+    lines = []
+    for path, how in sorted(changed.items()):
+        size = (root.root / path).stat().st_size if (root.root / path).is_file() else None
+        lines.append(f"{path}: {how}" + (f" ({size} bytes now)" if size is not None else ""))
+    if not changed:
+        lines.append("no file was changed")
+    checks = [step for step in steps if step.type == FINISH_CHECK and step.status == "completed"]
+    if check is not None and checks:
+        exit_code = (checks[-1].output_refs or {}).get("exit_code")
+        result = "passed" if exit_code == 0 else f"failed (exit code {exit_code})"
+        lines.append(f"finish check `{shlex.join(check)}` {result}, last of {len(checks)} runs")
+    refused = [step for step in steps if step.status == "skipped"]
+    if refused:
+        lines.append(f"{len(refused)} action(s) refused or superseded")
+    tokens = f", {meter.tokens} tokens" if meter.tokens is not None else ""
+    lines.append(
+        f"{sum(s.status in ('completed', 'failed') for s in steps)} action(s) run, "
+        f"{meter.calls} model call(s){tokens}"
+    )
+    return tuple(lines)
 
 
 def _outcome(state: _State, run: RunRecord, host: ReferenceHost) -> RunOutcome:
@@ -447,7 +501,11 @@ def _outcome(state: _State, run: RunRecord, host: ReferenceHost) -> RunOutcome:
         verified=host.verified and run.status == "completed",
         asked=asked,
         actions=sum(step.status in ("completed", "failed") for step in steps),
-        decisions=sum(event["type"] == contracts.DECISION_MADE for event in events),
+        decisions=sum(
+            event["type"] == contracts.DECISION_MADE
+            and (event.get("payload_json") or {}).get("reverified") is not True
+            for event in events
+        ),
         notes=tuple(state.notebook.notes()),
         state_dir=str(state.directory) if state.directory is not None else None,
     )

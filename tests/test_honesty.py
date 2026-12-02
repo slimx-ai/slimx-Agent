@@ -355,6 +355,6 @@ def test_the_cli_prints_no_control_characters(greet, tmp_path):
     )
     assert code == cli.EXIT_COMPLETED, err.getvalue()
     text = out.getvalue()
-    assert "Summary: [2Jdone" in text and "bell and ]0;t" in text
+    assert "(its own words, not checked): [2Jdone" in text and "bell and ]0;t" in text
     assert not any(ch in text for ch in "\x07\x1b\x9b")
     assert cli.printable("a\tb\nc\x00") == "a\tb\nc"

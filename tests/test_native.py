@@ -45,6 +45,7 @@ from slimx_agent.objective import (
     DecisionContext,
     FinishVerdict,
     Guidance,
+    LeaseLost,
     Observation,
     Proposal,
     UntrustedText,
@@ -704,6 +705,65 @@ def test_a_minimal_host_runs_with_defaults_and_a_derived_progress_signature():
         BaseObjectiveHost().mandate(store.run)
     with pytest.raises(NotImplementedError):
         BaseObjectiveHost().verify_finish(store.run, None)
+
+
+def _finisher(contexts: list[Any], kinds: list[str]) -> Any:
+    def decide(run, context):
+        contexts.append(context)
+        kind = kinds.pop(0) if kinds else "blocked"
+        return Decision(kind, f"d{context.iteration}", reason="done")
+
+    return type("D", (), {"decide": staticmethod(decide)})()
+
+
+QUEUED = FinishVerdict(False, "verification queued", deferred=True)
+
+
+def test_the_engine_asks_the_host_again_and_stops_when_it_defers_forever():
+    store, contexts = Store(Run()), []
+    host = MinimalHost([QUEUED, QUEUED, QUEUED])
+    _drive(store, host, _finisher(contexts, ["finish"]), _registry())
+    assert _paused_on(store)["reason_code"] == "finish_deferred" and len(contexts) == 1
+    made = store.payloads(contracts.DECISION_MADE)
+    assert [m.get("reverified", False) for m in made] == [False, True, True]
+    assert made[0]["summary"] == "done" and made[1]["verdict"] == "verification queued"
+
+
+def test_a_rejected_verdict_returns_to_the_decider_and_survives_a_new_drive():
+    store, contexts = Store(Run()), []
+    host = MinimalHost([QUEUED, FinishVerdict(False, "still failing")])
+    _drive(store, host, _finisher(contexts, ["finish", "blocked"]), _registry())
+    assert _paused_on(store)["reason_code"] == "decider_blocked"
+    assert contexts[1].finish_verdict == "still failing" and contexts[1].iteration == 2
+    later: list[Any] = []
+    _drive(store, MinimalHost([]), _finisher(later, ["finish"]), _registry())
+    assert store.run.status == "completed"
+    assert later[0].iteration == 3 and later[0].finish_verdict == ""
+
+
+def test_a_drive_resumed_after_a_queued_verdict_keeps_counting_deferrals():
+    store, contexts = Store(Run()), []
+
+    def lease_after_two():
+        if len(store.payloads(contracts.DECISION_MADE)) >= 2:
+            raise LeaseLost("stop")
+
+    host = MinimalHost([QUEUED, QUEUED])
+    host.check_lease = lease_after_two  # type: ignore[method-assign]
+    with pytest.raises(LeaseLost):
+        _drive(store, host, _finisher(contexts, ["finish"]), _registry())
+    store.run.status = "paused"
+    _drive(store, MinimalHost([QUEUED]), _finisher(contexts, []), _registry())
+    # One decided deferral and two re-verified ones: the third pauses, across drives.
+    assert _paused_on(store)["reason_code"] == "finish_deferred" and len(contexts) == 1
+
+
+def test_three_rejected_verdicts_through_re_verification_pause():
+    store, contexts = Store(Run()), []
+    rejected = FinishVerdict(False, "no")
+    host = MinimalHost([QUEUED, rejected, QUEUED, rejected, QUEUED, rejected])
+    _drive(store, host, _finisher(contexts, ["finish", "finish", "finish"]), _registry())
+    assert _paused_on(store)["reason_code"] == "finish_rejected" and len(contexts) == 3
 
 
 def test_a_host_without_observation_text_still_gets_a_derived_signature():

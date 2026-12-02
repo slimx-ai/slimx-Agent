@@ -81,6 +81,7 @@ class RemoteDecider:
                 {"name": name, "reason": reason} for name, reason in context.unavailable_actions
             ],
             "mandate_summary": context.mandate_summary,
+            "finish_verdict": context.finish_verdict,
         }
         try:
             data = self._client.decide(run.id, wire, self._profile)

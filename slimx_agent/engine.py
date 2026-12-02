@@ -107,6 +107,7 @@ from slimx_agent.objective import (
     AdmissionRefused,
     Decider,
     DeciderBudgetExhausted,
+    Decision,
     DecisionContext,
     DecisionFailed,
     DecisionOutcomeUnknown,
@@ -649,6 +650,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.content_digests: dict[str, str] = {}
         # The host's last usage report (read only when a token or cost budget is set).
         self.last_usage: Usage | None = None
+        # A finish the host deferred (decision id, summary): once the actions it queued have
+        # settled the engine asks the host for its verdict again, without a new decision.
+        self.pending_finish: tuple[str, str] | None = None
+        # The host's reason for not accepting the last finish, shown to the decider next.
+        self.finish_verdict = ""
         self.ran: set[str] = set()
         self.proposed: dict[str, tuple[str, str]] = {}
         self.retried: set[str] = set()
@@ -684,7 +690,13 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             if kind == contracts.DECISION_MADE:
                 self._restore_decision(payload, status)
                 sequence = event.get("sequence")
-                if isinstance(sequence, int) and not isinstance(sequence, bool):
+                # A re-verification is not a decision: what settled before it is still new to the
+                # decider.
+                if (
+                    isinstance(sequence, int)
+                    and not isinstance(sequence, bool)
+                    and payload.get("reverified") is not True
+                ):
                     self.decided_through = sequence
             elif kind == contracts.RUN_PAUSED and payload.get("reason_code") == (
                 PAUSE_OUTCOME_UNKNOWN
@@ -717,6 +729,25 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     self.bindings[str(step_id)] = (str(bound[0]), str(bound[1]))
 
     def _restore_decision(self, payload: dict[str, Any], status: dict[str, str]) -> None:
+        verdict = payload.get("verdict")
+        self.finish_verdict = verdict if isinstance(verdict, str) else ""
+        if payload.get("reverified") is True:
+            # The host's verdict on a finish the engine asked again: not a decision.
+            if payload.get("deferred") is True:
+                self.deferred_finishes += 1
+            else:
+                self.pending_finish = None
+                if payload.get("accepted") is False:
+                    self.rejected_finishes += 1
+                    self.deferred_finishes = 0
+            return
+        self.pending_finish = None
+        if payload.get("kind") == FINISH and payload.get("deferred") is True:
+            summary = payload.get("summary")
+            self.pending_finish = (
+                str(payload.get("decision_id", "")),
+                summary if isinstance(summary, str) else "",
+            )
         self.decisions += 1
         signature = payload.get("signature")
         if isinstance(signature, str):
@@ -933,6 +964,68 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         except _HostCallbackFailed as failed:
             return self._host_error(run, failed)
 
+    def _reverify(self, run: RunT, decision_id: str, summary: str) -> _Control:
+        """Ask the host again for its verdict on a finish it deferred, recorded on
+        ``agent.decision.made`` with ``reverified`` (not counted as a decision)."""
+        decision: Decision[StepT] = Decision(FINISH, decision_id, reason=summary)
+        verdict = self._call(
+            "finish", lambda: _checked_finish(self.host.verify_finish(run, decision))
+        )
+        payload: dict[str, object] = {
+            "decision_id": decision_id,
+            "kind": FINISH,
+            "reverified": True,
+            "accepted": verdict.accepted,
+        }
+        if verdict.deferred:
+            payload["deferred"] = True
+        if not verdict.accepted:
+            payload["verdict"] = verdict.reason[:500]
+        # Not a decision: ``decided_through`` stays, so the decider still sees what settled.
+        self.store.append_event(run.id, contracts.DECISION_MADE, payload=payload)
+        self.finish_verdict = "" if verdict.accepted else verdict.reason[:500]
+        if verdict.accepted:
+            self.pending_finish = None
+            return self._finish_accepted(run)
+        if verdict.deferred:
+            return self._count_deferral(run)
+        self.pending_finish = None
+        self.rejected_finishes += 1
+        self.deferred_finishes = 0
+        if self.rejected_finishes >= MAX_REJECTED_FINISHES:
+            return self._pause(
+                run,
+                PAUSE_FINISH_REJECTED,
+                "The decider asked to finish and the host rejected it repeatedly.",
+            )
+        return _Control.CONTINUE
+
+    def _count_deferral(self, run: RunT) -> _Control:
+        """One more deferred verdict in a row; a host cannot defer forever."""
+        self.deferred_finishes += 1
+        if self.deferred_finishes >= MAX_DEFERRED_FINISHES:
+            return self._pause(
+                run,
+                PAUSE_FINISH_DEFERRED,
+                "The host deferred verifying the finish repeatedly; the run is paused.",
+            )
+        return _Control.CONTINUE
+
+    def _finish_accepted(self, run: RunT) -> _Control:
+        """Complete the run, unless proposed actions have not run: a member decides those."""
+        open_ids = [
+            str(s.id) for s in self.reader.get_steps(run.id) if s.status not in _SETTLED_OBJECTIVE
+        ]
+        if open_ids:
+            return self._pause(
+                run,
+                PAUSE_OPEN_ACTIONS,
+                "The finish was accepted while proposed actions had not run; the run is "
+                "not completed.",
+                {"action_ids": open_ids[:_MAX_PAYLOAD_IDS]},
+            )
+        return _Control.COMPLETE
+
     def _decide(self, run: RunT, steps: Sequence[StepT], drive_started: float) -> _Control:
         mandate = self._mandate(run)
         limit = self._decision_limit(run, mandate.budgets, drive_started)
@@ -940,6 +1033,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._budget_pause(run, *limit)
         signature = self._signature(run, steps)
         guidance = self._guidance(run)
+        if self.pending_finish is not None and not guidance:
+            # The host deferred a finish and the actions it queued have settled: the host gives
+            # its verdict on the same finish now, without asking the decider to finish again.
+            return self._reverify(run, *self.pending_finish)
+        self.pending_finish = None
         if guidance:
             # Guidance is new input: it resets the stall state, so it can clear a no-progress
             # pause and lets the decider repeat an action on the member's word.
@@ -965,6 +1063,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             observations=self._observations(run, steps),
             available_actions=available,
             unavailable_actions=unavailable,
+            finish_verdict=self.finish_verdict,
             mandate_summary=describe_mandate(
                 mandate,
                 [d for d in self.catalog.descriptors if d.name in available],
@@ -1040,8 +1139,18 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             )
             accepted, deferred = verdict.accepted, verdict.deferred
             payload["accepted"] = accepted
+            # The decider's own summary (its claim), so a resumed drive can ask the host again.
+            payload["summary"] = decision.reason[:500]
             if deferred:
                 payload["deferred"] = True
+            if not accepted:
+                payload["verdict"] = verdict.reason[:500]
+            self.finish_verdict = "" if accepted else verdict.reason[:500]
+            self.pending_finish = (
+                (decision.decision_id, decision.reason[:500]) if deferred else None
+            )
+        else:
+            self.finish_verdict = ""
         self.store.append_event(run.id, contracts.DECISION_MADE, payload=payload)
         self.decided_through = self.reader.next_sequence(run.id) - 1
         if guidance:
@@ -1078,31 +1187,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             if accepted:
                 # Never complete over proposed actions that have not run (for example rows the
                 # host persisted with this decision): a member decides what happens to them.
-                open_ids = [
-                    str(s.id)
-                    for s in self.reader.get_steps(run.id)
-                    if s.status not in _SETTLED_OBJECTIVE
-                ]
-                if open_ids:
-                    return self._pause(
-                        run,
-                        PAUSE_OPEN_ACTIONS,
-                        "The finish was accepted while proposed actions had not run; the run is "
-                        "not completed.",
-                        {"action_ids": open_ids[:_MAX_PAYLOAD_IDS]},
-                    )
-                return _Control.COMPLETE
+                return self._finish_accepted(run)
             if deferred:
                 # Verification is queued (the host added the actions it needs): neither accepted
                 # nor rejected, but a host cannot defer forever.
-                self.deferred_finishes += 1
-                if self.deferred_finishes >= MAX_DEFERRED_FINISHES:
-                    return self._pause(
-                        run,
-                        PAUSE_FINISH_DEFERRED,
-                        "The host deferred verifying the finish repeatedly; the run is paused.",
-                    )
-                return _Control.CONTINUE
+                return self._count_deferral(run)
             self.rejected_finishes += 1
             self.deferred_finishes = 0
             if self.rejected_finishes >= MAX_REJECTED_FINISHES:

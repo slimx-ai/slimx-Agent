@@ -268,6 +268,28 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   token or cost budget is set and the model does not report that usage, the run stops as a
   budget pause instead of running unbounded. `slimx-agent run --max-tokens`. Recorded prompts
   carry a reply's usage under `usage`.
+- **The strategy spends its budget on progress.** A working set keeps the latest content of
+  every file the run read (newest first, within a share of the context budget; the checkpoint
+  keeps references, so a resumed run rebuilds it from the observation store): a file stays in
+  context after the turn that read it, a re-read of unchanged content is answered "unchanged
+  since #N" instead of repeating it (and is no progress for the stall rule), and a file the run
+  writes or a command changes leaves the set until it is read again. Live run 2's recorded
+  replies, replayed in order, now stop with `repeated_action` after 14 replies where the
+  recorded run read `report.py` 30 times.
+- **A deferred finish completes on the host's verdict.** Once the actions a host queued for a
+  deferred finish have settled, the engine asks the host for its verdict on the same finish
+  again (recorded on `agent.decision.made` with `reverified: true`, not counted as a decision)
+  instead of asking the decider to finish again; guidance pending first goes to the decider.
+  `agent.decision.made` for a finish records the decider's `summary` and, when not accepted,
+  the host's `verdict`; `DecisionContext.finish_verdict` (also on the wire) carries that verdict
+  into the next prompt.
+- **A reason with every action.** On the native path every action's input gains a required
+  short `reason`, which the strategy records as the decision's rationale (with the reply's own
+  text) and strips before proposing: it never reaches a handler, and an action whose own input
+  has a `reason` keeps it.
+- **Outcomes from evidence.** The reference host renders what happened from the run's records
+  (files changed with their sizes now, the finish check and its result, actions refused, model
+  calls and tokens used) and shows the model's summary separately, labelled as its own words.
 - **Reference runner limits.** The command line makes itself non-dumpable
   (`make_process_undumpable`, Linux `PR_SET_DUMPABLE`) before any command runs, so a command
   cannot read its environment through `/proc/$PPID/environ`. Command output is read as it

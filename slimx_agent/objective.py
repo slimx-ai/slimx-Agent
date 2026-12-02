@@ -294,6 +294,9 @@ class DecisionContext:
     available_actions: tuple[str, ...] = ()
     unavailable_actions: tuple[tuple[str, str], ...] = ()
     mandate_summary: str = ""
+    # The host's reason for not accepting the last finish (rejected, or verification queued),
+    # until the next decision that is not a finish; empty otherwise.
+    finish_verdict: str = ""
 
 
 @dataclass(frozen=True)

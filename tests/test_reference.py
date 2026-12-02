@@ -171,7 +171,8 @@ def test_a_multi_step_repair_is_verified_on_every_output_path(mode, greet, tmp_p
             ),
             finish(mode, "added the exclamation mark"),
             diagnose,
-            finish(mode),
+            # Deferred; the check passes on the unchanged tree and the host's verdict completes
+            # the run without asking the model to finish again.
             finish(mode, "greeting fixed and the check passes"),
         ],
         MODES[mode],
@@ -205,8 +206,12 @@ def test_a_multi_step_repair_is_verified_on_every_output_path(mode, greet, tmp_p
         for e in store.events(outcome.run_id)
         if e["type"] == contracts.DECISION_MADE
     ]
-    assert [m.get("deferred", False) for m in made if m["kind"] == "finish"] == [True, True, False]
-    assert outcome.decisions == 8 and outcome.actions == 7
+    decided = [m for m in made if m["kind"] == "finish" and not m.get("reverified")]
+    reverified = [m for m in made if m.get("reverified")]
+    assert [m.get("deferred", False) for m in decided] == [True, True]
+    assert [m["accepted"] for m in reverified] == [False, True]
+    assert "failed on this workspace" in reverified[0]["verdict"]
+    assert outcome.decisions == 7 and outcome.actions == 7
 
 
 def test_malformed_output_gets_one_repair_turn_then_the_run_continues(greet):
@@ -936,14 +941,18 @@ def test_cli_runs_an_objective_with_a_verified_finish(greet, tmp_path):
         [
             say("actions", ("edit_file", fix)),
             say("actions", ("record_note", {"kind": "finding", "text": "the comma was missing"})),
-            finish("actions"),
+            # Deferred, the check passes, and the host's verdict completes the run: no second
+            # finish is asked of the model.
             finish("actions", "fixed the greeting"),
         ],
     )
     assert code == cli.EXIT_COMPLETED, err
     assert "Mandate:" in err and "no isolation" in err
     assert "completed" in out and "Verified by the finish check." in out
-    assert "Summary: fixed the greeting" in out and "[finding] the comma was missing" in out
+    assert "  - greet.py: changed (" in out
+    assert "finish check `python -m unittest -q` passed, last of 1 runs" in out
+    assert "The model's summary (its own words, not checked): fixed the greeting" in out
+    assert "[finding] the comma was missing" in out
 
 
 def test_cli_pauses_takes_guidance_and_resumes_with_a_revised_mandate(greet, tmp_path):

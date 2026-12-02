@@ -211,6 +211,8 @@ effective mandate (`Mandate.effective(policy).digest()`).
 - `unavailable_actions`: `[{name, reason}]`, the registered actions withheld now (a grant missing
   on the run or the mandate, or withheld by the host), so a decider can say why it does not use
   them.
+- `finish_verdict`: the host's reason for not accepting the last finish (rejected or queued),
+  until the next decision that is not a finish; empty otherwise.
 - `mandate_summary`: the effective mandate in plain language, generated from the mandate by one
   function (`slimx_agent.mandate.describe_mandate`); it never comes from model output or
   observations. It says only what `evaluate` enforces: one line per available action with its
@@ -258,7 +260,13 @@ rationale)` and returns exactly the steps the sink created.
 host added the actions it needs to check the finish): the finish is neither accepted nor
 rejected, does not count toward the three rejected finishes, and the loop continues. Three
 deferrals in a row pause with `finish_deferred`; an `act` decision or a rejection resets the
-count, so a host cannot defer forever.
+count, so a host cannot defer forever. Once the actions queued since a deferral have settled,
+and no guidance is pending, the engine calls `/finish` again for the **same** `decision_id`
+instead of asking the decider: the host still owns the verdict. That call is recorded on
+`agent.decision.made` with `reverified: true` and is not a decision (no decision budget, and
+what settled before it is still new to the decider). A finish's `agent.decision.made` records
+the decider's `summary` and, when not accepted, the host's `verdict` (both clipped to 500
+characters); `finish_verdict` in the next decision context carries that verdict.
 
 Only `act` carries actions: a `finish` or `blocked` answer with a non-empty `actions` array is
 outside the wire shape. Such an answer, any other answer outside the shape, a host error or a

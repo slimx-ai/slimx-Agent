@@ -219,8 +219,11 @@ def _report(outcome: RunOutcome, args: argparse.Namespace, out: TextIO) -> None:
             if outcome.verified
             else "Finished on the model's word: no finish check was configured."
         )
-        if outcome.summary:
-            lines.append(f"Summary: {outcome.summary}")
+    if outcome.evidence:
+        lines.append("What happened (from the run's records):")
+        lines.extend(f"  - {line}" for line in outcome.evidence)
+    if outcome.status == "completed" and outcome.summary:
+        lines.append(f"The model's summary (its own words, not checked): {outcome.summary}")
     if outcome.reason_code:
         lines.append(f"Paused ({outcome.reason_code}): {outcome.reason}")
         if outcome.detail:

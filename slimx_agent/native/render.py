@@ -133,13 +133,32 @@ def index_line(descriptor: ActionDescriptor) -> str:
 
 
 def action_spec(descriptor: ActionDescriptor) -> ActionSpec:
-    """The action as a native tool: its description carries effect, returns and limits."""
+    """The action as a native tool: its description carries effect, returns and limits, and its
+    input gains a required short ``reason`` (people follow the work by it). The strategy strips
+    the reason before the action is proposed: it never reaches a handler. An action whose own
+    input already has a ``reason`` keeps its schema unchanged."""
     parts = [descriptor.summary, f"Effect: {effect_text(descriptor)}."]
     if descriptor.returns:
         parts.append(f"Returns: {descriptor.returns}.")
     if descriptor.limits:
         parts.append(f"Limits: {descriptor.limits}.")
-    return ActionSpec(descriptor.name, " ".join(parts), dict(descriptor.arguments_schema))
+    schema = dict(descriptor.arguments_schema)
+    properties = dict(schema.get("properties") or {})
+    if REASON_ARGUMENT not in properties:
+        properties[REASON_ARGUMENT] = {
+            "type": "string",
+            "maxLength": 200,
+            "description": "why this action, in one short sentence",
+        }
+        schema["properties"] = properties
+        schema["required"] = [*schema.get("required", []), REASON_ARGUMENT]
+    return ActionSpec(descriptor.name, " ".join(parts), schema)
+
+
+def takes_reason(descriptor: ActionDescriptor) -> bool:
+    """Whether ``reason`` is the action's own argument (then it is not the strategy's)."""
+    properties = descriptor.arguments_schema.get("properties") or {}
+    return REASON_ARGUMENT in properties
 
 
 _WORD = re.compile(r"[a-z0-9]+")
@@ -178,6 +197,9 @@ def excerpt(text: str, limit: int) -> str:
 def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: max(limit - 1, 0)] + "…"
 
+
+# The short reason the strategy asks for with every action (stripped before proposing).
+REASON_ARGUMENT: Final = "reason"
 
 # Arguments that carry content an action writes: shown by size and digest only.
 CONTENT_ARGUMENTS: Final = frozenset({"content", "old_text", "new_text"})
