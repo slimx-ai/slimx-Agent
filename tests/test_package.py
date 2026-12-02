@@ -201,17 +201,47 @@ def test_evidence_write_step_types_are_grant_gated_review_recommended():
         assert policies.permission_block_reason(step, granted) is None
 
 
-def _module_level_imports(module_name: str) -> set[str]:
+def _module_level_nodes(body: list[ast.stmt]) -> list[ast.stmt]:
+    """Module-level statements, including those inside a top-level ``try`` (an optional import
+    guarded by ``except ImportError`` is still a module-level import)."""
+    nodes: list[ast.stmt] = []
+    for node in body:
+        nodes.append(node)
+        if isinstance(node, ast.Try):
+            nodes.extend(_module_level_nodes(node.body))
+    return nodes
+
+
+def _module_level_imports(module_name: str, *, full: bool = False) -> set[str]:
     """Top-level package names imported at module level (lazy imports inside functions are
-    deliberately excluded: host_client imports httpx only when it builds a real client)."""
+    deliberately excluded: host_client imports httpx only when it builds a real client).
+    ``full`` keeps the whole dotted module name."""
     module = importlib.import_module(f"slimx_agent.{module_name}")
     names: set[str] = set()
-    for node in ast.parse(inspect.getsource(module)).body:
+    for node in _module_level_nodes(ast.parse(inspect.getsource(module)).body):
         if isinstance(node, ast.Import):
-            names |= {alias.name.split(".")[0] for alias in node.names}
+            names |= {alias.name if full else alias.name.split(".")[0] for alias in node.names}
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            names.add(node.module.split(".")[0])
+            names.add(node.module if full else node.module.split(".")[0])
     return names
+
+
+CORE_MODULES = (
+    "actions",
+    "contracts",
+    "mandate",
+    "objective",
+    "http_objective",
+    "tools",
+    "runtime",
+    "store",
+    "policies",
+    "engine",
+    "host_client",
+    "http_store",
+    "http_tools",
+    "delegation",
+)
 
 
 @pytest.mark.parametrize(
@@ -238,7 +268,8 @@ def _module_level_imports(module_name: str) -> set[str]:
         ("reference.run", set()),
         ("reference.state", set()),
         ("reference.store", set()),
-        # The adapter imports its library only when used, so the module itself needs nothing.
+        # The model adapter imports its library only when used, so the module itself needs
+        # nothing; the Claude Code adapter needs its SDK at import (below).
         ("adapters", set()),
         ("adapters.slimx_model", set()),
         ("http_objective", set()),
@@ -253,6 +284,7 @@ def _module_level_imports(module_name: str) -> set[str]:
         ("delegation", set()),
         ("planning", {"pydantic"}),
         ("service", {"fastapi", "pydantic"}),
+        ("adapters.claude_code", {"claude_agent_sdk"}),
     ],
 )
 def test_module_level_imports_stay_within_their_dependency_tier(module_name, third_party):
@@ -388,6 +420,21 @@ def test_the_execution_scan_sees_what_it_must(tmp_path):
         clean = tmp_path / f"clean_{number}.py"
         clean.write_text(source, encoding="utf-8")
         assert _execution_in(clean) == [], source
+
+
+@pytest.mark.parametrize("module_name", CORE_MODULES)
+def test_no_core_module_imports_an_adapter(module_name):
+    """Adapters need their own extras: the core never imports them, at any level."""
+    module = importlib.import_module(f"slimx_agent.{module_name}")
+    for node in ast.walk(ast.parse(inspect.getsource(module))):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith("slimx_agent.adapters"), module_name
+        elif isinstance(node, ast.Import):
+            assert not any(a.name.startswith("slimx_agent.adapters") for a in node.names)
+
+
+def test_the_import_guard_sees_imports_inside_a_top_level_try():
+    assert "claude_agent_sdk" in _module_level_imports("adapters.claude_code", full=True)
 
 
 def test_no_agent_frameworks_anywhere():

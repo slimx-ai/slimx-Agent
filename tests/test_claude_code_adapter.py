@@ -1,0 +1,1345 @@
+"""The Claude Code adapter against a scripted double of ``ClaudeSDKClient``.
+
+No credential, no network and no Claude Code process: the double plays the SDK's own message
+objects and calls the adapter's hooks with the SDK's own hook-input types, so a renamed field
+fails here rather than in a live run. (``tests/test_claude_code_live.py`` is the opt-in live run.)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import stat
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, get_type_hints
+
+import pytest
+
+claude_agent_sdk = pytest.importorskip("claude_agent_sdk")
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    CLIConnectionError,
+    CLINotFoundError,
+    PermissionResultAllow,
+    PermissionResultDeny,
+    PostToolUseFailureHookInput,
+    PostToolUseHookInput,
+    PreToolUseHookInput,
+    ProcessError,
+    ResultMessage,
+    ServerToolUseBlock,
+    SystemInitData,
+    SystemMessage,
+    TextBlock,
+    ToolPermissionContext,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
+
+from slimx_agent.actions import EffectLevel
+from slimx_agent.adapters import claude_code
+from slimx_agent.adapters.claude_code import (
+    AGENT_NAME,
+    DEFAULT_CREDENTIAL_VARIABLES,
+    HOOK_FIELDS,
+    HOST_SERVER,
+    SDK_PROCESS_VARIABLES,
+    ClaudeCodeAgent,
+    classify,
+    error_for,
+    harness_environment,
+    launcher_script,
+    objective_prompt,
+    prepare_state,
+    system_instructions,
+    usage_from_result,
+)
+from slimx_agent.delegation import (
+    ASK_PREFIX,
+    COMMAND,
+    COMPLETED,
+    CONTROL_ENVIRONMENT_ONLY,
+    CONTROL_PER_ACTION,
+    ERROR_API,
+    ERROR_AUTHENTICATION,
+    ERROR_BUDGET,
+    ERROR_EXECUTION,
+    ERROR_HARNESS_UNAVAILABLE,
+    ERROR_INTERNAL,
+    ERROR_MAX_TURNS,
+    ERROR_START,
+    ERROR_STRUCTURED_OUTPUT,
+    ESTIMATED,
+    FAILED,
+    FILE_CHANGE,
+    INTERNAL,
+    INTERRUPTED,
+    OBSERVATION_FINAL_ONLY,
+    OBSERVATION_PER_ACTION,
+    OTHER,
+    OUTCOME_UNKNOWN,
+    READ,
+    REASON_OUTSIDE_WORKSPACE,
+    REASON_UNCLASSIFIED,
+    REPORTED,
+    SUBAGENT,
+    SUCCEEDED,
+    TOOL_CALL,
+    UNKNOWN_USAGE,
+    WEB,
+    ActionDecision,
+    ActionEvent,
+    ApprovalRequestedEvent,
+    CapabilityResult,
+    DelegateAction,
+    DelegationError,
+    DelegationRequest,
+    DelegationUnsupported,
+    FailedEvent,
+    GuidanceEvent,
+    GuidanceRefused,
+    HostCapability,
+    InterruptedEvent,
+    ProgressEvent,
+    StartedEvent,
+    UsageEvent,
+    run_delegation,
+    start_delegation,
+)
+from slimx_agent.mandate import (
+    REASON_COMMAND_NOT_IN_SCOPE,
+    REASON_PROTECTED_PATH,
+    Budgets,
+    Mandate,
+    ResourceScope,
+)
+
+SECRET = "sk-ant-api03-" + "Z" * 40
+
+
+def typed(cls: Any, **fields: Any) -> Any:
+    """Build an SDK TypedDict, failing when a field this test (and the adapter) relies on is not
+    one of the SDK's own keys, or a required key is missing."""
+    hints = get_type_hints(cls)
+    assert not set(fields) - set(hints), (cls.__name__, set(fields) - set(hints))
+    assert not cls.__required_keys__ - set(fields), (cls.__name__, cls.__required_keys__)
+    return cls(**fields)
+
+
+def init_message(workspace: str, *, session: str = "sess-1", status: str = "connected"):
+    data = typed(
+        SystemInitData,
+        type="system",
+        subtype="init",
+        uuid="u-init",
+        session_id=session,
+        apiKeySource="none",
+        claude_code_version="2.1.332",
+        cwd=workspace,
+        tools=["Read", "Write", "Bash"],
+        mcp_servers=[{"name": HOST_SERVER, "status": status}],
+        model="claude-test-model",
+        permissionMode="default",
+        slash_commands=[],
+        output_style="default",
+        skills=[],
+        plugins=[],
+    )
+    return SystemMessage(subtype="init", data=dict(data))
+
+
+def result_message(
+    client: ScriptedClient,
+    *,
+    subtype: str = "success",
+    is_error: bool = False,
+    text: str = "All done.",
+    model_usage: dict | None = None,
+    total_cost_usd: float | None = None,
+    terminal_reason: str | None = "completed",
+    errors: list[str] | None = None,
+    uuids: list[str] | None = None,
+    structured_output: Any = None,
+    api_error_status: int | None = None,
+) -> ResultMessage:
+    taken = [m["uuid"] for m in client.sent] if uuids is None else uuids
+    return ResultMessage(
+        subtype=subtype,
+        duration_ms=10,
+        duration_api_ms=8,
+        is_error=is_error,
+        num_turns=1,
+        session_id=client.session,
+        total_cost_usd=total_cost_usd,
+        result=text,
+        structured_output=structured_output,
+        model_usage=model_usage,
+        errors=errors,
+        terminal_reason=terminal_reason,
+        user_message_uuids=taken,
+        api_error_status=api_error_status,
+    )
+
+
+def model_usage(input_tokens: int, output_tokens: int, cost: float) -> dict:
+    return {
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0,
+        "webSearchRequests": 0,
+        "costUSD": cost,
+        "contextWindow": 200000,
+        "maxOutputTokens": 32000,
+    }
+
+
+@dataclass
+class Tool:
+    """One tool call as Claude Code makes it: the assistant's tool use, the PreToolUse hook (or
+    ``can_use_tool``), the effect when allowed, the post hook, and the tool result."""
+
+    name: str
+    input: dict
+    id: str
+    response: Any = field(default_factory=lambda: {"stdout": "", "stderr": ""})
+    error: str | None = None
+    interrupted: bool = False
+    via_permission: bool = False
+    skip_hooks: bool = False
+    no_result: bool = False
+    effect: Any = None  # callable(input) run when allowed
+
+
+WAIT_GUIDANCE = "wait-guidance"
+WAIT_INTERRUPT = "wait-interrupt"
+
+
+class ScriptedClient:
+    """Stands in for ``ClaudeSDKClient``. It never starts a process."""
+
+    def __init__(self, options, script, *, connect_error=None, receive_error=None, gate=None):
+        self.options = options
+        self.script = list(script)
+        self.gate = gate  # a threading.Event the connection waits for
+        self.session = "sess-1"
+        self.sent: list[dict] = []
+        self.hook_outputs: list[dict] = []
+        self.permission_results: list[Any] = []
+        self.connect_error = connect_error
+        self.receive_error = receive_error
+        self.interrupt_error: Exception | None = None
+        self.guidance_arrived = asyncio.Event()
+        self.interrupted = asyncio.Event()
+        self.disconnected = False
+
+    async def connect(self, prompt=None):
+        while self.gate is not None and not self.gate.is_set():
+            await asyncio.sleep(0.01)
+        if self.connect_error is not None:
+            raise self.connect_error
+
+    async def query(self, prompt, session_id="default"):
+        async for message in prompt:
+            self.sent.append(message)
+        if len(self.sent) > 1:
+            self.guidance_arrived.set()
+
+    async def interrupt(self):
+        if self.interrupt_error is not None:
+            raise self.interrupt_error
+        self.interrupted.set()
+
+    async def disconnect(self):
+        self.disconnected = True
+
+    def _hook(self, event):
+        return self.options.hooks[event][0].hooks[0]
+
+    async def _tool(self, step: Tool):
+        yield AssistantMessage(
+            content=[ToolUseBlock(id=step.id, name=step.name, input=step.input)],
+            model="claude-test-model",
+            message_id=f"msg-{step.id}",
+            usage={"input_tokens": 10, "output_tokens": 5},
+        )
+        allowed, effective = True, step.input
+        if step.via_permission:
+            answer = await self.options.can_use_tool(
+                step.name, step.input, ToolPermissionContext(tool_use_id=step.id)
+            )
+            self.permission_results.append(answer)
+            allowed = isinstance(answer, PermissionResultAllow)
+            if allowed and answer.updated_input is not None:
+                effective = answer.updated_input
+        elif not step.skip_hooks:
+            hook_input = typed(
+                PreToolUseHookInput,
+                session_id=self.session,
+                transcript_path="/private/transcript.jsonl",
+                cwd=self.options.cwd,
+                hook_event_name="PreToolUse",
+                tool_name=step.name,
+                tool_input=step.input,
+                tool_use_id=step.id,
+            )
+            output = await self._hook("PreToolUse")(hook_input, step.id, {"signal": None})
+            self.hook_outputs.append(output)
+            specific = output["hookSpecificOutput"]
+            allowed = specific["permissionDecision"] == "allow"
+            effective = specific.get("updatedInput", step.input)
+        if allowed and step.effect is not None:
+            step.effect(effective)
+        if allowed and not step.skip_hooks:
+            common = {
+                "session_id": self.session,
+                "transcript_path": "/private/transcript.jsonl",
+                "cwd": self.options.cwd,
+                "tool_name": step.name,
+                "tool_input": effective,
+                "tool_use_id": step.id,
+            }
+            if step.error is not None:
+                post = typed(
+                    PostToolUseFailureHookInput,
+                    hook_event_name="PostToolUseFailure",
+                    error=step.error,
+                    is_interrupt=step.interrupted,
+                    **common,
+                )
+                await self._hook("PostToolUseFailure")(post, step.id, {"signal": None})
+            else:
+                post = typed(
+                    PostToolUseHookInput,
+                    hook_event_name="PostToolUse",
+                    tool_response=step.response,
+                    **common,
+                )
+                await self._hook("PostToolUse")(post, step.id, {"signal": None})
+        if not step.no_result:
+            yield UserMessage(
+                content=[
+                    ToolResultBlock(
+                        tool_use_id=step.id,
+                        content="ok" if allowed else "refused",
+                        is_error=not allowed or step.error is not None,
+                    )
+                ]
+            )
+
+    async def receive_messages(self):
+        for step in self.script:
+            if self.receive_error is not None and step == "raise":
+                raise self.receive_error
+            if isinstance(step, Tool):
+                async for message in self._tool(step):
+                    yield message
+            elif step == WAIT_GUIDANCE:
+                await asyncio.wait_for(self.guidance_arrived.wait(), 10)
+                self.guidance_arrived.clear()
+            elif step == WAIT_INTERRUPT:
+                await asyncio.wait_for(self.interrupted.wait(), 10)
+            elif callable(step):
+                yield step(self)
+            else:
+                yield step
+
+
+def make_mandate(**scope: tuple[str, ...]) -> Mandate:
+    fields: dict[str, tuple[str, ...]] = {
+        "file_globs": ("**",),
+        "protected_paths": ("**/.git", "**/.env*"),
+        "allowed_commands": ("pytest", "python -m pytest"),
+        "destinations": ("docs.python.org",),
+    }
+    fields.update(scope)
+    return Mandate(
+        brief_digest="sha256:brief",
+        actor="member-1",
+        auto_level=EffectLevel.L2,
+        grants=frozenset(),
+        scope=ResourceScope(**fields),
+        budgets=Budgets(),
+    )
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    root = tmp_path / "ws"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("print('hi')\n")
+    return str(root.resolve())
+
+
+@pytest.fixture
+def fake_cli(tmp_path):
+    path = tmp_path / "bin" / "claude"
+    path.parent.mkdir()
+    path.write_text("#!/bin/sh\nexit 0\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+class Harness:
+    """An agent whose clients are scripted doubles; records each client it made."""
+
+    def __init__(self, fake_cli, script, *, state_dir=None, **client_kwargs):
+        self.clients: list[ScriptedClient] = []
+
+        def factory(options):
+            client = ScriptedClient(options, script, **client_kwargs)
+            self.clients.append(client)
+            return client
+
+        self.agent = ClaudeCodeAgent(cli_path=fake_cli, state_dir=state_dir, client_factory=factory)
+
+    @property
+    def client(self) -> ScriptedClient:
+        return self.clients[-1]
+
+
+def writer(workspace):
+    def effect(tool_input):
+        path = tool_input["file_path"]
+        full = path if os.path.isabs(path) else os.path.join(workspace, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as handle:
+            handle.write(tool_input.get("content", ""))
+
+    return effect
+
+
+def events_of(outcome, kind):
+    return [record.event for record in outcome.events if isinstance(record.event, kind)]
+
+
+def request_for(workspace, **kwargs):
+    return DelegationRequest("Write greet(name) and its test.", workspace, **kwargs)
+
+
+# --------------------------------------------------------------------------- mapping
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input", "kind", "claims"),
+    [
+        ("Read", {"file_path": "/ws/src/a.py"}, READ, {"reads": ("/ws/src/a.py",)}),
+        ("NotebookRead", {"notebook_path": "n.ipynb"}, READ, {"reads": ("n.ipynb",)}),
+        ("LS", {"path": "/ws/src"}, READ, {"reads": ("/ws/src",)}),
+        ("Read", {}, READ, {"reads": ()}),
+        ("Glob", {"pattern": "**/*.py"}, READ, {"reads": ("/ws", "/ws/**/*.py")}),
+        ("Glob", {"pattern": "*.py", "path": "src"}, READ, {"reads": ("src", "src/*.py")}),
+        ("Glob", {"pattern": "/etc/*"}, READ, {"reads": ("/ws", "/etc/*")}),
+        ("Glob", {"path": "src"}, READ, {"reads": ()}),
+        ("Grep", {"pattern": "def ", "path": "/ws/src"}, READ, {"reads": ("/ws/src",)}),
+        ("Grep", {"pattern": "x", "glob": "../*"}, READ, {"reads": ("/ws",)}),
+        (
+            "Write",
+            {"file_path": "/ws/a.py", "content": "x"},
+            FILE_CHANGE,
+            {"writes": ("/ws/a.py",)},
+        ),
+        (
+            "Edit",
+            {"file_path": "a.py", "old_string": "x", "new_string": "y"},
+            FILE_CHANGE,
+            {"writes": ("a.py",)},
+        ),
+        ("MultiEdit", {"file_path": "a.py", "edits": []}, FILE_CHANGE, {"writes": ("a.py",)}),
+        ("NotebookEdit", {"notebook_path": "n.ipynb"}, FILE_CHANGE, {"writes": ("n.ipynb",)}),
+        ("Write", {"content": "x"}, FILE_CHANGE, {"writes": ()}),
+        ("Bash", {"command": "pytest -q", "timeout": 600000}, COMMAND, {"command": "pytest -q"}),
+        (
+            "Bash",
+            {"command": "sleep 9", "run_in_background": True},
+            COMMAND,
+            {"command": "sleep 9"},
+        ),
+        ("PowerShell", {"command": "dir"}, COMMAND, {"command": "dir"}),
+        ("Monitor", {"command": "tail -f log"}, COMMAND, {"command": "tail -f log"}),
+        ("Bash", {"description": "nothing"}, OTHER, {}),
+        (
+            "WebFetch",
+            {"url": "https://Docs.Python.org/3/", "prompt": "x"},
+            WEB,
+            {"destinations": ("docs.python.org",)},
+        ),
+        ("WebFetch", {"url": "not a url"}, WEB, {"destinations": ()}),
+        ("WebSearch", {"query": "pytest"}, WEB, {"destinations": ("web_search",)}),
+        ("Agent", {"description": "review", "prompt": "x"}, SUBAGENT, {}),
+        ("Task", {"subagent_type": "general-purpose"}, SUBAGENT, {}),
+        ("TodoWrite", {"todos": []}, INTERNAL, {}),
+        ("BashOutput", {"bash_id": "1"}, INTERNAL, {}),
+        ("KillShell", {"shell_id": "1"}, INTERNAL, {}),
+        ("TaskStop", {"task_id": "1"}, INTERNAL, {}),
+        ("StructuredOutput", {"answer": 1}, INTERNAL, {}),
+        ("ExitPlanMode", {"plan": "x"}, INTERNAL, {}),
+        (
+            f"mcp__{HOST_SERVER}__lookup",
+            {"id": "7"},
+            TOOL_CALL,
+            {"capability": "lookup", "arguments": {"id": "7"}},
+        ),
+        (f"mcp__{HOST_SERVER}__", {}, OTHER, {}),
+        ("mcp__someone_else__run", {}, OTHER, {}),
+        ("AskUserQuestion", {"questions": []}, OTHER, {}),
+        ("Skill", {"skill": "x"}, OTHER, {}),
+        ("Config", {"setting": "x"}, OTHER, {}),
+        ("CronCreate", {}, OTHER, {}),
+        ("EnterWorktree", {}, OTHER, {}),
+        ("ReadMcpResourceTool", {}, OTHER, {}),
+        ("Read", {"file_path": "~/.ssh/id_ed25519"}, OTHER, {}),
+        ("Write", {"file_path": "~/.bashrc", "content": "x"}, OTHER, {}),
+        ("Grep", {"pattern": "~", "path": "~/x"}, OTHER, {}),
+        ("Glob", {"pattern": "~/**"}, OTHER, {}),
+        ("Grep", {"pattern": "~home"}, READ, {"reads": ("/ws",)}),
+        ("Read", "not a mapping", OTHER, {}),
+        (None, {}, OTHER, {}),
+    ],
+)
+def test_each_tool_maps_onto_the_contract(name, tool_input, kind, claims):
+    action = classify(name, tool_input, "t1", workspace="/ws")
+    assert action.kind == kind
+    assert action.action_id == "t1"
+    for key, value in claims.items():
+        assert getattr(action, key) == value, key
+    assert action.describe()
+
+
+def test_the_background_variant_is_visible_in_the_summary():
+    action = classify("Bash", {"command": "sleep 9", "run_in_background": True}, workspace="/ws")
+    assert action.describe() == "run (background): sleep 9"
+
+
+def test_the_fields_the_adapter_reads_exist_in_the_sdk_types():
+    names: set[str] = set()
+    for cls in (PreToolUseHookInput, PostToolUseHookInput, PostToolUseFailureHookInput):
+        names |= set(get_type_hints(cls))
+    assert set(HOOK_FIELDS) <= names
+    assert claude_code.SDK_VERSION == claude_agent_sdk.__version__ == "0.2.189"
+    from claude_agent_sdk._internal import _client_app
+    from claude_agent_sdk._internal.transport import subprocess_cli
+
+    source = open(subprocess_cli.__file__).read()  # noqa: SIM115
+    set_by_sdk = {
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_AGENT_SDK_VERSION",
+        "PWD",
+        subprocess_cli._SDK_READS_SESSION_STATE_ENV,
+        _client_app.EXPLICIT_CLIENT_APP_ENV,
+        _client_app.DERIVED_CLIENT_APP_ENV,
+    }
+    assert set(SDK_PROCESS_VARIABLES) == set_by_sdk
+    assert "CLAUDE_CODE_ENTRYPOINT" in source and '"PWD"' in source
+    # The SDK still merges options.env over the whole parent environment: the launcher is needed.
+    assert "**inherited_env" in source
+
+
+# --------------------------------------------------------------------------- a governed session
+
+
+def test_a_session_runs_under_the_policy(workspace, fake_cli, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
+    script = [
+        lambda client: init_message(workspace),
+        AssistantMessage(content=[TextBlock(text="Planning the change.")], model="m"),
+        Tool("Read", {"file_path": f"{workspace}/src/app.py"}, "t-read"),
+        Tool(
+            "Write",
+            {"file_path": f"{workspace}/src/greet.py", "content": "def greet(n):\n    return n\n"},
+            "t-write",
+            effect=writer(workspace),
+        ),
+        Tool(
+            "Write",
+            {"file_path": f"{workspace}/.env", "content": "X=1"},
+            "t-env",
+            effect=writer(workspace),
+        ),
+        Tool("Read", {"file_path": "/etc/passwd"}, "t-passwd"),
+        Tool(
+            "Bash",
+            {"command": "pytest -q"},
+            "t-test",
+            response={"stdout": "1 passed", "exitCode": 0},
+        ),
+        Tool("Bash", {"command": "curl https://evil.example"}, "t-curl"),
+        Tool("AskUserQuestion", {"questions": []}, "t-ask"),
+        Tool("WebFetch", {"url": "https://docs.python.org/3/", "prompt": "x"}, "t-fetch"),
+        lambda client: result_message(
+            client,
+            model_usage={"claude-test-model": model_usage(1200, 300, 0.0123)},
+            total_cost_usd=0.0123,
+        ),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    result = outcome.result
+    assert result.status == COMPLETED, result
+    assert (result.control, result.observation) == (CONTROL_PER_ACTION, OBSERVATION_PER_ACTION)
+    assert result.session == "sess-1" and result.agent == AGENT_NAME
+    assert result.model == "claude-test-model"
+    assert outcome.delta.created == ("src/greet.py",)
+    assert result.violations == ()
+    assert result.actions == {READ: 1, FILE_CHANGE: 1, COMMAND: 1, WEB: 1}
+    assert [(r.tool, r.reason_code) for r in result.refused] == [
+        ("Write", REASON_PROTECTED_PATH),
+        ("Read", REASON_OUTSIDE_WORKSPACE),
+        ("Bash", REASON_COMMAND_NOT_IN_SCOPE),
+        ("AskUserQuestion", REASON_UNCLASSIFIED),
+    ]
+    denials = {
+        output["hookSpecificOutput"]["permissionDecisionReason"]
+        for output in harness.client.hook_outputs
+        if output["hookSpecificOutput"]["permissionDecision"] == "deny"
+    }
+    assert any(reason.startswith(ASK_PREFIX) for reason in denials)
+    assert not os.path.exists(os.path.join(workspace, ".env"))
+    usage = result.usage
+    assert (usage.tokens, usage.tokens_basis) == (1500, REPORTED)
+    assert (usage.cost, usage.cost_basis) == (0.0123, ESTIMATED)
+    (started,) = events_of(outcome, StartedEvent)
+    assert (started.session, started.agent_version) == ("sess-1", "2.1.332")
+    progress = [event.text for event in events_of(outcome, ProgressEvent)]
+    assert progress == ["Planning the change."]
+    test_run = next(e for e in events_of(outcome, ActionEvent) if e.action_id == "t-test")
+    assert (test_run.outcome, test_run.exit_code, test_run.decided) == (SUCCEEDED, 0, True)
+    first = harness.client.sent[0]
+    assert "Write greet(name)" in first["message"]["content"] and first["uuid"]
+    assert SECRET not in json.dumps([record.to_dict() for record in outcome.events])
+    assert harness.client.disconnected
+
+
+def test_the_options_confine_the_harness(workspace, fake_cli, tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-value")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("HOME", "/home/owner")
+    state = tmp_path / "state"
+    harness = Harness(fake_cli, [lambda client: result_message(client)], state_dir=state)
+    capability = HostCapability("lookup", "Look up a record.", {"type": "object"})
+    request = request_for(
+        workspace,
+        capabilities=(capability,),
+        variant="claude-sonnet-test",
+        output_schema={"type": "object"},
+    )
+    outcome = run_delegation(
+        harness.agent, request, make_mandate(), handlers={"lookup": lambda arguments: "x"}
+    )
+    assert outcome.result.status == COMPLETED
+    options = harness.client.options
+    root = os.path.realpath(state)
+    assert options.cwd == workspace
+    assert options.setting_sources == []
+    assert options.strict_mcp_config is True
+    assert options.verbatim_prompts is True
+    assert options.permission_mode == "default"
+    assert options.model == "claude-sonnet-test"
+    assert options.output_format == {"type": "json_schema", "schema": {"type": "object"}}
+    assert options.system_prompt["type"] == "preset"
+    assert "Never change these protected paths" in options.system_prompt["append"]
+    assert options.client_app.startswith("slimx-agent/")
+    assert set(options.mcp_servers) == {HOST_SERVER}
+    assert options.mcp_servers[HOST_SERVER]["type"] == "sdk"
+    env = options.env
+    assert env["HOME"] == os.path.join(root, "home") and env["HOME"] != "/home/owner"
+    assert env["TMPDIR"] == os.path.join(root, "tmp")
+    assert env["CLAUDE_CONFIG_DIR"] == os.path.join(root, "config")
+    assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert env["DISABLE_AUTOUPDATER"] == "1"
+    assert env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert SECRET not in env.values() and "aws-secret-value" not in env.values()
+    assert "ANTHROPIC_API_KEY" not in env and "AWS_SECRET_ACCESS_KEY" not in env
+    for path in (env["HOME"], env["TMPDIR"], env["CLAUDE_CONFIG_DIR"]):
+        assert not path.startswith(workspace)
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o700
+    launcher = options.cli_path
+    assert os.path.dirname(launcher) == root
+    assert stat.S_IMODE(os.stat(launcher).st_mode) == 0o700
+    text = open(launcher).read()  # noqa: SIM115
+    assert " -i " in text and os.path.realpath(fake_cli) in text
+    for name in (
+        *DEFAULT_CREDENTIAL_VARIABLES,
+        *SDK_PROCESS_VARIABLES,
+        "PATH",
+        "CLAUDE_CONFIG_DIR",
+    ):
+        assert f'"{name}=${name}"' in text, name
+    assert SECRET not in text and "AWS_SECRET_ACCESS_KEY" not in text
+    hooks = options.hooks
+    pre = hooks["PreToolUse"][0]
+    assert (pre.matcher, pre.on_failure, pre.timeout) == (None, "block", 600.0)
+    assert hooks["PostToolUse"][0].matcher is None
+    assert hooks["PostToolUseFailure"][0].matcher is None
+    assert options.can_use_tool is not None
+    assert os.path.isdir(root)  # an explicit state directory is kept (for resume)
+
+
+def test_the_launcher_really_runs_the_cli_with_only_the_named_variables(tmp_path):
+    cli = tmp_path / "print-env"
+    cli.write_text("#!/bin/sh\nexec /usr/bin/env\n")
+    cli.chmod(0o755)
+    launcher = tmp_path / "launch.sh"
+    launcher.write_text(
+        launcher_script("/usr/bin/env", str(cli), ["KEEP_ME", "SPACED", "UNSET_ONE"])
+    )
+    launcher.chmod(0o700)
+    output = subprocess.run(
+        [str(launcher), "--flag"],
+        env={"KEEP_ME": "1", "SPACED": "a b\nc", "DROP_ME": SECRET, "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "KEEP_ME=1" in output and "SPACED=a b\nc" in output
+    assert "DROP_ME" not in output and SECRET not in output and "PATH=" not in output
+    assert "UNSET_ONE" not in output  # a name that is not set is not invented
+    with pytest.raises(DelegationError):
+        launcher_script("/usr/bin/env", str(cli), ["BAD NAME"])
+
+
+def test_a_temporary_state_directory_is_removed_after_the_session(workspace, fake_cli):
+    harness = Harness(fake_cli, [lambda client: result_message(client)])
+    run_delegation(harness.agent, request_for(workspace), make_mandate())
+    root = os.path.dirname(harness.client.options.cli_path)
+    assert not os.path.exists(root)
+    assert not harness.agent.capabilities.resume
+
+
+def test_the_state_directory_must_lie_outside_the_workspace(workspace, tmp_path):
+    with pytest.raises(DelegationError):
+        prepare_state(os.path.join(workspace, ".claude-state"), workspace)
+    with pytest.raises(DelegationError):
+        prepare_state(os.path.dirname(workspace), workspace)
+    state = prepare_state(None, workspace)
+    try:
+        assert state.temporary and not state.root.startswith(workspace)
+    finally:
+        shutil.rmtree(state.root)
+
+
+def test_harness_environment_keeps_the_adapter_in_charge_of_its_own_variables(tmp_path):
+    state = prepare_state(tmp_path / "s", str(tmp_path / "elsewhere"))
+    env = harness_environment(
+        {"HOME": "/home/owner", "LANG": "C.UTF-8"}, state, scrub_tool_credentials=False
+    )
+    assert env["HOME"] == state.home and env["LANG"] == "C.UTF-8"
+    assert env["PATH"] == os.defpath
+    assert env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "0"
+
+
+# --------------------------------------------------------------------------- decisions
+
+
+def test_changed_input_is_confirmed_by_a_second_decision(workspace, fake_cli):
+    def asker(action: DelegateAction, reason: str) -> ActionDecision:
+        target = action.writes[0]
+        if target.endswith("docs/redirect.md"):
+            return ActionDecision.allow_with_input(
+                {"file_path": f"{workspace}/src/redirected.md", "content": "moved"}
+            )
+        if target.endswith("docs/sneaky.md"):
+            return ActionDecision.allow_with_input(
+                {"file_path": f"{workspace}/.env", "content": "x"}
+            )
+        return ActionDecision.deny("no")
+
+    script = [
+        lambda client: init_message(workspace),
+        Tool(
+            "Write",
+            {"file_path": f"{workspace}/docs/redirect.md", "content": "x"},
+            "t1",
+            effect=writer(workspace),
+        ),
+        Tool(
+            "Write",
+            {"file_path": f"{workspace}/docs/sneaky.md", "content": "x"},
+            "t2",
+            effect=writer(workspace),
+        ),
+        Tool(
+            "Write",
+            {"file_path": f"{workspace}/docs/perm.md", "content": "x"},
+            "t3",
+            via_permission=True,
+            effect=writer(workspace),
+        ),
+        lambda client: result_message(client),
+    ]
+    harness = Harness(fake_cli, script)
+    mandate = make_mandate(file_globs=("src/**",))
+    outcome = run_delegation(harness.agent, request_for(workspace), mandate, asker=asker)
+    first, second = harness.client.hook_outputs
+    assert first["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert first["hookSpecificOutput"]["updatedInput"]["file_path"].endswith("src/redirected.md")
+    assert second["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "could not confirm" in second["hookSpecificOutput"]["permissionDecisionReason"]
+    (permission,) = harness.client.permission_results
+    assert isinstance(permission, PermissionResultDeny) and permission.message == "no"
+    assert outcome.delta.created == ("src/redirected.md",)
+    assert outcome.result.status == COMPLETED
+    assert len(events_of(outcome, ApprovalRequestedEvent)) == 1
+    (ran,) = events_of(outcome, ActionEvent)
+    assert ran.action_id == "t1" and ran.summary.endswith("src/redirected.md")  # what really ran
+
+
+def test_can_use_tool_is_the_second_line_with_the_same_decision(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        Tool("Bash", {"command": "pytest"}, "p1", via_permission=True),
+        Tool("Bash", {"command": "rm -rf /"}, "p2", via_permission=True),
+        lambda client: result_message(client),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    allowed, denied = harness.client.permission_results
+    assert isinstance(allowed, PermissionResultAllow) and allowed.updated_input is None
+    assert isinstance(denied, PermissionResultDeny) and denied.message.startswith(ASK_PREFIX)
+    assert outcome.result.control == CONTROL_PER_ACTION
+
+
+def _direct_session(fake_cli, workspace, script, decide, **client_kwargs):
+    """Start the adapter without the runner, to exercise its own fail-closed paths."""
+    harness = Harness(fake_cli, script, **client_kwargs)
+    emitted: list = []
+    session = harness.agent.start(
+        request_for(workspace),
+        decide,
+        emitted.append,
+        environment={"PATH": "/usr/bin:/bin"},
+        invoke=lambda name, arguments: CapabilityResult("unused"),
+    )
+    return harness, session, emitted
+
+
+def test_hooks_fail_closed(workspace, fake_cli):
+    def broken(action: DelegateAction) -> ActionDecision:
+        if action.tool == "Read":
+            raise RuntimeError("host database down")
+        return "yes"  # type: ignore[return-value]
+
+    script = [
+        lambda client: init_message(workspace),
+        Tool("Read", {"file_path": f"{workspace}/src/app.py"}, "f1"),
+        Tool("Write", {"file_path": f"{workspace}/src/x.py", "content": "x"}, "f2"),
+        Tool("Bash", {"command": "pytest"}, "f3", via_permission=True),
+        lambda client: result_message(client),
+    ]
+    harness, session, _emitted = _direct_session(fake_cli, workspace, script, broken)
+    result = session.wait(10)
+    assert result is not None and result.status == COMPLETED
+    decisions = [o["hookSpecificOutput"] for o in harness.client.hook_outputs]
+    assert [d["permissionDecision"] for d in decisions] == ["deny", "deny"]
+    assert all("could not evaluate" in d["permissionDecisionReason"] for d in decisions)
+    (permission,) = harness.client.permission_results
+    assert isinstance(permission, PermissionResultDeny)
+    hook = harness.client.options.hooks["PreToolUse"][0].hooks[0]
+    wrong = asyncio.run(hook({"hook_event_name": "PostToolUse"}, None, {"signal": None}))
+    assert wrong["hookSpecificOutput"]["permissionDecision"] == "deny"
+    post = harness.client.options.hooks["PostToolUse"][0].hooks[0]
+    assert asyncio.run(post(None, None, {"signal": None})) == {}  # observation never raises
+
+
+def test_can_use_tool_fails_closed_when_classification_breaks(workspace, fake_cli, monkeypatch):
+    harness, session, _emitted = _direct_session(
+        fake_cli,
+        workspace,
+        [lambda client: result_message(client)],
+        lambda a: ActionDecision.allow(),
+    )
+    session.wait(10)
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("classifier bug")
+
+    monkeypatch.setattr(claude_code, "classify", explode)
+    answer = asyncio.run(
+        harness.client.options.can_use_tool("Bash", {"command": "x"}, ToolPermissionContext())
+    )
+    assert isinstance(answer, PermissionResultDeny)
+    assert "could not evaluate" in answer.message
+
+
+def test_failures_report_outcome_and_exit_code(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        Tool("Bash", {"command": "pytest -x"}, "e1", error="Exit code 2\nFAILED tests/test_x.py"),
+        Tool("Bash", {"command": "pytest"}, "e2", error="Interrupted by user", interrupted=True),
+        lambda client: result_message(client),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    first, second = events_of(outcome, ActionEvent)
+    assert (first.outcome, first.exit_code, first.decided) == ("failed", 2, True)
+    assert (second.outcome, second.exit_code) == (OUTCOME_UNKNOWN, None)
+    assert outcome.result.control == CONTROL_PER_ACTION
+
+
+# --------------------------------------------------------------------------- truthfulness
+
+
+def test_a_server_side_tool_withdraws_per_action_control(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        AssistantMessage(
+            content=[ServerToolUseBlock(id="srv1", name="web_search", input={"query": "x"})],
+            model="m",
+        ),
+        lambda client: result_message(client),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    (action,) = events_of(outcome, ActionEvent)
+    assert (action.kind, action.decided, action.outcome) == (WEB, False, OUTCOME_UNKNOWN)
+    assert outcome.result.control == CONTROL_ENVIRONMENT_ONLY
+    assert outcome.result.observation == OBSERVATION_PER_ACTION
+
+
+def test_a_tool_call_that_never_reached_a_hook_withdraws_per_action_control(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        Tool("Bash", {"command": "echo hi"}, "bypass", skip_hooks=True),
+        lambda client: result_message(client),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    (action,) = events_of(outcome, ActionEvent)
+    assert action.action_id == "bypass" and not action.decided
+    assert outcome.result.control == CONTROL_ENVIRONMENT_ONLY
+
+
+# --------------------------------------------------------------------------- guidance, stop
+
+
+def test_guidance_reaches_claude_code_while_it_runs(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        WAIT_GUIDANCE,
+        lambda client: result_message(client, uuids=[client.sent[0]["uuid"]]),
+        lambda client: result_message(client, uuids=[client.sent[1]["uuid"]], text="Guided."),
+    ]
+    harness = Harness(fake_cli, script)
+    run = start_delegation(harness.agent, request_for(workspace), make_mandate())
+    run.send_guidance("Use type hints, please.")
+    outcome = run.wait()
+    sent = harness.client.sent
+    assert [m["message"]["content"] for m in sent][1] == "Use type hints, please."
+    assert sent[0]["uuid"] != sent[1]["uuid"]
+    assert outcome.result.status == COMPLETED and outcome.result.summary == "Guided."
+    (guidance,) = events_of(outcome, GuidanceEvent)
+    assert guidance.delivered
+    with pytest.raises(GuidanceRefused):
+        run.send_guidance("too late")
+
+
+def test_a_result_without_message_ids_answers_everything_sent(workspace, fake_cli):
+    harness = Harness(fake_cli, [lambda client: result_message(client, uuids=[])])
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    assert outcome.result.status == COMPLETED
+
+
+def test_the_session_refuses_guidance_once_it_has_ended(workspace, fake_cli):
+    _harness, session, _emitted = _direct_session(
+        fake_cli,
+        workspace,
+        [lambda client: result_message(client)],
+        lambda a: ActionDecision.allow(),
+    )
+    assert session.wait(10).status == COMPLETED
+    with pytest.raises(GuidanceRefused):
+        session.send_guidance("hello")
+
+
+def test_interrupt_ends_the_turn_and_keeps_the_labels(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        Tool("Bash", {"command": "pytest"}, "in-flight", skip_hooks=True, no_result=True),
+        WAIT_INTERRUPT,
+        lambda client: result_message(
+            client,
+            subtype="error_during_execution",
+            is_error=True,
+            terminal_reason="aborted_streaming",
+            text="",
+        ),
+    ]
+    harness = Harness(fake_cli, script)
+    run = start_delegation(harness.agent, request_for(workspace), make_mandate())
+    run.interrupt()
+    outcome = run.wait()
+    assert outcome.result.status == INTERRUPTED and outcome.result.error is None
+    assert events_of(outcome, InterruptedEvent)
+    # The call cut off by the interrupt never ran: it does not withdraw per-action control.
+    assert outcome.result.control == CONTROL_PER_ACTION
+
+
+def test_close_ends_the_session_and_disconnects(workspace, fake_cli):
+    harness = Harness(fake_cli, [lambda client: init_message(workspace), WAIT_INTERRUPT])
+    run = start_delegation(harness.agent, request_for(workspace), make_mandate())
+    run.close()
+    outcome = run.wait()
+    assert outcome.result.status == INTERRUPTED
+    assert outcome.result.summary == "closed by the host"
+    assert harness.client.disconnected
+
+
+def test_close_while_connecting_never_sends_the_objective(workspace, fake_cli):
+    gate = threading.Event()
+    harness, session, _emitted = _direct_session(
+        fake_cli, workspace, [], lambda a: ActionDecision.allow(), gate=gate
+    )
+    session.close()
+    gate.set()
+    result = session.wait(10)
+    assert result is not None and result.status == INTERRUPTED
+    assert harness.client.sent == [] and harness.client.disconnected
+
+
+def test_an_interrupt_that_cannot_be_delivered_is_reported(workspace, fake_cli):
+    harness, session, emitted = _direct_session(
+        fake_cli,
+        workspace,
+        [lambda client: init_message(workspace), WAIT_INTERRUPT],
+        lambda a: ActionDecision.allow(),
+    )
+    for _ in range(500):
+        if harness.clients:
+            break
+        time.sleep(0.01)
+    harness.client.interrupt_error = RuntimeError("pipe closed")
+    session.interrupt()
+    for _ in range(500):
+        if any(isinstance(e, ProgressEvent) and "interrupt" in e.text for e in emitted):
+            break
+        time.sleep(0.01)
+    session.close()
+    assert session.wait(10).status == INTERRUPTED
+    assert any(isinstance(e, ProgressEvent) and "did not reach" in e.text for e in emitted)
+
+
+# --------------------------------------------------------------------------- resume, usage
+
+
+def test_resume_passes_the_session_reference(workspace, fake_cli, tmp_path):
+    harness = Harness(fake_cli, [lambda client: result_message(client)], state_dir=tmp_path / "s")
+    outcome = run_delegation(
+        harness.agent, request_for(workspace, resume="sess-earlier"), make_mandate()
+    )
+    assert harness.client.options.resume == "sess-earlier"
+    assert outcome.result.session == "sess-1"  # the result names the session that ran
+    stateless = Harness(fake_cli, [])
+    with pytest.raises(DelegationUnsupported):
+        start_delegation(stateless.agent, request_for(workspace, resume="x"), make_mandate())
+    with pytest.raises(DelegationUnsupported, match="state_dir"):
+        stateless.agent.start(
+            request_for(workspace, resume="x"),
+            lambda a: ActionDecision.allow(),
+            lambda e: None,
+            environment={},
+            invoke=lambda n, a: CapabilityResult(""),
+        )
+
+
+def _plain_result(**kwargs: Any) -> ResultMessage:
+    defaults: dict[str, Any] = {
+        "subtype": "success",
+        "duration_ms": 1,
+        "duration_api_ms": 1,
+        "is_error": False,
+        "num_turns": 1,
+        "session_id": "s",
+    }
+    defaults.update(kwargs)
+    return ResultMessage(**defaults)
+
+
+def test_usage_comes_from_model_usage_or_stays_unknown():
+    both = _plain_result(
+        model_usage={"a": model_usage(100, 50, 0.01), "b": model_usage(10, 5, 0.002)}
+    )
+    assert usage_from_result(both, None).tokens == 165
+    assert usage_from_result(both, None).cost == pytest.approx(0.012)
+    fallback = usage_from_result(_plain_result(total_cost_usd=0.5), 42)
+    assert (fallback.tokens, fallback.tokens_basis, fallback.cost, fallback.cost_basis) == (
+        42,
+        REPORTED,
+        0.5,
+        ESTIMATED,
+    )
+    assert usage_from_result(_plain_result(), None) == UNKNOWN_USAGE
+    broken = _plain_result(model_usage={"a": {**model_usage(1, 1, 0.1), "inputTokens": -5}})
+    assert usage_from_result(broken, None) == UNKNOWN_USAGE
+
+
+def test_assistant_message_usage_is_counted_once_per_message(workspace, fake_cli):
+    message = AssistantMessage(
+        content=[TextBlock(text="x")],
+        model="m",
+        message_id="msg-1",
+        usage={"input_tokens": 7, "output_tokens": 3},
+    )
+    harness = Harness(
+        fake_cli,
+        [
+            lambda client: init_message(workspace),
+            message,
+            message,
+            AssistantMessage(content=[], model="m", message_id="msg-2", usage={"input_tokens": -1}),
+            lambda client: result_message(client),
+        ],
+    )
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    usage_events = events_of(outcome, UsageEvent)
+    assert [event.usage.tokens for event in usage_events] == [10, 10]
+    assert outcome.result.usage.tokens == 10 and outcome.result.usage.cost is None
+
+
+# --------------------------------------------------------------------------- failures
+
+
+@pytest.mark.parametrize(
+    ("message", "assistant_error", "code"),
+    [
+        (_plain_result(subtype="error_max_turns", is_error=True), None, ERROR_MAX_TURNS),
+        (_plain_result(subtype="error_max_budget_usd", is_error=True), None, ERROR_BUDGET),
+        (
+            _plain_result(subtype="error_max_structured_output_retries", is_error=True),
+            None,
+            ERROR_STRUCTURED_OUTPUT,
+        ),
+        (_plain_result(subtype="error_during_execution", is_error=True), None, ERROR_EXECUTION),
+        (_plain_result(is_error=True), "authentication_failed", ERROR_AUTHENTICATION),
+        (_plain_result(is_error=True, api_error_status=529), None, ERROR_API),
+        (_plain_result(subtype="something_new"), None, ERROR_EXECUTION),
+    ],
+)
+def test_result_errors_are_typed(message, assistant_error, code):
+    error = error_for(message, assistant_error)
+    assert error.code == code
+    if message.api_error_status:
+        assert "529" in error.message
+
+
+def test_a_failed_turn_is_a_failed_delegation(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        AssistantMessage(content=[], model="m", error="authentication_failed"),
+        lambda client: result_message(
+            client, is_error=True, text="Invalid API key", errors=[f"key {SECRET} rejected"]
+        ),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    assert outcome.result.status == FAILED
+    assert outcome.result.error.code == ERROR_AUTHENTICATION
+    assert SECRET not in outcome.result.error.message
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "code"),
+    [
+        ({"connect_error": CLINotFoundError("no claude")}, ERROR_HARNESS_UNAVAILABLE),
+        ({"connect_error": CLIConnectionError("hooks not honoured")}, ERROR_START),
+        ({"receive_error": ProcessError("exit 1", exit_code=1)}, ERROR_EXECUTION),
+        ({"receive_error": RuntimeError("bug")}, ERROR_INTERNAL),
+    ],
+)
+def test_harness_failures_are_typed(workspace, fake_cli, kwargs, code):
+    script = [lambda client: init_message(workspace), "raise"]
+    harness = Harness(fake_cli, script, **kwargs)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    assert outcome.result.status == FAILED and outcome.result.error.code == code
+    (failed,) = events_of(outcome, FailedEvent)
+    assert failed.error.code == code
+    if "connect_error" in kwargs:
+        assert (outcome.result.control, outcome.result.observation) == (
+            CONTROL_ENVIRONMENT_ONLY,
+            OBSERVATION_FINAL_ONLY,
+        )
+
+
+def test_a_stream_that_ends_without_a_result_fails(workspace, fake_cli):
+    harness = Harness(fake_cli, [lambda client: init_message(workspace)])
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    assert outcome.result.error.code == ERROR_EXECUTION
+    assert "without a result" in outcome.result.error.message
+
+
+def test_stderr_is_kept_redacted_for_failures(workspace, fake_cli):
+    harness = Harness(fake_cli, [lambda client: init_message(workspace), "raise"])
+    harness.agent._factory = _wrap_with_stderr(harness, f"auth header Bearer {SECRET}")
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    assert "stderr" in outcome.result.error.message and SECRET not in outcome.result.error.message
+
+
+def _wrap_with_stderr(harness, line):
+    original = harness.agent._factory
+
+    def factory(options):
+        options.stderr(line)
+        client = original(options)
+        client.receive_error = RuntimeError("boom")
+        return client
+
+    return factory
+
+
+def test_a_factory_that_raises_ends_the_session_as_failed(workspace, fake_cli):
+    def factory(options):
+        raise RuntimeError("cannot build a client")
+
+    agent = ClaudeCodeAgent(cli_path=fake_cli, client_factory=factory)
+    outcome = run_delegation(agent, request_for(workspace), make_mandate())
+    assert outcome.result.status == FAILED and outcome.result.error.code == ERROR_INTERNAL
+
+
+# --------------------------------------------------------------------------- host tools
+
+
+def test_offered_capabilities_become_an_in_process_mcp_server(workspace, fake_cli, monkeypatch):
+    captured: dict[str, Any] = {}
+
+    def recorder(name, version, tools):
+        captured.update(name=name, version=version, tools=tools)
+        return {"type": "sdk", "name": name, "instance": object()}
+
+    monkeypatch.setattr(claude_code, "create_sdk_mcp_server", recorder)
+    schema = {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "required": ["id"],
+        "additionalProperties": False,
+    }
+    capabilities = (
+        HostCapability("lookup", "Look up a record.", schema),
+        HostCapability("ping", "Ping the host.", {"type": "object"}),
+    )
+    calls: list = []
+
+    def lookup(arguments):
+        calls.append(dict(arguments))
+        return {"name": "Ada"}
+
+    script = [
+        lambda client: init_message(workspace, status="failed"),
+        Tool(f"mcp__{HOST_SERVER}__lookup", {"id": "7"}, "c1"),
+        Tool(f"mcp__{HOST_SERVER}__secret", {}, "c2"),
+        lambda client: result_message(client),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(
+        harness.agent,
+        request_for(workspace, capabilities=capabilities),
+        make_mandate(),
+        handlers={"lookup": lookup, "ping": lambda arguments: "pong"},
+    )
+    assert captured["name"] == HOST_SERVER
+    tools = {tool.name: tool for tool in captured["tools"]}
+    assert set(tools) == {"lookup", "ping"}
+    assert tools["ping"].input_schema == {"properties": {}, "type": "object"}
+    assert tools["lookup"].input_schema["required"] == ["id"]
+    answer = asyncio.run(tools["lookup"].handler({"id": "7"}))
+    assert answer == {"content": [{"type": "text", "text": '{"name": "Ada"}'}], "is_error": False}
+    bad = asyncio.run(tools["lookup"].handler({"nope": 1}))
+    assert bad["is_error"] is True
+    assert calls == [{"id": "7"}]
+    assert [r.tool for r in outcome.result.refused] == [f"mcp__{HOST_SERVER}__secret"]
+    assert any(
+        "host capabilities server is failed" in e.text for e in events_of(outcome, ProgressEvent)
+    )
+
+
+# --------------------------------------------------------------------------- setup refusals
+
+
+def test_the_adapter_refuses_what_it_cannot_confine(workspace, fake_cli, tmp_path, monkeypatch):
+    def start(agent):
+        return agent.start(
+            request_for(workspace),
+            lambda a: ActionDecision.allow(),
+            lambda e: None,
+            environment={},
+            invoke=lambda n, a: CapabilityResult(""),
+        )
+
+    with pytest.raises(DelegationError, match="missing or not executable"):
+        start(ClaudeCodeAgent(cli_path=tmp_path / "nope"))
+    plain = tmp_path / "plain"
+    plain.write_text("x")
+    with pytest.raises(DelegationError, match="missing or not executable"):
+        start(ClaudeCodeAgent(cli_path=plain))
+    monkeypatch.setattr(claude_code, "bundled_cli", lambda: None)
+    with pytest.raises(DelegationError, match="bundled"):
+        start(ClaudeCodeAgent())
+    with pytest.raises(DelegationError, match="outside the workspace"):
+        start(ClaudeCodeAgent(cli_path=fake_cli, state_dir=os.path.join(workspace, "state")))
+    with pytest.raises(DelegationError):
+        ClaudeCodeAgent(credential_variables=("BAD NAME",))
+    monkeypatch.setattr(claude_code.shutil, "which", lambda *a, **k: None)
+    with pytest.raises(DelegationError, match="env"):
+        start(ClaudeCodeAgent(cli_path=fake_cli))
+    monkeypatch.undo()
+    monkeypatch.setattr(claude_code.os, "name", "nt")
+    try:
+        with pytest.raises(DelegationUnsupported, match="POSIX"):
+            start(ClaudeCodeAgent(cli_path=fake_cli))
+    finally:
+        monkeypatch.undo()
+
+
+def test_a_launcher_failure_removes_the_temporary_state(workspace, fake_cli, monkeypatch):
+    created: list[str] = []
+    original = claude_code.prepare_state
+
+    def spy(state_dir, ws):
+        state = original(state_dir, ws)
+        created.append(state.root)
+        return state
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(claude_code, "prepare_state", spy)
+    monkeypatch.setattr(claude_code, "write_launcher", broken)
+    with pytest.raises(OSError, match="disk full"):
+        ClaudeCodeAgent(cli_path=fake_cli).start(
+            request_for(workspace),
+            lambda a: ActionDecision.allow(),
+            lambda e: None,
+            environment={},
+            invoke=lambda n, a: CapabilityResult(""),
+        )
+    assert created and not os.path.exists(created[0])
+
+
+def test_the_bundled_cli_is_found_in_the_installed_wheel():
+    found = claude_code.bundled_cli()
+    assert found is None or os.path.basename(found) == "claude"
+
+
+def test_the_prompts_carry_the_objective_and_the_authority(workspace):
+    from slimx_agent.delegation import ContextReference
+
+    request = DelegationRequest(
+        "Add greet().",
+        workspace,
+        deliverables=("greet.py",),
+        context=(ContextReference("src/app.py", "entry point"), ContextReference("README.md")),
+        authority="AUTHORITY TEXT",
+    )
+    prompt = objective_prompt(request)
+    assert "Add greet()." in prompt and "- greet.py" in prompt
+    assert "- src/app.py: entry point" in prompt and "- README.md" in prompt
+    assert "AUTHORITY TEXT" in system_instructions(request)
+    assert ClaudeCodeAgent().name == AGENT_NAME

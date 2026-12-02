@@ -2,17 +2,21 @@
 
 1. Build both distributions with ``python -m build`` into a temporary directory.
 2. Inspect them: metadata version equals the source ``__version__``; ``py.typed``, the license
-   file, and every package module ship; nothing from ``tests/``, ``scripts/`` or ``examples/``
-   does (the example host runner, which runs processes, is never in the wheel); the core
-   dependency is unconditional, the service dependencies sit behind the ``service`` extra and the
-   model library behind the ``slimx`` extra; the ``slimx-agent`` console script is declared.
+   file, and every package module ship (subpackages included); nothing from ``tests/``,
+   ``scripts/`` or ``examples/`` does (the example host runner, which runs processes, is never in
+   the wheel); the core dependency is unconditional, the service dependencies sit behind the
+   ``service`` extra, the model library behind the ``slimx`` extra and the Claude Agent SDK
+   behind the ``claude`` extra; the ``slimx-agent`` console script is declared.
 3. Core-only install: a fresh virtual environment with the wheel and no extras. From a temporary
    working directory and in isolated mode (``python -I``: no current directory on ``sys.path``,
    no ``PYTHONPATH``, no user site), import every core module, confirm each resolves inside that
-   environment, confirm the extras are genuinely absent and the console script is installed,
-   drive one in-memory plan run, and run one standalone objective with a scripted model.
+   environment, confirm the extras are genuinely absent (the Claude Code adapter refuses to
+   import, naming its extra) and the console script is installed, drive one in-memory plan run,
+   and run one standalone objective with a scripted model.
 4. Service install: another fresh environment with ``wheel[service]``; ``GET /health`` must
    report the installed metadata version.
+5. Claude install: another fresh environment with ``wheel[claude]``; the Claude Code adapter
+   imports and reports its capabilities. Claude Code itself is never started.
 
 Network access is used only to install dependencies from the package index; no provider,
 database, or host service is contacted. ``uv`` is used when available, else ``venv`` + ``pip``.
@@ -73,7 +77,7 @@ assert importlib.metadata.version("slimx-agent") == slimx_agent.__version__
 assert (package / "py.typed").is_file()
 for name in slimx_agent.__all__:
     getattr(slimx_agent, name)
-for extra in ("fastapi", "httpx", "uvicorn", "slimx"):
+for extra in ("fastapi", "httpx", "uvicorn", "slimx", "claude_agent_sdk"):
     assert importlib.util.find_spec(extra) is None, f"{extra} is installed without the extra"
 script = pathlib.Path(sys.prefix) / "bin" / "slimx-agent"
 assert script.is_file(), "the slimx-agent console script is not installed"
@@ -83,6 +87,12 @@ except ImportError:
     pass
 else:
     raise AssertionError("slimx_agent.service imported without the service extra")
+try:
+    import slimx_agent.adapters.claude_code
+except ImportError as error:
+    assert "slimx-agent[claude]" in str(error), str(error)
+else:
+    raise AssertionError("the Claude Code adapter imported without the claude extra")
 
 from slimx_agent import engine
 from slimx_agent.runtime import RunProfile
@@ -164,6 +174,16 @@ assert (body["service"], body["mode"]) == ("slimx-agent", "standalone"), body
 print(json.dumps(body))
 """
 
+CLAUDE_SMOKE = r"""
+import importlib.metadata, json, pathlib, sys
+import slimx_agent
+from slimx_agent.adapters.claude_code import ClaudeCodeAgent, SDK_VERSION, bundled_cli
+assert pathlib.Path(sys.prefix).resolve() in pathlib.Path(slimx_agent.__file__).resolve().parents
+capabilities = ClaudeCodeAgent().capabilities
+assert capabilities.approvals == "per_action" and capabilities.action_events, capabilities
+print(json.dumps({"claude_agent_sdk": SDK_VERSION, "bundled_cli": bundled_cli() is not None}))
+"""
+
 
 def source_modules(root: Path = ROOT) -> set[str]:
     """Every module of the package, subpackages included, relative to ``slimx_agent/``."""
@@ -217,6 +237,11 @@ def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
         found.append("slimx is not declared by, and confined to, the slimx extra")
     if "slimx_agent.reference.cli:main" not in (entry_points or ""):
         found.append("the wheel does not declare the slimx-agent console script")
+    claude = [req for req in requirements if req.startswith("claude-agent-sdk")]
+    if not any('extra == "claude"' in req for req in claude):
+        found.append("claude-agent-sdk is not declared by the claude extra")
+    if any("extra ==" not in req for req in claude):
+        found.append("claude-agent-sdk is not confined to an extra (core would need it)")
     return found
 
 
@@ -286,6 +311,8 @@ def main(argv: list[str]) -> int:
         core = _smoke(core_python, f"MODULES = {CORE_MODULES!r}\n{CORE_SMOKE}", outside)
         service_python = _environment(work / "service-env", f"{wheel}[service]")
         service = _smoke(service_python, SERVICE_SMOKE, outside)
+        claude_python = _environment(work / "claude-env", f"{wheel}[claude]")
+        claude = _smoke(claude_python, CLAUDE_SMOKE, outside)
         print(
             json.dumps(
                 {
@@ -294,6 +321,7 @@ def main(argv: list[str]) -> int:
                     "sdist": {"file": sdist.name, "sha256": _sha256(sdist)},
                     "core_only_install": json.loads(core),
                     "service_install_health": json.loads(service),
+                    "claude_install": json.loads(claude),
                 },
                 indent=2,
             )

@@ -86,6 +86,100 @@ search the harness's provider runs); a mandate admits them only through its scop
 Guidance is never silently dropped: when the agent cannot take guidance while it runs, or the
 session has ended, the runner records the refusal and raises `GuidanceRefused`.
 
+## Claude Code (`slimx_agent.adapters.claude_code`, extra `claude`)
+
+`ClaudeCodeAgent` drives the Claude Agent SDK's long-lived `ClaudeSDKClient` (verified against
+`claude-agent-sdk` 0.2.189, which bundles Claude Code 2.1.332). Static capabilities: guidance
+while running, interrupt, resume (only with a `state_dir`), per-action approvals, changed input,
+per-action events, host tools, structured output.
+
+**What the host governs.** Every tool call passes a `PreToolUse` hook with no matcher (all
+tools), `on_failure="block"` (the SDK refuses to start when the CLI cannot honour it) and a
+`decision_timeout` (default 600 s; a decision that does not come in time blocks the call). The
+hook classifies the call and asks the host's `decide`; a hook that raises or cannot evaluate
+denies. An allow with changed input runs only after the changed call is classified and allowed
+again, unchanged. `can_use_tool` is the second line with the same decision where the CLI routes
+a call there (recorded as `approval_requested`). `PostToolUse` and `PostToolUseFailure` report
+each executed call (outcome; an exit code only when the harness reported one).
+
+| Claude Code tool | Contract action |
+| --- | --- |
+| `Read`, `NotebookRead`, `LS` | `read` of its path |
+| `Glob`, `Grep` | `read` of its base path (the workspace by default); a `Glob` pattern is joined to the base and checked too |
+| `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `file_change` of its path |
+| `Bash` (background or not, any timeout), `PowerShell`, `Monitor` | `command` with its command line |
+| `WebFetch` / `WebSearch` | `web` to the URL's host / to `web_search` |
+| `Agent`, `Task` | `subagent` (its own tool calls pass the same hook) |
+| `mcp__slimx_host__<name>` | `tool_call` of the offered capability `<name>` |
+| task list, background output, `TaskStop`/`KillShell`, `ToolSearch`, plan mode, `StructuredOutput`, `Sleep` | `internal` |
+| anything else (`AskUserQuestion`, `Skill`, `Config`, scheduling, worktrees, other MCP servers ...), and a file tool naming a path that starts with `~` (the harness may expand it to its home) | `other`: refused |
+
+**What it cannot see or stop.** A file a `Bash` command writes is seen only as that command line;
+the runner's delta check judges it afterwards, and only the container limits what a command does
+outside the workspace. Nothing here sandboxes Bash, and built-in file tools and MCP servers run in
+the harness process. Server-side tools the API runs for the model never reach a hook: they are
+reported as undecided actions, which withdraws `per_action`. A tool call the stream shows that
+never reached a hook is reported the same way (except one cut off by an interrupt or close before
+it produced a successful result). A managed policy file on the machine still applies. The labels
+are `per_action` / `per_action` only for a session that connected with the hooks registered;
+otherwise `environment_only` / `final_only`.
+
+**Environment.** The SDK merges `options.env` over the whole parent environment
+(`SubprocessCLITransport.connect`: `{**os.environ, ..., **options.env}`), so `env` alone cannot
+keep the parent's variables from the harness. The adapter therefore points `cli_path` at a private
+launcher that `exec`s the CLI under `env -i` with an explicit list of variable names: the runner's
+allowlisted environment, the adapter's own variables, the SDK's control variables and the
+credential names. Values are never written to disk. The adapter sets:
+
+- `HOME`, `TMPDIR` and `CLAUDE_CONFIG_DIR` to a private state directory (mode 0700) outside the
+  workspace, so transcripts, `~/.claude.json` and session state never land in the delegated
+  source and the operator's own Claude configuration and stored logins are never read;
+- `setting_sources=[]` (no user, project or local settings, `CLAUDE.md` or skills),
+  `strict_mcp_config`, `verbatim_prompts` (an `@path` in the objective is never expanded);
+- `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
+  `DISABLE_AUTOUPDATER=1`;
+- `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` (default; `scrub_tool_credentials=False` turns it off):
+  the CLI strips its credentials from the environment of the tools it spawns. The CLI needs its
+  credential in its own environment, so this scrub is the only thing keeping it from `Bash`.
+
+What a surrounding container must still do: run the harness as an unprivileged user with an
+exact copy of the authorized source and nothing else of the host's filesystem, network limited
+to the model endpoint (and the host's MCP endpoint, if any), CPU, memory and time limits, and no
+managed Claude Code policy it did not choose.
+
+**Resume.** With the default temporary state directory, transcripts are deleted when the session
+ends and the agent offers no resume. With `state_dir=` (private, outside every workspace) a later
+request with `resume=<session id>` and the same workspace path continues that conversation, not
+its files.
+
+**Authentication** stays with the SDK and the CLI, which read `ANTHROPIC_API_KEY` or
+`CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) from the process environment. Anthropic's
+rule for the Agent SDK: "Unless previously approved, Anthropic does not allow third party
+developers to offer claude.ai login or rate limits for their products, including agents built on
+the Claude Agent SDK. Use the API key authentication methods described in the Quickstart
+instead." A product offering delegation to others uses API keys.
+
+**Running it.** The example and the live test are the only places the real CLI starts:
+
+```bash
+pip install -e '.[claude]'
+ANTHROPIC_API_KEY=... python examples/delegate_claude_code.py /path/to/copy "Add greet()" \
+    --allow-commands --max-cost 0.50
+SLIMX_LIVE_CLAUDE=1 ANTHROPIC_API_KEY=... python -m pytest -q -p no:cacheprovider -s \
+    tests/test_claude_code_live.py
+```
+
+## Codex (planned)
+
+The seam is ready for a Codex adapter over the Codex Python SDK / `codex app-server`. Its
+truthful ceiling differs: `approvals="escalations_only"` (only `commandExecution` and
+`fileChange` approval requests that the Codex sandbox escalates can be answered, and only through
+app-server), `action_events=True` (command and file-change items with exit codes and diffs), so a
+session is labelled `escalations_only` / `per_action` at best. Guidance is `turn/steer`,
+interrupt `turn/interrupt`, resume the thread id; usage is tokens only (cost `unknown`). The
+environment is confined with a dedicated `CODEX_HOME` and `shell_environment_policy` set to
+`none`.
+
 ## What the contract does not do
 
 - It does not isolate anything. A command's own reads and writes are invisible to the policy;

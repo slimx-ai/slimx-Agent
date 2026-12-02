@@ -154,6 +154,8 @@ def _wheel(
             'Requires-Dist: uvicorn>=0.30; extra == "service"\n'
             'Requires-Dist: httpx>=0.27; extra == "service"\n'
             'Requires-Dist: slimx>=1.7.2; extra == "slimx"\n'
+            'Requires-Dist: claude-agent-sdk<0.3,>=0.2.189; extra == "claude"\n'
+            'Requires-Dist: claude-agent-sdk==0.2.189; extra == "dev"\n'
         ),
         f"{dist_info}/entry_points.txt": (
             "[console_scripts]\nslimx-agent = slimx_agent.reference.cli:main\n"
@@ -209,8 +211,9 @@ def test_the_wheel_inspection_refuses_service_dependencies_outside_the_extra(tmp
     )
     found = verify_distribution.wheel_problems(wheel, "1.2.3", MODULES)
     assert any("fastapi is not confined" in problem for problem in found)
-    # The same metadata never declares the model adapter's library at all.
+    # The same metadata never declares the model adapter's library or the Claude Agent SDK.
     assert any("slimx is not declared by" in problem for problem in found)
+    assert any("not declared by the claude extra" in problem for problem in found)
 
 
 def test_the_wheel_inspection_refuses_the_model_library_outside_its_extra(tmp_path):
@@ -221,8 +224,35 @@ def test_the_wheel_inspection_refuses_the_model_library_outside_its_extra(tmp_pa
         'Requires-Dist: fastapi>=0.111; extra == "service"\n'
         'Requires-Dist: uvicorn>=0.30; extra == "service"\n'
         'Requires-Dist: httpx>=0.27; extra == "service"\n'
+        'Requires-Dist: claude-agent-sdk>=0.2.189; extra == "claude"\n'
         "Requires-Dist: slimx>=1.7.2\n"
     )
     wheel = _wheel(tmp_path, add={f"{dist_info}/METADATA": metadata})
     found = verify_distribution.wheel_problems(wheel, "1.2.3", MODULES)
     assert found == ["slimx is not declared by, and confined to, the slimx extra"]
+
+
+def test_the_wheel_inspection_refuses_the_claude_sdk_outside_its_extra(tmp_path):
+    dist_info = "slimx_agent-1.2.3.dist-info"
+    wheel = _wheel(
+        tmp_path,
+        add={
+            f"{dist_info}/METADATA": (
+                "Metadata-Version: 2.4\nName: slimx-agent\nVersion: 1.2.3\n"
+                "License-Expression: MIT\nRequires-Dist: pydantic>=2.7\n"
+                'Requires-Dist: fastapi>=0.111; extra == "service"\n'
+                'Requires-Dist: uvicorn>=0.30; extra == "service"\n'
+                'Requires-Dist: httpx>=0.27; extra == "service"\n'
+                'Requires-Dist: slimx>=1.7.2; extra == "slimx"\n'
+                'Requires-Dist: claude-agent-sdk>=0.2.189; extra == "claude"\n'
+                "Requires-Dist: claude-agent-sdk>=0.2.189\n"
+            )
+        },
+    )
+    found = verify_distribution.wheel_problems(wheel, "1.2.3", MODULES)
+    assert found == ["claude-agent-sdk is not confined to an extra (core would need it)"]
+
+
+def test_source_modules_include_subpackages():
+    modules = verify_distribution.source_modules()
+    assert {"delegation.py", "adapters/__init__.py", "adapters/claude_code.py"} <= modules

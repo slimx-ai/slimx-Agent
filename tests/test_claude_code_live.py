@@ -1,0 +1,97 @@
+"""Opt-in live delegation to Claude Code. Never part of the gate.
+
+It runs only when ``SLIMX_LIVE_CLAUDE=1`` and a credential variable the CLI reads
+(``ANTHROPIC_API_KEY`` or ``CLAUDE_CODE_OAUTH_TOKEN``) is set in the environment; this test reads
+neither value. It starts the Claude Code CLI bundled in the SDK wheel, in an empty temporary
+workspace, spends real tokens (bounded by ``SLIMX_LIVE_CLAUDE_MAX_COST``, default 0.50, and 20
+turns), and checks what the host can claim afterwards. Run it where that spend is authorized::
+
+    SLIMX_LIVE_CLAUDE=1 ANTHROPIC_API_KEY=... python -m pytest -q -p no:cacheprovider -s \\
+        tests/test_claude_code_live.py
+
+Optional: ``SLIMX_LIVE_CLAUDE_MODEL`` (a model name), ``SLIMX_LIVE_CLAUDE_SCRUB=0`` (turn off the
+CLI's credential scrub for its tools, if this machine cannot run it).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+import pytest
+
+from slimx_agent.actions import EffectLevel
+from slimx_agent.delegation import (
+    COMPLETED,
+    CONTROL_PER_ACTION,
+    ESTIMATED,
+    OBSERVATION_PER_ACTION,
+    REPORTED,
+    DelegationBudget,
+    DelegationRequest,
+    run_delegation,
+)
+from slimx_agent.mandate import Budgets, Mandate, ResourceScope
+
+CREDENTIAL_VARIABLES = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+LIVE = os.environ.get("SLIMX_LIVE_CLAUDE") == "1" and any(
+    name in os.environ for name in CREDENTIAL_VARIABLES
+)
+
+pytestmark = pytest.mark.skipif(
+    not LIVE,
+    reason="live Claude Code delegation is opt-in: set SLIMX_LIVE_CLAUDE=1 and a credential",
+)
+
+
+def test_claude_code_creates_a_function_and_its_test(tmp_path):
+    pytest.importorskip("claude_agent_sdk")
+    from slimx_agent.adapters.claude_code import ClaudeCodeAgent
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state = tmp_path / "claude-state"
+    mandate = Mandate(
+        brief_digest="sha256:live-claude-code-greet",
+        actor="live-test",
+        auto_level=EffectLevel.L2,
+        grants=frozenset(),
+        scope=ResourceScope(
+            file_globs=("**",),
+            protected_paths=("**/.git", "**/.env*"),
+            allowed_commands=("python -m pytest", "python3 -m pytest", "pytest"),
+        ),
+        budgets=Budgets(max_wall_seconds=600),
+    )
+    request = DelegationRequest(
+        "Create greet.py with a function greet(name) that returns 'Hello, <name>!', and "
+        "test_greet.py with a pytest test for it. Keep both files minimal.",
+        str(workspace),
+        deliverables=("greet.py", "test_greet.py"),
+        budget=DelegationBudget(
+            max_turns=20,
+            max_wall_seconds=300,
+            max_cost=float(os.environ.get("SLIMX_LIVE_CLAUDE_MAX_COST", "0.50")),
+        ),
+        variant=os.environ.get("SLIMX_LIVE_CLAUDE_MODEL") or None,
+    )
+    agent = ClaudeCodeAgent(
+        state_dir=state, scrub_tool_credentials=os.environ.get("SLIMX_LIVE_CLAUDE_SCRUB") != "0"
+    )
+    outcome = run_delegation(agent, request, mandate)
+    for record in outcome.events:
+        print(json.dumps(record.to_dict(), default=str))
+    print(json.dumps({"delta": outcome.delta.to_dict()}))
+    result = outcome.result
+    print(json.dumps({"result": result.to_dict()}, default=str))
+
+    assert result.status == COMPLETED, result.error
+    assert result.violations == ()
+    assert {"greet.py", "test_greet.py"} <= set(outcome.delta.created)
+    assert "def greet" in (workspace / "greet.py").read_text()
+    assert (result.control, result.observation) == (CONTROL_PER_ACTION, OBSERVATION_PER_ACTION)
+    assert result.usage.tokens_basis == REPORTED and result.usage.cost_basis == ESTIMATED
+    assert result.session
+    # Transcripts and session state stay in the private state directory, never in the source.
+    assert not any(path.endswith(".jsonl") for path in outcome.delta.created)
+    assert any((state / "config").rglob("*.jsonl"))

@@ -11,6 +11,9 @@ Rules for coding agents and contributors working in this repository.
     at module level.
   - `planning` may add `pydantic`.
   - `service` may add the `service` extra.
+  - `adapters.claude_code` may add the `claude` extra (`claude-agent-sdk`). An adapter keeps
+    its provider's authentication and session state to itself, and no core module imports
+    `slimx_agent.adapters`.
 
   A guard test enforces these allowlists exactly.
 - Host integration is owned by the consuming host, not here. For SlimX-AI ControlRoom, these
@@ -73,7 +76,14 @@ Rules for coding agents and contributors working in this repository.
   `tests/test_package.py` scans the package source as a guard against reintroducing a runner by
   accident, not a proof: it rejects direct imports of the modules that start processes
   (aliased, or imported by a literal name) and direct uses of the `os` functions that do. The
-  example host runner lives in `examples/` and never ships in the wheel.
+  example host runner lives in `examples/` and never ships in the wheel. An optional adapter
+  starts an external agent harness through that harness's official SDK; the harness runs its own
+  tools, and the host owns its isolation (see `docs/delegation.md`).
+- **Delegation claims only what it has.** A `DelegationResult`'s `control` and `observation`
+  labels never exceed the adapter's static capabilities or the runner's own evidence; the
+  runner computes the workspace delta itself; only an explicit environment allowlist reaches an
+  adapter. Adapter tests run against scripted doubles built from the SDK's own types; a live run
+  is opt-in and never part of the gate.
 
 ## Workflow
 

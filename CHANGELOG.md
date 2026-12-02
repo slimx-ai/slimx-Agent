@@ -518,6 +518,25 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   fails the delegation (`policy_violation`) with the delta kept. Only an explicit environment
   allowlist reaches an adapter, and a credential-like name is refused in it; guidance an agent
   cannot take is recorded and refused, never dropped. No kernel behaviour changes.
+- **Claude Code adapter** (`slimx_agent.adapters.claude_code`, new optional extra `claude`:
+  `claude-agent-sdk>=0.2.189,<0.3`; never imported by the core). `ClaudeCodeAgent` drives the
+  SDK's long-lived client (guidance, interrupt, resume with a `state_dir`). Every tool call
+  passes a `PreToolUse` hook (all tools, `on_failure="block"`) that classifies it onto the
+  contract and asks the host, failing closed; changed input runs only after a second, unchanged
+  allow; `can_use_tool` is the second line; `PostToolUse`/`PostToolUseFailure` report actions.
+  Host capabilities are offered through an in-process MCP server. SDK messages map onto events
+  (init → started, text → progress, result → usage from `model_usage` with cost marked
+  estimated, finished / typed failure / interrupted). Server-side tool calls and calls that never
+  reached a hook are reported as undecided, which withdraws `per_action`. The CLI runs through a
+  private `env -i` launcher with named variables only (the SDK merges `env` over the whole parent
+  environment), `setting_sources=[]`, a private `HOME`/`TMPDIR`/`CLAUDE_CONFIG_DIR` outside the
+  workspace, auto memory off, non-essential traffic off and the CLI's credential scrub for its
+  tools on; the adapter reads no credential. Tests use a scripted double built from the SDK's own
+  types; an opt-in live test (`SLIMX_LIVE_CLAUDE=1`) and `examples/delegate_claude_code.py` are
+  the only places the CLI starts. The `dev` extra pins `claude-agent-sdk==0.2.189` (its wheel
+  bundles the CLI, about 170 MB); `scripts/verify_distribution.py` checks that the SDK stays
+  behind the `claude` extra, that the core install refuses the adapter by naming the extra, and
+  that a `[claude]` install imports it.
 
 ### Changed
 

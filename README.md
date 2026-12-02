@@ -430,9 +430,16 @@ it, and the result says which level applied. What a host can claim depends on th
 
 | Adapter | `control` at best | `observation` at best | What it cannot see or stop |
 | --- | --- | --- | --- |
+| `adapters.claude_code` (extra `claude`, Claude Agent SDK) | `per_action`: every tool call passes a `PreToolUse` hook that asks the host (fails closed) | `per_action` (`PostToolUse` / `PostToolUseFailure`) | what a `Bash` command does beyond its command line (its file writes are judged by the delta afterwards); server-side tools the API runs for the model (reported, and they withdraw `per_action`); no Bash sandbox: built-in file tools and MCP servers run in the harness process |
+| Codex (not built yet; app-server) | `escalations_only`: only what its sandbox escalates can be answered | `per_action` (command and file-change items) | everything its sandbox allows without asking |
 | Any adapter without approvals | `environment_only` | as its events allow | everything inside the session; only the delta and the environment bound it |
 
-Details: [`docs/delegation.md`](docs/delegation.md).
+The Claude Code adapter starts the CLI bundled in the SDK wheel through a private launcher that
+clears the environment (`env -i`) except for named variables, with `setting_sources=[]`, a private
+`HOME`, `TMPDIR` and `CLAUDE_CONFIG_DIR` outside the workspace, and the CLI's own credential scrub
+for the tools it spawns. It reads no credential itself. See
+[`examples/delegate_claude_code.py`](examples/delegate_claude_code.py) and
+[`docs/delegation.md`](docs/delegation.md).
 
 ## Static contracts
 
@@ -468,7 +475,10 @@ pip install "slimx-agent[service] @ https://github.com/slimx-ai/SlimX-Agent/arch
 ```
 
 The core install needs only pydantic. The `service` extra adds FastAPI, uvicorn, and httpx; the
-`slimx` extra adds the `slimx` model library that `slimx-agent run` uses.
+`slimx` extra adds the `slimx` model library that `slimx-agent run` uses. The `claude` extra adds
+the Claude Agent SDK for `slimx_agent.adapters.claude_code`; its platform wheel bundles the
+Claude Code CLI (about 170 MB). The `dev` extra pins the same SDK exactly, so the adapter's tests
+run against its real types.
 Release identity and the gated release procedure are in [`docs/release.md`](docs/release.md);
 changes are in [`CHANGELOG.md`](CHANGELOG.md).
 
