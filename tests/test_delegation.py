@@ -840,7 +840,8 @@ def test_usage_reported_only_in_events_is_kept_when_the_result_has_none(workspac
     run = start_delegation(agent, request_for(workspace), make_mandate())
     agent.session.done.wait(5)
     agent.session.result = DelegationResult(COMPLETED, session="s")  # the result forgot it
-    assert run.wait().result.usage == usage
+    # Kept, as what it is: the session's total was never reported, so only a lower bound.
+    assert run.wait().result.usage == DelegateUsage(10, "lower_bound")
 
 
 def test_resume_passes_the_session_reference(workspace):

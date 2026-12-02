@@ -1540,64 +1540,104 @@ def inspect_workspace(
     raised; past a cap (``limits``) the inspection stops early and says why in ``incomplete``.
     Empty directories are not tracked.
 
-    Each directory is opened without following a link and must be the directory its parent's
-    listing showed (device and inode), and each file is read through its directory's descriptor
-    and must be the file the listing showed: an entry swapped while the walk ran is an error,
-    never followed elsewhere. The snapshot's ``root`` is the directory it listed."""
+    The walk is relative to descriptors all the way down. The workspace is opened once; every
+    other directory is reached from it one component at a time, each opened relative to its
+    parent's descriptor without following a link and checked to be the directory its parent's
+    listing showed (device and inode); files and links are read through their directory's
+    descriptor, and a file must be the one the listing showed. So an entry swapped while the
+    walk runs, a directory on the way to another included, is an error (at the entry that
+    changed), never followed elsewhere. At most three descriptors are open at once, whatever
+    the depth. The snapshot's ``root`` is the directory it listed."""
     caps = limits or SnapshotLimits()
     root = os.path.realpath(os.fspath(workspace))
     states: dict[str, FileState] = {}
     reasons: list[str] = []
     budget = [caps.max_bytes]
     entries_seen = 0
-    listed_root: tuple[int, int] | None = None
-    pending: list[tuple[str, int, tuple[int, int] | None]] = [("", 0, None)]
-    while pending:
-        prefix, depth, expected = pending.pop()
-        try:
-            directory = os.open(f"{root}/{prefix}" if prefix else root, _DIRECTORY_READ)
-        except OSError as exc:
-            states[prefix] = FileState("error", f"unlistable:{type(exc).__name__}")
-            continue
-        try:
-            seen = _identity(os.fstat(directory))
-            if expected is not None and seen != expected:
-                states[prefix] = FileState("error", "unlistable:replaced")
-                continue
-            if not prefix:
-                listed_root = seen
+    try:
+        workspace_fd = os.open(root, _DIRECTORY_READ)
+    except OSError as exc:
+        return WorkspaceSnapshot({"": FileState("error", f"unlistable:{type(exc).__name__}")})
+    listed: dict[str, tuple[int, int]] = {}  # every directory listed, as its parent showed it
+    try:
+        listed_root = _identity(os.fstat(workspace_fd))
+        pending: list[tuple[str, int]] = [("", 0)]
+        while pending:
+            prefix, depth = pending.pop()
+            if prefix:
+                directory, reached, why = _open_below(workspace_fd, prefix, listed)
+                if directory is None:
+                    states.setdefault(reached, FileState("error", why))
+                    continue
+            else:
+                directory = workspace_fd
             try:
-                with os.scandir(directory) as listing:
-                    entries = sorted(listing, key=lambda entry: entry.name)
-            except OSError as exc:
-                states[prefix] = FileState("error", f"unlistable:{type(exc).__name__}")
-                continue
-            for entry in entries:
-                entries_seen += 1
-                if entries_seen > caps.max_entries:
-                    reasons.append(f"it holds more than {caps.max_entries} entries")
-                    pending.clear()
-                    break
-                relative = f"{prefix}/{entry.name}" if prefix else entry.name
                 try:
-                    info = _entry_stat(entry)
-                    if stat.S_ISDIR(info.st_mode):
-                        if depth + 1 > caps.max_depth:
-                            states[relative] = FileState("error", "too_deep")
-                            message = f"a directory is nested more than {caps.max_depth} deep"
-                            if message not in reasons:
-                                reasons.append(message)
-                        else:
-                            pending.append((relative, depth + 1, _identity(info)))
-                        continue
-                    states[relative] = _state(entry, info, budget, directory)
+                    with os.scandir(directory) as listing:
+                        entries = sorted(listing, key=lambda entry: entry.name)
                 except OSError as exc:
-                    states[relative] = FileState("error", f"uninspectable:{type(exc).__name__}")
-        finally:
-            os.close(directory)
+                    states[prefix] = FileState("error", f"unlistable:{type(exc).__name__}")
+                    continue
+                for entry in entries:
+                    entries_seen += 1
+                    if entries_seen > caps.max_entries:
+                        reasons.append(f"it holds more than {caps.max_entries} entries")
+                        pending.clear()
+                        break
+                    relative = f"{prefix}/{entry.name}" if prefix else entry.name
+                    try:
+                        info = _entry_stat(entry)
+                        if stat.S_ISDIR(info.st_mode):
+                            if depth + 1 > caps.max_depth:
+                                states[relative] = FileState("error", "too_deep")
+                                message = f"a directory is nested more than {caps.max_depth} deep"
+                                if message not in reasons:
+                                    reasons.append(message)
+                            else:
+                                listed[relative] = _identity(info)
+                                pending.append((relative, depth + 1))
+                            continue
+                        states[relative] = _state(entry, info, budget, directory)
+                    except OSError as exc:
+                        states[relative] = FileState("error", f"uninspectable:{type(exc).__name__}")
+            finally:
+                if directory != workspace_fd:
+                    os.close(directory)
+    finally:
+        os.close(workspace_fd)
     if budget[0] < 0 or any(state.digest.startswith("unhashed:") for state in states.values()):
         reasons.append(f"its files hold more than {caps.max_bytes} bytes")
     return WorkspaceSnapshot(states, "; ".join(reasons), listed_root)
+
+
+def _open_below(
+    workspace: int, prefix: str, listed: Mapping[str, tuple[int, int]]
+) -> tuple[int | None, str, str]:
+    """Open the directory ``prefix`` from the workspace's descriptor, one component at a time,
+    each relative to its parent's descriptor without following a link and checked to be the
+    directory its parent's listing showed: ``(descriptor, prefix, "")``, or ``(None, the
+    component that failed, why)``. Never more than two descriptors of its own at once."""
+    parent = workspace
+    reached = ""
+    for name in prefix.split("/"):
+        reached = f"{reached}/{name}" if reached else name
+        try:
+            child = os.open(name, _DIRECTORY_READ, dir_fd=parent)
+        except OSError as exc:
+            if parent != workspace:
+                os.close(parent)
+            return None, reached, f"unlistable:{type(exc).__name__}"
+        if parent != workspace:
+            os.close(parent)
+        try:
+            same = _identity(os.fstat(child)) == listed.get(reached)
+        except OSError:
+            same = False
+        if not same:
+            os.close(child)
+            return None, reached, "unlistable:replaced"
+        parent = child
+    return parent, prefix, ""
 
 
 def snapshot_workspace(
@@ -2045,7 +2085,11 @@ class DelegationRun:
         """Hand the recorded events to the host's ``on_event``, in their order, outside every
         lock of this run. One thread delivers at a time; another that finds it busy leaves its
         records to it. The thread settling the outcome delivers only after settlement, so a
-        callback on it may call :meth:`wait` (which would otherwise wait for itself)."""
+        callback on it may call :meth:`wait` (which would otherwise wait for itself). Nobody
+        waits for delivery: while another thread is still in a slow callback, :meth:`wait`
+        returns and that thread delivers the last settlement events afterwards. Nothing is lost,
+        and the outcome's own event log is complete: a host that needs every event reads
+        ``outcome.events`` right after :meth:`wait`, not what ``on_event`` has collected."""
         if self._on_event is None:
             return
         me = threading.get_ident()
@@ -2426,7 +2470,10 @@ class DelegationRun:
         compute the delta from the workspace, check it against the policy, and return the
         outcome. Safe to call from several threads (one computes the outcome, the others get
         it) and from the host's ``on_event``: the events recorded while the outcome settles
-        reach ``on_event`` only after settlement (:meth:`_deliver`).
+        reach ``on_event`` only after settlement (:meth:`_deliver`). It never waits for
+        delivery, so when another thread is still delivering a slow callback, the last
+        settlement events may reach ``on_event`` after this returns; the outcome's ``events``
+        are complete, and are what a host that needs every event reads.
 
         The limits are judged when the session's work ended (:meth:`_work_end`): the later of
         its latest terminal event (``finished``, ``failed``, ``interrupted``) and its last
@@ -2456,7 +2503,7 @@ class DelegationRun:
         return outcome
 
     def _settle(self) -> DelegationOutcome:
-        raw, stop, final, end = self._await_result()
+        raw, stop, _final, end = self._await_result()
         with self._lock:
             self._finished = True
             self._stopped = True  # no host capability runs once the session is over
@@ -2477,10 +2524,11 @@ class DelegationRun:
             last_usage = self._usage
         usage = raw.usage
         if usage == UNKNOWN_USAGE and last_usage is not None:
-            # The last figure the agent reported stands in for a result that carried none; when
-            # the session gave no result at all (the runner gave up on it), it is only a lower
-            # bound: the cut-off turn's usage is missing.
-            usage = last_usage if final else lower_bound(last_usage)
+            # The last figure the agent reported stands in for a result that carried none, only
+            # as a lower bound: a session whose result says nothing about usage has not reported
+            # its total (and one the runner gave up on is missing its cut-off turn). No breach:
+            # the agent did not contradict itself.
+            usage = lower_bound(last_usage)
         usage = self._at_least_observed(usage)
         # Every limit passed by the session's end (the one the runner stopped it for included:
         # a recorded count, or the wall clock, which its end lies beyond).

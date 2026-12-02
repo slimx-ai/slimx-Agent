@@ -750,6 +750,19 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     agent reported: a lower final figure is replaced by it as a `lower_bound` and recorded as
     `adapter_contract`, as is a cumulative counter that goes down; budgets and `consumed` use
     the settled figures. `WorkspaceSnapshot` gains `root`, and `directory_identity` is new.
+  - Security review of the pull request's seventh head. The walk is now relative to
+    descriptors all the way down: the workspace is opened once and every other directory is
+    reached from it one component at a time, each opened relative to its parent's descriptor
+    without following a link and checked to be the one listed, so a directory on the way to
+    another swapped for a link while the walk runs is an error at that directory, never
+    followed (subdirectories were opened by full path, which no-follow guarded only at the last
+    component). The walk keeps at most three descriptors open at once, whatever the depth. A
+    result that carries no usage settles the figures reported during the run as lower bounds,
+    whatever their own basis (no breach). The docs record that `on_event` may get the last
+    settlement events after `wait()` returns (the outcome's own log is complete), and the
+    walk's limits: mounts inside the workspace are crossed, renaming the workspace's parent
+    reads as `workspace_replaced`, and so would a file system whose directory inode numbers
+    change; a harness whose cumulative counter resets loses `per_action` control.
 
 ### Changed
 

@@ -95,7 +95,11 @@ adapter's:
 - The host's `on_event` gets every recorded event once, in the log's order, from one thread at
   a time and outside every lock of the run; the events recorded while the outcome settles reach
   it after settlement. A callback may therefore call `wait()` (it gets the outcome),
-  `send_guidance()` or `interrupt()`, from any thread, the settling one included.
+  `send_guidance()` or `interrupt()`, from any thread, the settling one included. `wait()`
+  never blocks on delivery: when another thread is still delivering a slow callback as the
+  outcome settles, `wait()` returns and the last settlement events reach `on_event` afterwards,
+  on that thread. Nothing is lost and the outcome's own event log is complete, so a host that
+  needs every event reads `outcome.events` right after `wait()`, not its own collection.
 
 What the runner still takes on the adapter's word (recorded limits):
 
@@ -116,7 +120,17 @@ What the runner still takes on the adapter's word (recorded limits):
   it reports is on the clock, and work it does not report is not;
 - that guidance it reports delivered was handed over;
 - the result's status, summary and structured output, and the resume token it returns;
-- its static capabilities, which cap every label.
+- its static capabilities, which cap every label;
+- that a cumulative counter it reports only grows: a harness whose counter resets (a new
+  session, a restarted process) contradicts itself in the runner's eyes, and the result loses
+  `per_action` control (the greater figure is kept as a lower bound).
+
+What the workspace walk does not cover (recorded limits): a file system mounted inside the
+workspace is crossed like any directory, and one mounted over a subdirectory hides what was
+there (it needs mount privileges in the host's namespace, which a delegate should not have);
+renaming the workspace's parent, or anything above it, reads as `workspace_replaced` even when
+the workspace itself was not touched (fail-closed); and a file system whose directory inode
+numbers change without a replacement would read the same way (not verified on any file system).
 
 ## The policy
 
@@ -189,10 +203,13 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    JSON string so a file name cannot add text of its own, the first five and then how many
    more), and so does the post-run `inspection_incomplete` error below. The workspace's own
    identity is pinned here: the directory itself, not a link to one, by device and inode. Every
-   walk opens each directory without following a link and checks that it is the directory its
-   parent's listing showed, and reads each file and link through its directory's descriptor,
-   checking the file is the one listed: an entry swapped while the walk runs is an error, never
-   followed elsewhere;
+   walk is relative to descriptors all the way down: the workspace is opened once, and every
+   other directory is reached from it one component at a time, each opened relative to its
+   parent's descriptor without following a link and checked to be the directory its parent's
+   listing showed; each file and link is read through its directory's descriptor, and a file
+   must be the one listed. An entry swapped while the walk runs, a directory on the way to
+   another included, is an error at that entry, never followed elsewhere. The walk keeps at most
+   three descriptors open at once, whatever the depth;
 4. starts the session with the policy as `decide`, records every decision, refusal and event
    (bounded and redacted), and routes capability calls to host handlers, checking each call
    against the capability's schema again and against its own approvals (the adapter seam,
@@ -243,8 +260,11 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    reported during the run. A final figure below it is replaced by it, as a `lower_bound`, and
    recorded as `adapter_contract` (the adapter contradicted itself, as it does when a
    cumulative counter it reports goes down); an unknown final figure takes it as a
-   `lower_bound`. Then checks the settled usage against `max_tokens` and `max_cost`: a figure
-   over its limit (a lower
+   `lower_bound`. A result that carries no usage at all has not reported its total: the figures
+   reported during the run stand in, every one as a `lower_bound` whatever its own basis (so
+   named in `unenforced_budgets` where a budget is set, and the parent's remainder for it
+   becomes unknown), without a breach, since the agent did not contradict itself. Then checks
+   the settled usage against `max_tokens` and `max_cost`: a figure over its limit (a lower
    bound over it included) is recorded (`over_budget`, a `budget_exhausted` event, the error
    naming its basis), and a session that otherwise completed is `failed` (`over_budget`). For a
    harness that reports cost only at the end (Claude Code), the cost budget is checked after the
