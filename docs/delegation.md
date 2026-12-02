@@ -124,6 +124,11 @@ adapter's:
   outcome settles, `wait()` returns and the last settlement events reach `on_event` afterwards,
   on that thread. Nothing is lost and the outcome's own event log is complete, so a host that
   needs every event reads `outcome.events` right after `wait()`, not its own collection.
+  An adapter coordinating concurrent publication with settlement can use
+  `emit_with_publication(emit, event, published)`: the runner calls the nonblocking `published`
+  hook after recording, outside its lock and before callback delivery. Normal `emit(event)`
+  behavior is unchanged. For a plain callable supplied directly to an adapter, the hook follows
+  that callable's return because it supplies no separate recording/delivery boundary.
 
 What the runner still takes on the adapter's word (recorded limits):
 
@@ -760,7 +765,8 @@ Capabilities and evidence:
   reader to answer its own RPC. A separate shutdown thread reaches SDK `close()` even while
   steering/interruption is waiting for an RPC response. Guidance admission closes atomically
   with terminal settlement: every accepted request gets acknowledgement or explicit refusal
-  evidence before the result settles. An already submitted request without acknowledgement has
+  evidence recorded before the result settles. Recording acknowledgement precedes `on_event`
+  delivery, so a slow host callback cannot hold up settlement on another thread. An already submitted request without acknowledgement has
   **unknown delivery**, stated in its refusal reason. At most 4,096 guidance requests can await
   acknowledgement. Cancellation before generation does not start a turn. SDK close does not
   terminate trusted host callbacks; the host owns asker/handler deadlines, and already admitted

@@ -1242,7 +1242,7 @@ def test_queued_guidance_is_refused_before_terminal_settlement(setup, monkeypatc
     assert setup[3][0].actions == []
 
 
-def test_guidance_admission_closes_before_done_and_waits_for_its_evidence(setup):
+def test_plain_emit_admission_waits_for_its_recording_call(setup):
     session, _ = bare_session(setup)
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
 
@@ -1308,3 +1308,101 @@ def test_pending_guidance_has_an_admission_bound_and_close_is_idempotent(setup, 
     session._closer.join(1)
     session._finish_guidance()
     assert len(events) == 1 and not events[0].delivered
+
+
+def test_result_settles_while_guidance_ack_callback_is_slow(setup):
+    """Actual DelegationRun regression: recording must not wait for callback delivery."""
+    entered, end_turn = threading.Event(), threading.Event()
+    callback_entered, release_callback = threading.Event(), threading.Event()
+    settled = threading.Event()
+    outcomes = []
+
+    def script(client):
+        entered.set()
+        assert end_turn.wait(2)
+
+    def on_event(record):
+        event = record.event
+        if isinstance(event, d.GuidanceEvent) and event.reason == "Codex acknowledged guidance":
+            callback_entered.set()
+            assert release_callback.wait(2)
+
+    handle = d.start_delegation(
+        setup[-1](script=[script]),
+        d.DelegationRequest("Do", str(setup[0])),
+        mandate(),
+        on_event=on_event,
+    )
+    assert entered.wait(1)
+    handle.send_guidance("acknowledge this")
+    assert callback_entered.wait(1)
+
+    def wait():
+        outcomes.append(handle.wait())
+        settled.set()
+
+    waiter = threading.Thread(target=wait, daemon=True)
+    waiter.start()
+    try:
+        end_turn.set()
+        assert settled.wait(1), "settlement waited for host callback delivery"
+        assert outcomes[0].result.status == d.COMPLETED
+        acknowledgements = [
+            record.event
+            for record in outcomes[0].events
+            if isinstance(record.event, d.GuidanceEvent)
+            and record.event.reason == "Codex acknowledged guidance"
+        ]
+        assert len(acknowledgements) == 1 and acknowledgements[0].delivered
+    finally:
+        release_callback.set()
+        waiter.join(2)
+
+
+def test_result_waits_for_recording_gap_but_records_guidance_only_once(setup):
+    entered, end_turn = threading.Event(), threading.Event()
+    recording, release_recording, settled = threading.Event(), threading.Event(), threading.Event()
+    outcomes = []
+
+    def script(client):
+        entered.set()
+        assert end_turn.wait(2)
+
+    handle = d.start_delegation(
+        setup[-1](script=[script]), d.DelegationRequest("Do", str(setup[0])), mandate()
+    )
+    assert entered.wait(1)
+    emitter = setup[3][0].handler.__self__._emit
+    original = emitter._record
+
+    def record(event):
+        if isinstance(event, d.GuidanceEvent) and event.reason == "Codex acknowledged guidance":
+            recording.set()
+            assert release_recording.wait(2)
+        original(event)
+
+    emitter._record = record
+    handle.send_guidance("record exactly once")
+    assert recording.wait(1)
+
+    def wait():
+        outcomes.append(handle.wait())
+        settled.set()
+
+    waiter = threading.Thread(target=wait, daemon=True)
+    waiter.start()
+    try:
+        end_turn.set()
+        assert not settled.wait(0.05), "settlement crossed the unrecorded guidance gap"
+        release_recording.set()
+        assert settled.wait(1)
+        acknowledgements = [
+            record.event
+            for record in outcomes[0].events
+            if isinstance(record.event, d.GuidanceEvent)
+            and record.event.reason == "Codex acknowledged guidance"
+        ]
+        assert len(acknowledgements) == 1 and acknowledgements[0].delivered
+    finally:
+        release_recording.set()
+        waiter.join(2)

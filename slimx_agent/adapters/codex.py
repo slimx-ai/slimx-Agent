@@ -385,12 +385,15 @@ class CodexSession:
             if pending is None:
                 return  # terminal settlement already accounted for this request
             self._guidance_emitters += 1
-        try:
-            self._emit(d.GuidanceEvent(pending[0], delivered, reason))
-        finally:
+
+        def published() -> None:
             with self._state_changed:
                 self._guidance_emitters -= 1
                 self._state_changed.notify_all()
+
+        d.emit_with_publication(
+            self._emit, d.GuidanceEvent(pending[0], delivered, reason), published
+        )
 
     def _finish_guidance(self) -> None:
         with self._state_changed:
@@ -404,8 +407,8 @@ class CodexSession:
             )
             self._guidance_result(ident, False, reason)
         with self._state_changed:
-            # Callbacks run outside the state lock. No SDK RPC is awaited here, only event
-            # publication already in progress, so every accepted guidance is in the result.
+            # This reservation ends when the runner records the event, before on_event.
+            # Settlement waits for publication, never an SDK RPC or host callback delivery.
             self._state_changed.wait_for(lambda: self._guidance_emitters == 0)
 
     def _control(self) -> None:

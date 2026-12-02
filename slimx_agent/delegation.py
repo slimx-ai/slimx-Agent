@@ -844,6 +844,46 @@ _WORK_EVENTS: tuple[type, ...] = (DecisionEvent, ApprovalRequestedEvent, ActionE
 type Emit = Callable[[DelegateEvent], None]
 
 
+class _EventEmitter:
+    """The runner's recording and callback-delivery phases, behind the existing callable."""
+
+    def __init__(self, record: Emit, deliver: Callable[[Callable[[], None] | None], None]) -> None:
+        self._record, self._deliver = record, deliver
+
+    def __call__(self, event: DelegateEvent) -> None:
+        self._record(event)
+        self._deliver(None)
+
+    def publish(self, event: DelegateEvent, published: Callable[[], None]) -> None:
+        recorded = False
+        try:
+            self._record(event)
+            recorded = True
+        finally:
+            if not recorded:
+                published()
+        self._deliver(published)
+
+
+def emit_with_publication(emit: Emit, event: DelegateEvent, published: Callable[[], None]) -> None:
+    """Emit normally, acknowledging the recording phase before host callback delivery.
+
+    Adapters that coordinate concurrent settlement may release their publication reservation
+    in ``published``. It must not block or raise. The runner's emit invokes it after recording
+    (including rejection of a forbidden event), outside the run lock and before ``on_event``.
+    Existing ``emit(event)`` calls retain their behavior. A plain callable supplied directly to
+    an adapter has no separate delivery phase: acknowledgement follows that callable's return.
+    The hook also runs if recording raises, so an adapter cannot strand a reservation on error.
+    """
+    if isinstance(emit, _EventEmitter):
+        emit.publish(event, published)
+    else:
+        try:
+            emit(event)
+        finally:
+            published()
+
+
 def event_to_dict(event: DelegateEvent) -> dict[str, Any]:
     """An event as a JSON-ready mapping, its ``type`` first."""
     return {"type": event.type, **dataclasses.asdict(event)}
@@ -2517,7 +2557,7 @@ class DelegationRun:
             self._session = agent.start(
                 _handed(request),
                 self._decide,
-                self._agent_emit,
+                _EventEmitter(lambda event: self._agent_emit(event, deliver=False), self._deliver),
                 environment=dict(environment),
                 invoke=self._invoke,
             )
@@ -2527,7 +2567,7 @@ class DelegationRun:
 
     # -- callbacks the adapter calls, from any thread -------------------------------------
 
-    def _agent_emit(self, event: DelegateEvent) -> None:
+    def _agent_emit(self, event: DelegateEvent, *, deliver: bool = True) -> None:
         """The emit the adapter gets. The runner's own records (``decision``,
         ``budget_exhausted``) cannot come from it: such an event is dropped and recorded as a
         breach of the runner's contract."""
@@ -2539,7 +2579,7 @@ class DelegationRun:
                     f"the adapter emitted a {record.type} record, which only the runner makes",
                 )
                 return
-        self._emit(event)
+        self._emit(event, deliver=deliver)
 
     def _breach(self, kind: str, tool: str, reason: str) -> None:
         """Record that the adapter broke the runner's contract: a refusal with reason code
@@ -2587,7 +2627,7 @@ class DelegationRun:
         (tokens, tokens_basis), (cost, cost_basis) = settled
         return DelegateUsage(tokens, tokens_basis, cost, cost_basis)
 
-    def _emit(self, event: DelegateEvent) -> None:
+    def _emit(self, event: DelegateEvent, *, deliver: bool = True) -> None:
         if not issubclass(type(event), EVENT_CLASSES):
             return
         clean, problems = _sanitized(event)
@@ -2618,9 +2658,10 @@ class DelegationRun:
                     self._matched.add(record.sequence)
             if self._on_event is not None:
                 self._undelivered.append(record)
-        self._deliver()
+        if deliver:
+            self._deliver()
 
-    def _deliver(self) -> None:
+    def _deliver(self, published: Callable[[], None] | None = None) -> None:
         """Hand the recorded events to the host's ``on_event``, in their order, outside every
         lock of this run. One thread delivers at a time; another that finds it busy leaves its
         records to it. The thread settling the outcome delivers only after settlement, so a
@@ -2632,18 +2673,28 @@ class DelegationRun:
         and the outcome's own event log is complete: a host that needs every event reads
         ``outcome.events`` right after :meth:`wait`, not what ``on_event`` has collected."""
         if self._on_event is None:
+            if published is not None:
+                published()
             return
         me = threading.get_ident()
         with self._lock:
-            if (
+            deferred = (
                 self._settling == me
                 or me in self._handler_threads
                 or self._delivering not in (None, me)
-            ):
-                return
+            )
             outer = self._delivering is None
-            self._delivering = me
+            if not deferred:
+                self._delivering = me
+        if deferred:
+            if published is not None:
+                published()
+            return
         try:
+            # Claim delivery before releasing an adapter's publication reservation: its
+            # settling thread must not take over this thread's queued callback in that gap.
+            if published is not None:
+                published()
             while True:
                 with self._lock:
                     if not self._undelivered or self._settling == me:
