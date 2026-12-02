@@ -176,6 +176,10 @@ REASON_SYMLINK_ESCAPES: Final = "symlink_escapes"
 REASON_ACTION_BUDGET: Final = "action_budget_exhausted"
 REASON_RELATIVE_PATH: Final = "relative_path"
 REASON_UNINSPECTABLE: Final = "uninspectable"
+# The adapter broke the runner's contract (a host capability called without an approval, a
+# runner record it forged); and a host capability called after the runner stopped the session.
+REASON_ADAPTER_CONTRACT: Final = "adapter_contract"
+REASON_STOPPED: Final = "delegation_stopped"
 
 _POLICY_TEXT: dict[str, str] = {
     REASON_OUTSIDE_WORKSPACE: "It reaches outside the delegated workspace.",
@@ -195,6 +199,8 @@ _POLICY_TEXT: dict[str, str] = {
     REASON_RELATIVE_PATH: (
         "It names a relative path; name the absolute path inside the workspace instead."
     ),
+    REASON_ADAPTER_CONTRACT: "The host did not approve this call, so it is refused.",
+    REASON_STOPPED: "This delegation was stopped, so no host capability runs any more.",
 }
 
 ASK_PREFIX: Final = "needs a person's approval: "
@@ -1041,8 +1047,12 @@ class ExternalAgent(Protocol):
     action the harness is about to take: an adapter that cannot ask must not claim it did.
     ``emit`` receives the session's events. ``environment`` is the only part of the parent
     environment the harness's tools may receive. ``invoke`` routes a call of an offered host
-    capability back to the host. Provider authentication and session state stay inside the
-    adapter."""
+    capability back to the host, which runs it only for a call it approved through ``decide``,
+    with the same arguments, once. The runner does not trust the adapter to order its calls:
+    an ``action_id`` names what was approved under it, an action event counts as decided only
+    when it matches such an approval, and ``decision`` and ``budget_exhausted`` records come
+    only from the runner (``docs/delegation.md``). Provider authentication and session state
+    stay inside the adapter."""
 
     @property
     def name(self) -> str: ...
@@ -1664,6 +1674,48 @@ def _weaker(claimed: str, ceiling: str, order: Sequence[str]) -> str:
     return order[min(order.index(claimed), order.index(ceiling))]
 
 
+def _digest(value: object) -> str:
+    """A stable digest of a JSON-like value (keys sorted), to compare what was approved with
+    what is asked for or run."""
+    text = json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _action_digest(action: DelegateAction) -> str:
+    """What identifies an action beyond its id: its kind, tool and every claim it makes."""
+    return _digest(
+        {
+            "kind": action.kind,
+            "tool": action.tool,
+            "reads": list(action.reads),
+            "writes": list(action.writes),
+            "command": action.command,
+            "destinations": list(action.destinations),
+            "capability": action.capability,
+            "arguments": None if action.arguments is None else dict(action.arguments),
+        }
+    )
+
+
+@dataclass
+class _Approval:
+    """What the runner allowed: the action's kind, tool and claims (``digest``), and for a host
+    capability call the arguments that may run (``arguments``, the changed input when the host
+    changed it). ``confirming``: allowed with changed input, so the next ask under the same id
+    confirms the changed call instead of being a new action. ``reported`` and ``invoked``: an
+    action event, or a capability run, has used it (each at most once)."""
+
+    kind: str
+    tool: str
+    digest: str
+    capability: str | None = None
+    arguments: str | None = None
+    confirming: bool = False
+    reported: bool = False
+    invoked: bool = False
+    revoked: bool = False
+
+
 class DelegationRun:
     """One running delegation, from :func:`start_delegation`. :meth:`send_guidance`,
     :meth:`interrupt` and :meth:`close` may be called from any thread while another thread waits
@@ -1700,7 +1752,15 @@ class DelegationRun:
         self._lock = threading.Lock()
         self._events: list[EventRecord] = []
         self._refused: list[Refusal] = []
-        self._decided: set[str] = set()
+        # What the runner approved, by action id (an id reused for another action is another
+        # action), and the approved host capability calls (each may run once).
+        self._approved: dict[str, list[_Approval]] = {}
+        self._grants: list[_Approval] = []
+        self._matched: set[int] = set()  # action events that match an approval of their id
+        # The adapter broke the runner's contract (a capability run nobody approved, a runner
+        # record it forged): the result then claims no per-action control.
+        self._breaches: list[str] = []
+        self._stopped = False  # the runner stopped the session for a budget, or it ended
         self._allowed = 0  # distinct actions the host allowed (the action budget counts them)
         self._observed = 0  # actions the agent reported as taken
         self._usage: DelegateUsage | None = None
@@ -1717,7 +1777,7 @@ class DelegationRun:
             self._session = agent.start(
                 request,
                 self._decide,
-                self._emit,
+                self._agent_emit,
                 environment=dict(environment),
                 invoke=self._invoke,
             )
@@ -1727,6 +1787,26 @@ class DelegationRun:
             self._emit(FailedEvent(self._start_error))
 
     # -- callbacks the adapter calls, from any thread -------------------------------------
+
+    def _agent_emit(self, event: DelegateEvent) -> None:
+        """The emit the adapter gets. The runner's own records (``decision``,
+        ``budget_exhausted``) cannot come from it: such an event is dropped and recorded as a
+        breach of the runner's contract."""
+        if isinstance(event, (DecisionEvent, BudgetEvent)):
+            self._breach(
+                OTHER,
+                type(event).__name__,
+                f"the adapter emitted a {event.type} record, which only the runner makes",
+            )
+            return
+        self._emit(event)
+
+    def _breach(self, kind: str, tool: str, reason: str) -> None:
+        """Record that the adapter broke the runner's contract: a refusal with reason code
+        ``adapter_contract``, and no per-action control for the result."""
+        with self._lock:
+            self._breaches.append(reason)
+            self._refused.append(Refusal(kind, tool, reason, REASON_ADAPTER_CONTRACT, reason))
 
     def _emit(self, event: DelegateEvent) -> None:
         if not isinstance(event, EVENT_CLASSES):
@@ -1746,6 +1826,12 @@ class DelegationRun:
                 limit = self.request.budget.max_actions
                 if limit is not None and self._observed > limit and self._budget_stop is None:
                     self._budget_stop = BudgetEvent(ACTIONS, self._observed, limit)
+                # Decided only if it matches an approval under its id (kind and tool) that no
+                # earlier event used: one approval covers one reported action.
+                approval = self._unreported(clean)
+                if clean.decided and approval is not None:
+                    approval.reported = True
+                    self._matched.add(record.sequence)
         if self._on_event is not None:
             try:
                 self._on_event(record)
@@ -1762,18 +1848,45 @@ class DelegationRun:
         elif budget.max_cost is not None and cost is not None and cost > budget.max_cost:
             self._budget_stop = BudgetEvent("cost", cost, budget.max_cost)
 
+    def _unreported(self, event: ActionEvent) -> _Approval | None:
+        """The approval under the event's id with its kind and tool that no event used yet."""
+        for approval in self._approved.get(event.action_id, []) if event.action_id else []:
+            usable = not (approval.revoked or approval.reported)
+            if usable and (approval.kind, approval.tool) == (event.kind, event.tool):
+                return approval
+        return None
+
+    def _earlier(self, action: DelegateAction, digest: str) -> _Approval | None:
+        """The approval this ask continues, if any: the same action asked again under its id
+        (still unused), or the confirmation of an input the host changed. Anything else under a
+        reused id is a new action, judged and counted on its own."""
+        approvals = self._approved.get(action.action_id, []) if action.action_id else []
+        for approval in approvals:
+            unused = not (approval.revoked or approval.reported or approval.invoked)
+            if unused and approval.digest == digest:
+                return approval
+        for approval in approvals:
+            same = (approval.kind, approval.tool) == (action.kind, action.tool)
+            if same and approval.confirming and not approval.revoked:
+                return approval
+        return None
+
     def _decide(self, action: DelegateAction) -> ActionDecision:
         limit = self.request.budget.max_actions
+        digest = _action_digest(action)
         with self._lock:
-            again = bool(action.action_id) and action.action_id in self._decided
-            spent = limit is not None and not again and self._allowed >= limit
-        # An action already allowed (asked again about a changed input) is not counted twice.
+            earlier = self._earlier(action, digest)
+            spent = limit is not None and earlier is None and self._allowed >= limit
+        # An action already allowed (asked again, or confirming its changed input) is not
+        # counted twice; an id reused for another action counts as the new action it is.
         decision = _refuse(REASON_ACTION_BUDGET) if spent else self.policy.decide(action)
         summary = action.describe()
+        changed = decision.updated_input
+        runs = dict(changed) if changed is not None else action.arguments
         with self._lock:
-            if decision.allowed and not again:
-                self._allowed += 1
             if not decision.allowed:
+                if earlier is not None:
+                    earlier.revoked = True  # asked again and refused: nothing of it may run
                 self._refused.append(
                     Refusal(
                         action.kind,
@@ -1784,8 +1897,21 @@ class DelegationRun:
                         action.action_id,
                     )
                 )
-            elif action.action_id:
-                self._decided.add(action.action_id)
+            elif earlier is None:
+                self._allowed += 1
+                approval = _Approval(action.kind, action.tool, digest)
+                if action.action_id:
+                    self._approved.setdefault(action.action_id, []).append(approval)
+                if action.kind == TOOL_CALL and action.capability:
+                    self._grants.append(approval)
+                earlier = approval
+            else:
+                earlier.digest = digest
+            if decision.allowed and earlier is not None:
+                earlier.confirming = changed is not None
+                if action.kind == TOOL_CALL and action.capability:
+                    earlier.capability = action.capability
+                    earlier.arguments = _digest(None if runs is None else dict(runs))
         self._emit(
             DecisionEvent(
                 action.kind,
@@ -1800,6 +1926,12 @@ class DelegationRun:
         return decision
 
     def _invoke(self, name: str, arguments: Mapping[str, Any]) -> CapabilityResult:
+        """Run an offered host capability, only for a call the runner itself decided as allowed:
+        the same capability with the same arguments (by digest; the changed input when the host
+        changed it), each approval once, and not after the runner stopped the session. The seam
+        carries no action id (an SDK's in-process tool handler gets only the arguments), so the
+        approval is matched by capability and arguments. A call without one is refused and
+        recorded as a breach of the runner's contract by the adapter."""
         capability = self._offered.get(name)
         handler = self._handlers.get(name)
         if capability is None or handler is None:
@@ -1807,6 +1939,29 @@ class DelegationRun:
         problem = schema_error(capability.input_schema, dict(arguments), "arguments")
         if problem is not None:
             return CapabilityResult(problem, is_error=True)
+        wanted = _digest(dict(arguments))
+        with self._lock:
+            stopped = self._stopped or self._budget_stop is not None
+            grant = next(
+                (
+                    approval
+                    for approval in self._grants
+                    if approval.capability == name
+                    and approval.arguments == wanted
+                    and not (approval.invoked or approval.revoked)
+                ),
+                None,
+            )
+            if grant is not None and not stopped:
+                grant.invoked = True
+        if stopped:
+            reason = _reason(REASON_STOPPED)
+            with self._lock:
+                self._refused.append(Refusal(TOOL_CALL, name, name, REASON_STOPPED, reason))
+            return CapabilityResult(reason, is_error=True)
+        if grant is None:
+            self._breach(TOOL_CALL, name, f"host capability {name} was called without an approval")
+            return CapabilityResult(_reason(REASON_ADAPTER_CONTRACT), is_error=True)
         try:
             value = handler(arguments)
         except Exception as exc:  # noqa: BLE001 - a failing capability is an error result
@@ -1948,6 +2103,8 @@ class DelegationRun:
                 if stopping is not None:
                     if self._counts(stopping):
                         stop = stopping
+                        with self._lock:
+                            self._stopped = True  # no host capability runs after a budget stop
                         self._emit(stop)
                     self._stop(session)
                     stopped_at = now
@@ -1986,7 +2143,9 @@ class DelegationRun:
         if self._outcome is not None:
             return self._outcome
         raw, stop, final, end = self._await_result()
-        self._finished = True
+        with self._lock:
+            self._finished = True
+            self._stopped = True  # no host capability runs once the session is over
         delta, incomplete = self._inspect()
         violations = self.policy.check_delta(delta)
         with self._lock:
@@ -2014,16 +2173,19 @@ class DelegationRun:
         with self._lock:
             events = tuple(self._events)
             refused = tuple(self._refused)
-            decided = set(self._decided)
+            matched = set(self._matched)
+            breached = bool(self._breaches)
         counts: dict[str, int] = {}
         undecided = False
         for record in events:
             event = record.event
             if isinstance(event, ActionEvent):
                 counts[event.kind] = counts.get(event.kind, 0) + 1
-                undecided = undecided or not (event.decided and event.action_id in decided)
+                # Decided only when it matched an approval of the runner's own (its id, kind
+                # and tool, each approval once), whatever the event claims.
+                undecided = undecided or record.sequence not in matched
         control = _weaker(raw.control, self.capabilities.control_ceiling, CONTROL_LABELS)
-        if control == CONTROL_PER_ACTION and undecided:
+        if control == CONTROL_PER_ACTION and (undecided or breached):
             control = CONTROL_ENVIRONMENT_ONLY
         observation = _weaker(
             raw.observation, self.capabilities.observation_ceiling, OBSERVATION_LABELS
@@ -2051,7 +2213,9 @@ class DelegationRun:
             )
         consumed = Consumption(
             usage=usage,
-            wall_seconds=round(max(end - self._started, 0.0), 3),
+            # Never negative: the start is read before the session exists and the clock is
+            # monotonic; a negative span would be a broken runner, which Consumption refuses.
+            wall_seconds=round(end - self._started, 3),
             actions=sum(counts.values()) if observation == OBSERVATION_PER_ACTION else None,
         )
         result = replace(
@@ -2091,17 +2255,35 @@ class DelegationRun:
 
     def _inspect(self) -> tuple[WorkspaceDelta, str]:
         """The delta against the pre-run snapshot and why the post-run inspection was
-        incomplete (empty when it was not). Never raises. An incomplete inspection reports no
-        deletions: a path it did not reach cannot be told from a deleted one."""
+        incomplete (empty when it was not). Never raises. An inspection is incomplete when it
+        stopped at a cap, or met an entry it could not inspect (an unlistable directory, an entry
+        that vanished while it looked). A deletion it could not verify is not reported: after a
+        cap none is (a path it did not reach cannot be told from a deleted one); after an error,
+        none under the entry it could not inspect."""
         try:
             after = inspect_workspace(self.policy.root, self._limits)
         except Exception as exc:  # noqa: BLE001 - the outcome is still returned
             return WorkspaceDelta(), f"the inspection failed ({type(exc).__name__})"
         delta = workspace_delta(self._before.states, after.states)
-        if after.complete:
+        errors = after.errors
+        if after.complete and not errors:
             return delta, ""
-        kept = tuple(change for change in delta.changes if change.change != "deleted")
-        return WorkspaceDelta(kept), after.incomplete
+
+        def unverified(change: FileChange) -> bool:
+            if change.change != "deleted":
+                return False
+            if not after.complete:
+                return True
+            return any(
+                not path or change.path == path or change.path.startswith(path + "/")
+                for path in errors
+            )
+
+        kept = tuple(change for change in delta.changes if not unverified(change))
+        reasons = [after.incomplete] if after.incomplete else []
+        if errors:
+            reasons.append(f"{len(errors)} entries could not be inspected")
+        return WorkspaceDelta(kept), "; ".join(reasons)
 
     def _over_budget(self, usage: DelegateUsage, recorded: set[str]) -> list[tuple[str, str]]:
         """Each final usage figure over its limit, with a sentence naming its basis; recorded as

@@ -81,6 +81,21 @@ class Call:
 
 
 @dataclass(frozen=True)
+class RawCall:
+    """Call a host capability through ``invoke`` without asking first (a buggy adapter)."""
+
+    capability: str
+    arguments: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class Emit:
+    """Emit any event as it is (an adapter reporting whatever it likes)."""
+
+    event: Any
+
+
+@dataclass(frozen=True)
 class Usage:
     usage: DelegateUsage
 
@@ -287,6 +302,10 @@ class FakeSession:
                 self._write(step.path, step.content)
             elif isinstance(step, Effect):
                 step.effect(self.request.workspace)
+            elif isinstance(step, RawCall):
+                self.capability_results.append(self.invoke(step.capability, step.arguments))
+            elif isinstance(step, Emit):
+                self.emit(step.event)
             elif isinstance(step, Call):
                 action = DelegateAction(
                     TOOL_CALL,

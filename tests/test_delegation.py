@@ -707,8 +707,9 @@ def test_the_action_budget_refuses_further_actions_where_the_agent_asks_first(wo
 
 
 def test_an_action_asked_about_twice_counts_once(workspace):
+    # Asked about twice before it runs (a hook and a permission callback, say): one action.
     agent = FakeExternalAgent(
-        [Act(write("src/a.py", "w1")), Act(write("src/a.py", "w1")), Finish()]
+        [Act(write("src/a.py", "w1"), emit_event=False), Act(write("src/a.py", "w1")), Finish()]
     )
     request = request_for(workspace, budget=DelegationBudget(max_actions=1))
     outcome = run_delegation(agent, request, make_mandate())

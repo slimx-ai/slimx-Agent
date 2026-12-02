@@ -119,14 +119,20 @@ def test_a_limit_is_inclusive_a_figure_exactly_at_it_is_within(workspace):
         request(workspace, max_wall_seconds=10.0),
         make_mandate(),
     )
+    real = run._started
     try:
-        run._started = 1000.0  # a clock reading where the sums below are exact
+        # A start where the sums below are exact; the real one is back before the run ends, so
+        # the test does not depend on how far the machine's monotonic clock has run.
+        run._started = 1000.0
         assert run._crossed(1010.0) == ()
         (late,) = run._crossed(1010.001)
         assert (late.limit, late.value, late.maximum) == ("wall_seconds", 10.001, 10.0)
     finally:
+        run._started = real
         run.close()
-        run.wait()
+        outcome = run.wait()
+    assert outcome.result.consumed.wall_seconds is not None
+    assert outcome.result.consumed.wall_seconds >= 0
 
 
 def test_every_limit_passed_is_named_once(workspace):

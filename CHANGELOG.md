@@ -696,6 +696,20 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     control's `CLAUDE.md` is inert, only transcript entries the model did not write count, and
     a ROOT with a `CLAUDE.md` in it or above it is refused. The docs say that any `base_url`,
     even the default endpoint's, leaves a cost budget unenforced.
+  - The runner no longer trusts an adapter to order its calls (review of the pull request's
+    second head). `invoke` runs a host capability only for a call the runner itself approved,
+    with the same arguments, once, and not after a budget stop or the session's end; a call
+    without an approval is refused and recorded with the new reason code `adapter_contract`
+    (one after a stop as `delegation_stopped`), and the result then claims no `per_action`
+    control. An action id names what was approved under it: the same action asked about again
+    before it ran, or the confirmation of a changed input, is one action; anything else under
+    that id, or the same action after it ran, is a new action, judged and counted. An `action`
+    event is decided only if it matches an approval under its id (kind and tool, one event per
+    approval). `decision` and `budget_exhausted` records from the adapter are dropped and
+    recorded as `adapter_contract`. A post-run inspection that meets an entry it cannot inspect
+    is incomplete (`inspection_incomplete`), and deletions under that entry are not reported.
+    `consumed.wall_seconds` is never clamped: a negative span can only come from a broken
+    runner, and `Consumption` refuses it.
 
 ### Changed
 

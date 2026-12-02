@@ -55,6 +55,36 @@ the host's answer for an action the harness is about to take (`ActionDecision.al
 offers `send_guidance`, `interrupt`, `wait(timeout)` and `close`. Authentication and session
 state stay inside the adapter.
 
+The runner does not trust an adapter to order its calls; these rules are the runner's, not the
+adapter's:
+
+- `invoke` runs a host capability only for a call the runner itself decided as allowed: the
+  same capability with the same arguments (compared by digest; the changed input, when the host
+  changed it), each approval once, and never after the runner stopped the session for a budget
+  or the session ended. The seam carries no action id (an SDK's in-process tool handler is given
+  only the arguments), so the approval is matched by capability and arguments. A call without
+  one is refused (`adapter_contract`), recorded in `refused`, and the result claims no
+  `per_action` control; one after a stop is refused as `delegation_stopped`.
+- An action id names what was approved under it (kind, tool and a digest of every claim). The
+  same action asked about again before it ran (a hook and a permission callback, say) is one
+  action, and so is the confirmation of an input the host changed; anything else under that id,
+  or the same action again after it ran, is a new action, judged and counted on its own.
+- An `action` event is decided only when it matches an approval the runner made under its id,
+  with the same kind and tool, and each approval covers one event; the event's own `decided`
+  flag is not proof. Any other event withdraws `per_action` control.
+- `decision` and `budget_exhausted` records are the runner's own: from the adapter they are
+  dropped, recorded as `adapter_contract`, and the result claims no `per_action` control.
+
+What the runner still takes on the adapter's word (recorded limits): how it classifies a harness
+call into an action's claims (the runner judges the claims; the delta check catches a wrong
+one's file changes inside the workspace afterwards, nothing catches a wrong read, command or
+destination); that a tool the harness runs itself was asked about before it ran (the runner
+sees only the events, and an event that matches no approval withdraws `per_action`); how many
+actions an agent that does not ask reports (its action budget counts those reports); usage
+figures and their basis; when it emits its terminal event (the wall clock is judged there);
+that guidance it reports delivered was handed over; the resume token it returns; and its static
+capabilities, which cap every label.
+
 ## The policy
 
 `DelegatePolicy(mandate, workspace, capabilities=..., asker=None)` decides each action with the
@@ -123,7 +153,8 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    cannot inspect, refuses to start;
 4. starts the session with the policy as `decide`, records every decision, refusal and event
    (bounded and redacted), and routes capability calls to host handlers, checking each call
-   against the capability's schema again;
+   against the capability's schema again and against its own approvals (the adapter seam,
+   above);
 5. enforces `max_wall_seconds` itself and interrupts once a reported `max_tokens` or `max_cost`
    is passed (an agent that cannot be interrupted is closed; one that does not stop within the
    grace period is closed, then given up as `did_not_stop`, and the usage it had reported
@@ -151,10 +182,13 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    it looked, an unlistable directory), a link pointing outside the workspace, or a change the
    file rule or the level gate would have asked about (unless a person approved that file) is a
    violation. A violation marks the result `failed` (`policy_violation`) and the delta stays in
-   the workspace for inspection. The inspection never raises: past a cap it stops, the result is
-   `failed` (`inspection_incomplete`, "the workspace could not be fully inspected"), and the
-   delta and violations cover what was inspected (an incomplete inspection reports no deletions,
-   since a path it did not reach cannot be told from a deleted one);
+   the workspace for inspection. The inspection never raises. It is incomplete when it stops at
+   a cap, or meets an entry it cannot inspect (an unlistable directory, an entry that vanished
+   while it looked): the result is then `failed` (`inspection_incomplete`, "the workspace could
+   not be fully inspected"), and the delta and violations cover what was inspected. A deletion
+   it could not verify is not reported: after a cap none is, since a path it did not reach
+   cannot be told from a deleted one, and after an entry it could not inspect, none under that
+   entry (the entry itself is still a violation, `uninspectable`);
 7. checks the final usage against `max_tokens` and `max_cost`: a figure over its limit (a lower
    bound over it included) is recorded (`over_budget`, a `budget_exhausted` event, the error
    naming its basis), and a session that otherwise completed is `failed` (`over_budget`). For a
@@ -164,8 +198,9 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    limit) is named in `unenforced_budgets`: that budget could not be enforced, and the parent's
    remainder for it becomes unknown;
 8. completes the result from its own records and lowers each label: `control` never above the
-   agent's static ceiling, and `per_action` only when every observed action matches a decision
-   the runner made (an adapter's own claim is not proof); `observation` never above the agent's
+   agent's static ceiling, and `per_action` only when every observed action matches an approval
+   the runner made (its id, kind and tool, each approval once; an adapter's own claim is not
+   proof) and the adapter broke none of the seam's rules; `observation` never above the agent's
    ceiling.
 
 Guidance is never silently dropped: when the agent cannot take guidance while it runs, or the
