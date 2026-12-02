@@ -108,7 +108,7 @@ from slimx_agent.objective import (
     PAUSE_REPEATED_ACTION,
     PAUSE_UNPERSISTED_ACTIONS,
     REASON_NOT_RUN_REPEATED,
-    SAME_AS_REF,
+    REPEAT_OF_REF,
     AdmissionRefused,
     Decider,
     DeciderBudgetExhausted,
@@ -168,9 +168,6 @@ _MAX_DETAIL_CHARS: Final = 2_000
 # and ``direct_count`` (the files it changed in the workspace, kept or directly) when its report
 # is complete, else ``"unknown"``.
 WORKSPACE_CHANGED: Final = "workspace_changed"
-# Output references left out of an outcome: new on every run of an action (the stored
-# observation), or naming the identical earlier action an answer was taken from.
-_NOT_OUTCOME: Final = frozenset({OBSERVATION_REF, SAME_AS_REF})
 _NOT_RUN_REASON: Final = (
     "Not run: the same action already ran and nothing has changed since; the decider is asked "
     "to reflect instead."
@@ -182,10 +179,11 @@ def _fixed_l0(descriptor: ActionDescriptor) -> bool:
     return descriptor.level == EffectLevel.L0 and descriptor.derive is None
 
 
-def _answered_from(step: Any) -> bool:
-    """Whether a host answered this action from an identical earlier one (``same_as``)."""
+def _repeats_earlier(step: Any) -> bool:
+    """Whether a host names this action a repeat of an identical earlier one on a world that
+    had not changed since (``repeat_of``): it ran, and adds no outcome of its own."""
     refs = getattr(step, "output_refs", None)
-    return isinstance(refs, dict) and isinstance(refs.get(SAME_AS_REF), str)
+    return isinstance(refs, dict) and isinstance(refs.get(REPEAT_OF_REF), str)
 
 
 # Statuses of an action that has not started: guidance supersedes every one of them.
@@ -912,14 +910,15 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         repeating it with the same outcome is no progress, whatever happened in between."""
         self._advance_epochs(run, steps)
         seen: set[str] = set()
-        # An action the engine did not run, or one a host answered from an identical earlier
-        # action on an unchanged world (``same_as``), adds no outcome of its own.
+        # An action the engine did not run, or one a host names a repeat of an identical earlier
+        # action on an unchanged world (``repeat_of``), adds no outcome of its own: the repeat
+        # counts as no progress whatever it reported.
         settled = (
             each
             for each in steps
             if each.status in _SETTLED_OBJECTIVE
             and str(each.id) not in self.unrun
-            and not _answered_from(each)
+            and not _repeats_earlier(each)
         )
         for step in settled:
             entry = self._entry(run, step)
@@ -930,11 +929,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
 
     def _entry(self, run: RunT, step: StepT) -> list[Any]:
         """One settled action's outcome: type, arguments digest, status, output references
-        without the fresh observation reference (or the earlier action an answer was taken
-        from), and the digest of what it observed."""
+        without the fresh observation reference, and the digest of what it observed."""
         refs = getattr(step, "output_refs", None)
         kept = (
-            {key: value for key, value in refs.items() if key not in _NOT_OUTCOME}
+            {key: value for key, value in refs.items() if key != OBSERVATION_REF}
             if isinstance(refs, dict)
             else refs
         )

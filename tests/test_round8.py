@@ -1,6 +1,6 @@
 """Native finishing: spending model calls on progress. The working set follows what a
 command's report says, never what its runner attests; an identical command on an unchanged
-workspace is answered from its earlier result; the standing evidence (the files the run
+workspace runs again and counts as no progress; the standing evidence (the files the run
 changed, the last result of each command, a passed finish check) is stated near the end of
 every request; a stall gets one reflection turn before it pauses; a resumed drive keeps what
 the host shows unchanged; an interrupt is recorded on the run."""
@@ -21,7 +21,7 @@ from test_reference import MODES, OBJECTIVE, ScriptedModel, _user, finish, say
 from slimx_agent import contracts
 from slimx_agent.actions import ActionCatalog
 from slimx_agent.capabilities import command
-from slimx_agent.capabilities.command import CommandMemory, CommandRequest, CommandResult
+from slimx_agent.capabilities.command import CommandRepeats, CommandRequest, CommandResult
 from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.contracts import GRANTABLE_TOOLS
 from slimx_agent.model import ActionCall, ModelRefused, ModelReply
@@ -96,10 +96,10 @@ def test_a_command_that_kept_nothing_leaves_the_working_set_in_place(ws):
     assert "ALPHA = 1" in seen[0]  # no re-read needed after the check ran on a copy
 
 
-# --------------------------------------------------------------------------- command memory
+# --------------------------------------------------------------------------- repeated commands
 
 
-def test_an_identical_command_on_an_unchanged_workspace_is_answered_from_its_result(ws, tmp_path):
+def test_an_identical_command_on_an_unchanged_workspace_runs_and_is_named_a_repeat(ws, tmp_path):
     runner = ScriptedRunner({CHECK_LINE: unittest_check})
     state = tmp_path / "state"
     model = ScriptedModel(
@@ -115,11 +115,14 @@ def test_an_identical_command_on_an_unchanged_workspace_is_answered_from_its_res
         state_dir=state,
     )
     first, second, *_ = [s for s in _steps(state) if s.type == "run_command"]
-    assert second.output_refs["same_as"] == first.id  # not run again
-    assert second.output_refs["exit_code"] == first.output_refs["exit_code"] == 0
-    assert "(not run again: this exact command already ran as #1" in _user(model.requests[2])
-    # Only the host's finish check ran the command a second time: it always runs.
-    assert [request.shown for request in runner.requests] == [CHECK_LINE, CHECK_LINE]
+    assert second.output_refs["repeat_of"] == first.id  # it ran, and is named a repeat
+    assert second.output_refs["repeat_exit_code"] == first.output_refs["exit_code"] == 0
+    assert second.output_refs["repeat_output"] == "identical"
+    evidence = _section(model.requests[2], EVIDENCE)
+    assert "it ran again: the same command ran as #1 on the same workspace content" in evidence
+    assert "(exit 0 then exit 0; output identical)" in evidence
+    # Both runs of the agent and the host's finish check ran the command.
+    assert [request.shown for request in runner.requests] == [CHECK_LINE] * 3
 
 
 def test_a_change_in_between_makes_the_command_run_again(ws, tmp_path):
@@ -144,37 +147,37 @@ def test_a_change_in_between_makes_the_command_run_again(ws, tmp_path):
         state_dir=state,
     )
     commands = [s for s in _steps(state) if s.type == "run_command"]
-    assert len(runner.requests) == 2 and "same_as" not in commands[1].output_refs
+    assert len(runner.requests) == 2 and "repeat_of" not in commands[1].output_refs
 
 
-def test_the_memory_keeps_only_what_left_the_workspace_as_it_was(tmp_path):
+def test_only_a_run_that_changed_nothing_can_be_repeated(tmp_path):
     prints = iter(["a", "a", "a", "b", "b", "b"])
-    memory = CommandMemory(lambda: next(prints))
+    repeats = CommandRepeats(lambda: next(prints))
     plain = CommandRequest(argv=("make",), shown="make")
     fetching = CommandRequest(argv=("curl", "x"), shown="curl x", network="fetch")
     done = CommandResult(0, False, "ok", 2)
-    memory.remember(plain, done, "a", "a", "s1", "text", {"exit_code": 0})
-    assert memory.recall(plain, memory.fingerprint()) is not None  # "a": the same workspace
-    memory.remember(fetching, done, "a", "a", "s2", "text", {})
-    assert memory.recall(fetching, "a") is None  # egress is never answered from memory
-    memory.remember(plain, done, "a", "b", "s3", "text", {})  # it changed the workspace
-    assert memory.recall(plain, "a") is None and memory.recall(plain, "b") is None
-    memory.remember(plain, CommandResult(None, True, "", 0), "b", "b", "s4", "t", {})
-    assert memory.recall(plain, "b") is None  # a timed-out command is not remembered
-    failing = CommandMemory(lambda: (_ for _ in ()).throw(OSError("unreadable")))
-    assert failing.fingerprint() is None and failing.recall(plain, None) is None
+    assert repeats.record(plain, done, "a", "a", "s1")
+    assert repeats.earlier(plain, repeats.fingerprint()) is not None  # "a": the same workspace
+    assert not repeats.record(fetching, done, "a", "a", "s2")
+    assert repeats.earlier(fetching, "a") is None  # egress is never a repeat
+    assert not repeats.record(plain, done, "a", "b", "s3")  # it changed the workspace
+    assert repeats.earlier(plain, "a") is None and repeats.earlier(plain, "b") is None
+    assert not repeats.record(plain, CommandResult(None, True, "", 0), "b", "b", "s4")
+    assert repeats.earlier(plain, "b") is None  # a timed-out run cannot be repeated
+    failing = CommandRepeats(lambda: (_ for _ in ()).throw(OSError("unreadable")))
+    assert failing.fingerprint() is None and failing.earlier(plain, None) is None
 
 
-def test_an_answer_from_memory_counts_as_no_progress(ws):
-    # The same passing command, again and again: answered from memory, a repeat; the decider
-    # gets one reflection turn, and repeating it once more pauses without running it.
+def test_a_repeated_command_counts_as_no_progress(ws):
+    # The same passing command, again and again: each run executes and repeats the first; the
+    # decider gets one reflection turn, and repeating it once more pauses without running it.
     model = ScriptedModel([say("actions", RUN_CHECK)] * 6, CAPS)
     runner = ScriptedRunner({CHECK_LINE: unittest_check})
     outcome = run_objective(
         OBJECTIVE, workspace=ws, model=model, mandate=_checked(), runner=runner, check=CHECK
     )
     assert outcome.reason_code == "repeated_action"
-    assert len(runner.requests) == 1 and outcome.actions <= 3
+    assert len(runner.requests) == outcome.actions == 2  # every run executed
 
 
 # --------------------------------------------------------------------------- standing evidence
@@ -214,9 +217,9 @@ def test_the_evidence_states_a_passed_check_on_the_current_content(ws):
     )
     after_write, after_check, after_second_write = seen
     assert 'Files this run changed (newest first): "a.py" (#1)' in after_write
-    assert "on the current content (current)" in after_check
+    assert "workspace unchanged since" in after_check
     assert 'finish check ("python -m unittest -q") passed on the current content' in after_check
-    assert "before a later change" in after_second_write and "passed" not in after_second_write
+    assert "workspace changed since" in after_second_write and "passed" not in after_second_write
 
 
 def test_a_resumed_drive_keeps_what_the_host_shows_unchanged(ws, tmp_path):
@@ -243,7 +246,7 @@ def test_a_resumed_drive_keeps_what_the_host_shows_unchanged(ws, tmp_path):
     run_objective(OBJECTIVE, workspace=ws, model=again, runner=runner, resume=True, **options)
     request = again.requests[0]
     assert "ALPHA" not in _section(request, FILES)
-    assert "before a later change" in _section(request, EVIDENCE)
+    assert "workspace changed since" in _section(request, EVIDENCE)
 
 
 # --------------------------------------------------------------------------- reflection
@@ -607,7 +610,7 @@ def test_command_identities_and_results_that_are_not_evidence():
     state = native._State(mode="actions")
     refs = {"workspace_changed": "listed", "changed_count": 0, "deleted_count": 0}
     custom = {"n": 1, "name": "custom_tool", "status": "completed"}
-    assert decider._track_command(state, {"name": "custom_tool"}, custom, refs, "") == ""
+    decider._track_command(state, {"name": "custom_tool"}, custom, refs)
     assert state.commands == {}  # a result with no command line is not evidence
     for n in range(25):
         decider._track_command(
@@ -615,7 +618,6 @@ def test_command_identities_and_results_that_are_not_evidence():
             {"name": "run_command", "command": f"make {n}"},
             {"n": n, "name": "run_command", "status": "completed"},
             {**refs, "exit_code": 0},
-            "",
         )
     assert len(state.commands) == 20 and "make 0" not in state.commands
 

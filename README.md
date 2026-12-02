@@ -212,30 +212,33 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   is read again.
 - **Finishing on evidence.** Near the end of every request the strategy states where the work
   stands, from the run's own records: the files the run changed, the last result of each
-  distinct command and whether it ran on the current content, and, when the host's finish check
-  passed on the current content, that the agent may finish. That section holds only what the
-  host computed (step numbers, exit codes, whether a result is current), every file name and
+  distinct command and whether the workspace has changed since it ran, and, when the host's
+  finish check passed on the current content, that the agent may finish. That section holds
+  only what the host computed (step numbers, exit codes, enumerated words), every file name and
   command line as a JSON string, and no command output (the output is in the fenced
   observations); the sentence that the check passed comes only from the host's own check line
-  and result. A result stops being current after any change the run knows of, and when the
-  host's fingerprint moved with no change the run knows of. A command identical to one that
-  already ran (same words, directory, environment, `apply` and wall limit, no network, under the
-  same mandate) is not run again while the workspace is unchanged: its earlier result is
-  returned, saying in its own text that it was not run again and which step it repeats
-  (`same_as`), and it counts as no progress. The report is the first authority and the
-  fingerprint the second: a command is remembered only when its report is complete and names
-  no change and the fingerprint did not move, and anything that reports or may make a change (a
-  write, an edit, a command that reports one or fails) drops everything remembered. The
-  fingerprint covers every path and its type (directories, empty ones included), permission
-  bits and modification times (so a `touch` that changes no byte still counts), file content
-  and link targets (links to files or directories, never followed); inside
-  `.git`, `node_modules` and the other metadata directories, size and modification time stand
-  for content. It is bounded at 20,000 entries and 128 MiB of content (about 0.7 s per
-  fingerprint at the bound; it is taken before and after each command and once per decision):
-  past the bound the memory is off for the run and every command runs. The host's own finish
-  check always runs, and its "unchanged workspace" test uses the same fingerprint, without the
-  bound. A reply may batch up to eight reads beside its four other actions, and reads asked
-  beside other actions are answered in the next request.
+  and result. The workspace has changed since a result after any change the run knows of, and
+  when the host's fingerprint moved with no change the run knows of. Every allowed command
+  runs: nothing is ever answered from an earlier result. A command identical to one that
+  already ran (same words, directory, environment, `apply` and wall limit, no network, under
+  the same mandate) on a workspace the host's fingerprint shows unchanged since that run is a
+  **repeat**: it runs, its output is shown as usual, the evidence states that it ran again, as
+  which earlier step, both exit codes and whether the output is identical or different, and it
+  counts as no progress for the stall rule whatever it printed. The report is the first
+  authority and the fingerprint the second: a run can be repeated only when its report is
+  complete and names no change and the fingerprint did not move, and anything that reports or
+  may make a change (a write, an edit, a command that reports one or fails) means no later run
+  is a repeat of an earlier one. The fingerprint covers every path and its type (directories,
+  empty ones included), permission bits and modification times (so a `touch` that changes no
+  byte still counts), file content and link targets (links to files or directories, never
+  followed); inside `.git`, `node_modules` and the other metadata directories, size and
+  modification time stand for content. It is bounded at 20,000 entries and 128 MiB of content
+  (about 0.7 s per fingerprint at the bound; it is taken before and after each command and once
+  per decision): past the bound, recognition and the view are off for the run, and the stall
+  rule compares outcomes alone. The host's own finish check always runs, and its "unchanged
+  workspace" test uses the same fingerprint, without the bound. A reply may batch up to eight
+  reads beside its four other actions, and reads asked beside other actions are answered in the
+  next request.
 - **Requests that fit the model.** Every request the native strategy sends is assembled
   against one budget (the model's context less its output reserve), counting its system and
   user text and, with native action calls, its tool schemas, at three characters per token
@@ -255,11 +258,15 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   which a read is new information; a refused or skipped action, a command that reports it
   changed nothing, and a note identical to one already recorded do not. So a loop that repeats
   an outcome (of writes, edits, commands or refusals) pauses (`repeated_action` or
-  `no_progress`) within a few actions; a loop whose outcome differs every time (a write with a
-  counter, a command that prints the time) is new each time, and the run's budgets bound it.
+  `no_progress`) within a few actions, and so does a loop of a command repeated on an unchanged
+  workspace (one that prints the time, or reads something outside the workspace), since such a
+  repeat counts as no progress whatever it printed; a loop whose outcome differs every time
+  because it changes the workspace (a write with a counter) is new each time, and the run's
+  budgets bound it.
   Before such a pause the agent gets one reflection turn: its request (purpose `reflect`) says
   what stalled and asks it to finish if the objective is met, take a different action, or ask a
-  member. Actions repeated with nothing changed since they ran are never run: they are skipped
+  member. A decision whose actions all already ran under the same progress signature (the
+  engine's own record that nothing has changed since) is not run: its actions are skipped
   (`repeated_action`), before the reflection and at the pause alike, so a resume never runs
   them. If nothing changes in the reflection turn, the run pauses. It is one turn per stall,
   counted as a decision and a model call, so a stall costs at most one more call than without
@@ -267,7 +274,7 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   A resume of a stalled run gets no new allowance: a stall of writes, edits or commands that
   had its reflection pauses again at once (`no_progress`, with no model call) unless a member
   gave guidance; a drive is a new epoch for reads only (files may have changed between drives),
-  so a read stall becomes a new stall, with its own one reflection, ended within a few
+  so a read stall gets one new reflection per resume, as a new stall ended within a few
   decisions. The run's budgets (actions, decisions, model calls) count across resumes.
 - **Names and bytes.** A file name that is not valid UTF-8 is listed escaped and marked, and
   cannot be read or written. On a case-insensitive or normalizing filesystem, a spelling that
@@ -294,16 +301,33 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   - A runner call abandoned after its wall limit plus the grace is not cancelled: it can still
     change the workspace, and the process's exit can cut it off in the middle of a change.
   - A runner that reports fewer changes than it made cannot be detected by the package; the
-    working set then trusts a report that is wrong, unless the host's fingerprint shows the
+    working set then trusts a report that is wrong where the host's fingerprint cannot see the
     change.
-  - The command memory trusts a command's declared `network`, and the example runner does not
-    enforce `none`.
-  - A flaky command, or one whose result depends on something outside the workspace (the time,
-    a service, files elsewhere), is not run again on an unchanged workspace unless its line or
-    its environment changes.
-  - An answer from the command memory is journaled as a completed step with `same_as`, and it
-    counts against `max_actions`.
-  - A reflection turn that only repeats earlier actions pauses the run at once.
+  - A command repeated on a workspace the fingerprint shows unchanged counts as no progress
+    whatever it printed, so a loop of a command whose result depends on something outside the
+    workspace (the time, a service, a file elsewhere) pauses after one reflection; guidance, or
+    a change in the workspace, lets it go on. A command that declares egress (`network` other
+    than `none`) is never a repeat, and that declaration is taken as given.
+  - The fingerprint does not see ownership, extended attributes or ACLs, inode or hard-link
+    identity, a same-size rewrite with its modification time restored inside the metadata
+    directories or of an unreadable file, the contents of unreadable directories, changes finer
+    than the filesystem's timestamp resolution, or anything outside the workspace.
+  - The fingerprint is bounded at 20,000 entries or 128 MiB of content: past it, repeat
+    recognition and the strategy's view of the workspace are off for the run. A fingerprint
+    near the bound took about 0.7 s. The finish check's digest (`workspace_digest`) has no bound
+    and reads each file whole.
+  - With a runner that runs commands in the workspace itself, a finish check that rewrites a
+    file, even with identical bytes (a test cache), moves the fingerprint on every run, so every
+    finish queues the check again and the finish is never verified (the run pauses
+    `finish_deferred`). The runner contract requires that a command run without `apply` keeps
+    no change, modification times and permission bits included.
+  - Untrusted file names and command lines in the standing evidence are JSON strings: quoted,
+    but still readable, with characters outside ASCII as `\u` escapes.
+  - A reflection turn that only repeats earlier actions pauses the run at once, even when the
+    repeat is a revert.
+  - `command.pack(..., bounded=False)` is for a library host only (the reference host always
+    waits bounded): there is no wall bound, so a runner that never returns hangs the drive, and
+    an interrupt leaves the step in progress.
   - What the runner does is the runner's: the example runner's commands can start their own
     session (`setsid`) and outlive its kill, read any file you can, and cross mount points in
     its copy.
@@ -328,7 +352,6 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   - `resolve --happened` records the member's word, not a verification.
   - Mount points inside the workspace are crossed by listing and search, and a directory above
     the one being walked that is renamed during a walk carries the operation along with it.
-  - Nothing after commit `e8776d7d` has been run against a real model yet.
 - **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
   arguments, so a `write_file` step holds the content it writes) and the engine's events (the
   run's whole configuration among them, at its creation, every resume and every revision); the

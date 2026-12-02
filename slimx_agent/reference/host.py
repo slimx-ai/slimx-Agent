@@ -28,7 +28,7 @@ from slimx_agent.capabilities.base import ObservationSink, Pack
 from slimx_agent.capabilities.command import (
     DEFAULT_WALL_SECONDS,
     RUNNER_FAULT,
-    CommandMemory,
+    CommandRepeats,
     CommandRequest,
     CommandRunner,
     run_observed,
@@ -58,7 +58,7 @@ COMMAND_GRANT: Final = "code_write"
 _SETTLED: Final = frozenset({"completed", "failed", "skipped"})
 
 
-# The most a bounded fingerprint covers (the command memory's and the strategy's view): entries
+# The most a bounded fingerprint covers (repeat recognition's and the strategy's view): entries
 # walked (files, directories and links, metadata directories included) and file content read.
 # Past either, no bounded fingerprint is taken (:class:`WorkspaceTooLarge`).
 FINGERPRINT_MAX_ENTRIES: Final = 20_000
@@ -165,16 +165,16 @@ def finish_check_pack(
     *,
     wall_seconds: int = DEFAULT_WALL_SECONDS,
     remaining: Callable[[], float | None] = lambda: None,
-    memory: CommandMemory | None = None,
+    repeats: CommandRepeats | None = None,
     mandate_for: Callable[[Any], Mandate] | None = None,
 ) -> Pack:
     """The host's own ``finish_check`` action: the runner runs exactly the configured command
     (no arguments, so nothing can be appended to it) and keeps no file change. Only the host
     proposes it; the decider is told it is not available. The wait for the runner is bounded
-    and its report checked as for ``run_command``. The check always runs; with ``memory`` its
-    result is remembered under the run's mandate (``mandate_for``), so the agent running the
-    same command line on the same workspace under the same mandate is answered from it
-    (:class:`~slimx_agent.capabilities.command.CommandMemory`)."""
+    and its report checked as for ``run_command``. The check always runs; with ``repeats`` its
+    run is recorded under the run's mandate (``mandate_for``), so a run of the same command
+    line on the same workspace under the same mandate is recognised as a repeat of it
+    (:class:`~slimx_agent.capabilities.command.CommandRepeats`)."""
     argv = tuple(check)
     descriptor = ActionDescriptor(
         name=FINISH_CHECK,
@@ -205,8 +205,7 @@ def finish_check_pack(
             observations,
             step,
             remaining=remaining,
-            memory=memory,
-            reuse=False,
+            repeats=repeats,
             scope=mandate_for(run).digest() if mandate_for is not None else "",
         )
 

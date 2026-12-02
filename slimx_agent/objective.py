@@ -247,11 +247,14 @@ MAX_OBSERVATION_TEXT: Final = 16_000
 # Such a reference is new on every run of an action, so the derived progress signature leaves
 # it out and digests the host's observation text instead.
 OBSERVATION_REF: Final = "observation"
-# The output-reference key under which a handler that answered an action from an identical
-# earlier one, on a world it knows has not changed since (a command on an unchanged workspace),
-# names that earlier action. The engine leaves it out of an outcome too, so such an answer is the
-# earlier outcome again: no progress, like reading an unchanged file.
-SAME_AS_REF: Final = "same_as"
+# The output-reference key under which a handler names an identical earlier action that ran on a
+# world it knows has not changed since (a command on an unchanged workspace): the action ran
+# again, and the engine leaves it out of the progress signature, so it counts as no progress
+# whatever it reported. Beside it, the earlier action's exit code and whether the output was
+# ``identical`` or ``different`` (facts the handler computed, for the decider).
+REPEAT_OF_REF: Final = "repeat_of"
+REPEAT_EXIT_REF: Final = "repeat_exit_code"
+REPEAT_OUTPUT_REF: Final = "repeat_output"
 # The reason code of an action the engine did not run because the decider proposed it again
 # with nothing changed since it ran (the decider is asked to reflect instead: see
 # ``DecisionContext.reflection``).

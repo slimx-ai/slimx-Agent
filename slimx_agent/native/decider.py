@@ -94,7 +94,9 @@ from slimx_agent.objective import (
     FINISH,
     MAX_RATIONALE_CHARS,
     PAUSE_REPEATED_ACTION,
-    SAME_AS_REF,
+    REPEAT_EXIT_REF,
+    REPEAT_OF_REF,
+    REPEAT_OUTPUT_REF,
     DeciderBudgetExhausted,
     Decision,
     DecisionContext,
@@ -118,8 +120,11 @@ WORKSPACE_CHANGED: Final = "workspace_changed"
 # sets it when the host computes one), and the content digest a read reports.
 WORKSPACE_REF: Final = "workspace"
 _CONTENT_REF: Final = "sha256"
-# Output references a log line leaves out (digests, and the earlier action an answer reused).
-_UNSHOWN_REFS: Final = frozenset({WORKSPACE_REF, _CONTENT_REF, SAME_AS_REF})
+# Output references a log line leaves out (digests, and a repeat's facts, which it states in its
+# own words).
+_UNSHOWN_REFS: Final = frozenset(
+    {WORKSPACE_REF, _CONTENT_REF, REPEAT_OF_REF, REPEAT_EXIT_REF, REPEAT_OUTPUT_REF}
+)
 # The actions whose results are command results (their last result per command is evidence).
 _COMMANDS: Final = frozenset({"run_command", "finish_check"})
 _CHECK_KEY: Final = "check"
@@ -318,7 +323,8 @@ class NativeDecider[RunT, StepT]:
     ``workspace``: an optional probe of the workspace as it is now (:class:`WorkspaceView`),
     taken once per decision: with it, the files read in an earlier drive (or before a change
     the run cannot list) stay in the working set when their content is unchanged, and a
-    fingerprint that moved with no change the run knows of makes no command result current;
+    fingerprint that moved with no change the run knows of means the workspace has changed since
+    every earlier command result;
     without it, those files are dropped."""
 
     def __init__(
@@ -739,9 +745,11 @@ class NativeDecider[RunT, StepT]:
                 "ref": ref,
                 "size": size,
             }
-            same = _number_of(state, refs.get(SAME_AS_REF))
-            if same is not None:
-                entry["same"] = same
+            if isinstance(refs.get(REPEAT_OF_REF), str):
+                # The host ran it again and names the identical earlier run on the same
+                # workspace content (0: that step has left the log).
+                earlier = _number_of(state, refs[REPEAT_OF_REF])
+                entry["repeat"] = earlier if earlier is not None else 0
             state.counter += 1
             state.log.append(entry)
             text = observation.text.text if observation.text is not None else ""
@@ -773,16 +781,15 @@ class NativeDecider[RunT, StepT]:
         changes nothing here; a report that is not complete (or a command that failed), and any
         other action that may change the world (anything settled that is not fixed at L0),
         drop the files whose content the host's workspace view no longer shows, or every file
-        when there is no such view. Each of those makes no earlier command result current."""
+        when there is no such view. After each of those the workspace has changed since every
+        earlier command result."""
         path = call.get("path")
         name, status = entry["name"], entry["status"]
         completed = status == "completed"
         settled = status in ("completed", "failed")
         command = name in _COMMANDS or refs.get("applied") is True or WORKSPACE_CHANGED in refs
         if command and settled:
-            shown = self._track_command(state, call, entry, refs, text)
-            if shown:
-                return shown
+            self._track_command(state, call, entry, refs)
         elif settled and self._may_change(name):
             if isinstance(path, str):
                 state.files.pop(path, None)  # the run changed it: its old content is stale
@@ -823,10 +830,11 @@ class NativeDecider[RunT, StepT]:
         call: Mapping[str, Any],
         entry: Mapping[str, Any],
         refs: Mapping[str, Any],
-        text: str,
-    ) -> str:
+    ) -> None:
         """One command's result: what it changed (see :meth:`_track`), and its last result per
-        command for the standing evidence. What to show instead of its output ("" for none)."""
+        command for the standing evidence (with, for a run the host names a repeat, the earlier
+        run's step, both exit codes and whether the output differs: facts the host computed).
+        The output itself stays in its fenced observation."""
         number = int(entry["n"])
         before = state.content
         after_print = refs.get(WORKSPACE_REF)
@@ -875,36 +883,34 @@ class NativeDecider[RunT, StepT]:
         if key == _CHECK_KEY and self._check is not None:
             line = shlex.join(self._check)
         if not key or not line:
-            return ""
-        exit_code = refs.get("exit_code")
-        exit_code = (
-            exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
-        )
-        state.commands[key] = {
+            return
+        record: dict[str, Any] = {
             "n": number,
             "line": clip(line, 200),
             "status": entry["status"],
-            "exit": exit_code,
+            "exit": _exit_code(refs.get("exit_code")),
             "timed_out": refs.get("timed_out") is True,
             "content": before,
         }
+        repeat = entry.get("repeat")
+        if isinstance(repeat, int):
+            output = refs.get(REPEAT_OUTPUT_REF)
+            record["repeat"] = {
+                "of": repeat,
+                "exit": _exit_code(refs.get(REPEAT_EXIT_REF)),
+                "output": output if output in ("identical", "different") else "unknown",
+            }
+        state.commands[key] = record
         if len(state.commands) > _MAX_COMMANDS:
             oldest = min(state.commands, key=lambda k: int(state.commands[k].get("n", 0)))
             state.commands.pop(oldest)
-        same = entry.get("same")
-        if same is not None:
-            return (
-                f"(not run again: this exact command already ran as #{same} on the workspace "
-                f"as it is now; its result stands: exit code {exit_code})"
-            )
-        return ""
 
     def _fingerprint_seen(self, state: _State, fingerprint: str, *, before: int) -> None:
         """A fingerprint of the workspace the host took now. When it moved since the last one,
         the files the host's view no longer shows unchanged leave the working set, and when the
         run knows of no change since that last one (``before``: the change count at the start
-        of what is being tracked), something it does not know of changed the workspace: no
-        earlier command result is current."""
+        of what is being tracked), something it does not know of changed the workspace: it has
+        changed since every earlier command result."""
         known = state.fingerprint
         if known and known[0] != fingerprint:
             if known[1] == before and state.content == before:
@@ -1421,6 +1427,10 @@ def _number_of(state: _State, step_id: object) -> int | None:
     return None
 
 
+def _exit_code(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _quoted(text: str, limit: int) -> str:
     """``text`` (clipped to ``limit``) as a JSON string: a name or a command line in the standing
     evidence is always data, never a sentence of the host's own."""
@@ -1441,13 +1451,14 @@ _RESULTS_HEADING: Final = "Last result of each command:"
 
 def _evidence_parts(state: _State, budget: int, check: Sequence[str] | None = None) -> list[str]:
     """Where the work stands, from the run's own records, within ``budget`` characters: the
-    files the run changed, the last result of each distinct command (and whether it is on the
-    current content), and, when the host's finish check (``check``) passed on the current
-    content, that it did.
+    files the run changed, the last result of each distinct command (and whether the workspace
+    has changed since), with, for a run the host names a repeat, the earlier run on the same
+    workspace content, both exit codes and whether the output is identical, and, when the
+    host's finish check (``check``) passed on the current content, that it did.
 
-    Only facts the host computed appear here: step numbers, exit codes and whether a result is
-    current, with every file name and command line as a JSON string (data, never a sentence of
-    the host's), and no command output at all (that is in the fenced observations). The
+    Only facts the host computed appear here: step numbers, exit codes, enumerated words, with
+    every file name and command line as a JSON string (data, never a sentence of the host's),
+    and no command output at all (that is in the fenced observations). The
     sentence that the check passed is the host's own, built from its check line and its check
     record only. The check sentence has room first; then the oldest command results go; the
     files line keeps its newest files; nothing is cut inside a name or a line."""
@@ -1472,10 +1483,23 @@ def _evidence_parts(state: _State, budget: int, check: Sequence[str] | None = No
             room -= _size(last)
     results = []
     for each in sorted(state.commands.values(), key=lambda item: int(item.get("n", 0))):
-        current = each.get("content") == state.content
-        where = "on the current content (current)" if current else "before a later change"
+        unchanged = each.get("content") == state.content
+        where = "workspace unchanged since" if unchanged else "workspace changed since"
         line = _quoted(str(each.get("line", "")), 200)
-        results.append(f"- {line}: {_result_text(each)} at #{each.get('n')}, {where}")
+        result = f"- {line}: {_result_text(each)} at #{each.get('n')}, {where}"
+        repeat = each.get("repeat")
+        if isinstance(repeat, dict):
+            of = repeat.get("of")
+            earlier = f"#{of}" if isinstance(of, int) and of > 0 else "an earlier step"
+            before = _exit_code(repeat.get("exit"))
+            was = f"exit {before}" if before is not None else "no exit code"
+            output = repeat.get("output")
+            output = output if output in ("identical", "different") else "unknown"
+            result += (
+                f"; it ran again: the same command ran as {earlier} on the same workspace "
+                f"content ({was} then {_result_text(each)}; output {output})"
+            )
+        results.append(result)
     changed = sorted(state.changed.items(), key=lambda pair: -pair[1])
     files = [f"{_quoted(path, 160)} (#{n})" for path, n in changed]
     files_line = "Files this run changed (newest first): " + ", ".join(files) if files else ""
@@ -1718,8 +1742,10 @@ def _log_line(entry: Mapping[str, Any]) -> str:
         line += f": {clip(_neutral(str(entry['detail'])), 200)}"
     if entry.get("refs"):
         line += f" {entry['refs']}"
-    if entry.get("same") is not None:
-        line += f" (same as #{entry['same']}: not run again)"
+    repeat = entry.get("repeat")
+    if isinstance(repeat, int):
+        earlier = f"#{repeat}" if repeat > 0 else "an earlier step"
+        line += f" (ran again: the same command as {earlier}, on the same workspace content)"
     if entry.get("ref"):
         size = entry.get("size")
         line += f" [ref {entry['ref']}" + (f", {size} chars]" if size is not None else "]")

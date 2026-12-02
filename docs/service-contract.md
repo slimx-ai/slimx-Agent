@@ -228,11 +228,12 @@ effective mandate (`Mandate.effective(policy).digest()`).
   `direct_count` of 0) settles with an outcome the run had not seen before, and at a pause, an
   ask and the start of a drive. So a read repeated after a real change is progress, while a
   write, an edit, a command or a refused action repeated with the same outcome never is. An
-  answer from a host's command memory (output reference `same_as`, `objective.SAME_AS_REF`)
-  adds no outcome of its own (it is the earlier one), and a step the engine did not run
-  (skipped with `reason_code: "repeated_action"`) is left out too. This sees loops that repeat
-  an outcome; a loop whose outcome differs every time is new each time, and the run's budgets
-  bound it.
+  action the host names a repeat of an identical earlier one on a world that had not changed
+  since (output reference `repeat_of`, `objective.REPEAT_OF_REF`) ran, but adds no outcome of
+  its own: it is no progress whatever it reported. A step the engine did not run (skipped with
+  `reason_code: "repeated_action"`) is left out too. This sees loops that repeat an outcome or
+  a repeat; a loop whose outcome differs every time because it changes the world is new each
+  time, and the run's budgets bound it.
 - `mandate_summary`: the effective mandate in plain language, generated from the mandate by one
   function (`slimx_agent.mandate.describe_mandate`); it never comes from model output or
   observations. It says only what `evaluate` enforces: one line per available action with its
@@ -382,18 +383,19 @@ progress: the person interrupted the process).
 
 **Stalls and the reflection turn.** Before a `no_progress` or `repeated_action` pause the
 decider gets one reflection turn: the next decision context carries `reflection` naming the
-stall, and the decision is recorded with it (`agent.decision.made` `reflection`). Actions
-proposed again with nothing changed since they ran are never run: each is skipped with
-`agent.step.skipped` (`reason_code: "repeated_action"`), before the reflection and at the
-pause alike, and the decision is recorded with `repeated: true`. If the reflection decision
-changes nothing (its signature is unchanged again, or it proposes only actions that already ran
-in this run), the run pauses. A stall gets one reflection, counted as a decision (and, for the
-native strategy, as model calls); progress or guidance resets it. A resumed drive restores it
-from the decision log, a reflection owed when the drive stopped included (it is given first).
-A resume of a stalled run gets no new allowance: a stall of writes, edits or commands that had
-its reflection pauses again (`no_progress`) before the decider is asked, unless guidance was
-given; a drive is a new epoch for reads only, so a read stall becomes a new stall with its own
-one reflection, ended by the stall rule within a few decisions. An action
+stall, and the decision is recorded with it (`agent.decision.made` `reflection`). A decision
+whose actions all already ran under the same progress signature (the engine's own record that
+nothing has changed since) is not run: each action is skipped with `agent.step.skipped`
+(`reason_code: "repeated_action"`), before the reflection and at the pause alike, and the
+decision is recorded with `repeated: true`. If the reflection decision changes nothing (its
+signature is unchanged again, or it proposes only actions that already ran in this run, a
+revert included), the run pauses. A stall gets one reflection, counted as a decision (and, for
+the native strategy, as model calls); progress or guidance resets it. A resumed drive restores
+it from the decision log, a reflection owed when the drive stopped included (it is given
+first). A resume of a stalled run gets no new allowance: a stall of writes, edits or commands
+that had its reflection pauses again (`no_progress`) before the decider is asked, unless
+guidance was given; a drive is a new epoch for reads only, so a read stall gets one new
+reflection per resume, as a new stall ended by the stall rule within a few decisions. An action
 the mandate asks about parks at
 `awaiting_approval` with `agent.mandate.asked`, which records the mandate and action digests; a
 member's approval binds to them, and an approval or admission whose digests no longer match —
@@ -469,29 +471,33 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   `applied`, and `workspace_changed`: `"listed"` when the runner's report is complete, with
   `changed_count` and `deleted_count` (the changes kept: 0 when they were discarded) and
   `direct_count` (changes it saw made directly), or `"unknown"` when the runner says it could
-  not list them all or a list is cut. With a `CommandMemory` (the host's own workspace
-  fingerprint), the report is the first authority and the fingerprint the second: a command
-  whose report is complete and names no change, that ran to its end and left the fingerprint as
-  it was, is remembered under the mandate's digest, and an identical request (argv or line,
-  `cwd`, `env`, `apply`, `wall_seconds`, the same mandate; never one with egress, as declared)
-  on the same fingerprint is answered with the earlier observation, prefixed with a line saying
-  it was not run again and which step it repeats, and `same_as` naming that step, without
-  running. Anything that reports or may make a change drops the whole memory: a command that
-  reports a change or fails, and every handler not fixed at L0 that the host passes through
-  `CommandMemory.guard` (the reference host's writes and edits). When the fingerprint cannot be
-  taken, the memory is off for the run. `workspace` carries the fingerprint after a command.
+  not list them all or a list is cut. Every command runs: no earlier observation is ever
+  given in place of a command the decider asked for. With a `CommandRepeats` (the host's own
+  workspace fingerprint), a run that repeats an earlier one is recognised for the stall rule:
+  the identical request (argv or line, `cwd`, `env`, `apply`, `wall_seconds`, the same
+  mandate's digest; never one declaring egress, as declared), started on the same fingerprint
+  as the earlier run, both runs leaving it as it was with a complete report naming no change and
+  running to their end. The report is the first authority and the fingerprint the second: a
+  command that reports a change or fails, and every handler not fixed at L0 that the host passes
+  through `CommandRepeats.guard` (the reference host's writes and edits), forget every earlier
+  run, so a run after a change is never a repeat. A repeat's output references add `repeat_of`
+  (the earlier step), `repeat_exit_code` (its exit code) and `repeat_output` (`identical` or
+  `different`); the engine counts it as no progress (above). When the fingerprint cannot be
+  taken, recognition is off for the run. `workspace` carries the fingerprint after a command.
   The native strategy follows these reports: the files a complete report names leave its working
   set (a listed change without `applied: false` counts as kept, and counts that disagree with
   their lists make the report incomplete), an incomplete report keeps only what the host's view
   shows unchanged, and a complete report that names no change keeps it. Any other settled action
   not fixed at L0 counts as a change of unknown extent. It states the standing evidence near the
   end of each request: the files the run changed and each command line as JSON strings, the last
-  result of each distinct command (exit code, step, whether it ran on the current content) and,
-  built only from the host's check line and its check record, a finish check that passed on the
-  current content; no command output appears there. A host may give it a `WorkspaceView` probe
-  (`slimx_agent.native.ports`: a fingerprint and a digest per file), taken once per decision: a
-  fingerprint that moved with no change the run knows of makes no command result current, and
-  only the files whose content is unchanged stay. The reference host's fingerprint covers every
+  result of each distinct command (exit code, step, whether the workspace has changed since),
+  for a repeat that it ran again, as which earlier step, both exit codes and whether the output
+  is identical, and, built only from the host's check line and its check record, a finish check
+  that passed on the current content; no command output appears there. A host may give it a
+  `WorkspaceView` probe (`slimx_agent.native.ports`: a fingerprint and a digest per file), taken
+  once per decision: a fingerprint that moved with no change the run knows of means the
+  workspace has changed since every earlier command result, and only the files whose content
+  is unchanged stay. The reference host's fingerprint covers every
   path and its type (directories, empty ones included), permission bits and modification times
   (nanoseconds, of every file, directory and link), file content and link targets (never
   followed), with size and modification time standing for content inside
@@ -547,7 +553,9 @@ A runner MUST:
 
 - ask `writes_allowed` for every file before it keeps a change in the workspace, and keep
   nothing it refuses;
-- run a command without `apply` so that its changes are not kept (on a copy, for example);
+- run a command without `apply` so that its changes are not kept (on a copy, for example); a
+  change here includes a modification time or permission bits moved without any byte changing
+  (a check that rewrites its cache with identical content changes the workspace);
 - stop a command at the request's `wall_seconds`;
 - bound the output it returns;
 - list every change it keeps in the workspace (`changed`, `deleted`) and every change it sees
@@ -556,8 +564,10 @@ A runner MUST:
 
 The package cannot ensure any of these, and checks what it cheaply can. It cannot tell a runner
 that lists fewer changes than it made: the native strategy's working set then trusts that report
-unless the host's fingerprint shows the change (the reference host's command memory also
-requires the fingerprint unchanged). It checks the shape of
+unless the host's fingerprint shows the change (repeat recognition also requires the
+fingerprint unchanged). A runner that works in the workspace itself and lets a command touch a
+file breaks the first rule: the reference host's finish check then never sees an unchanged
+workspace, and a finish is never verified. It checks the shape of
 what a runner returns before anything else: a `CommandResult` whose text fields are `str`, whose
 change lists are lists or tuples of `str` (never a `str`), whose numbers are `int` (not
 `bool`) and whose flags are `bool`; anything else is a host fault (below), never an unknown

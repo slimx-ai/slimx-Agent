@@ -42,6 +42,7 @@ of this package.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import shlex
 import sys
@@ -61,7 +62,7 @@ from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observ
 from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.contracts import BUILTIN_ACTIONS
 from slimx_agent.mandate import Mandate
-from slimx_agent.objective import SAME_AS_REF
+from slimx_agent.objective import REPEAT_EXIT_REF, REPEAT_OF_REF, REPEAT_OUTPUT_REF
 from slimx_agent.tools import StepExecutionError, StepOutcomeUnknown
 
 
@@ -469,11 +470,13 @@ def checked_result(
 
 
 @dataclass(frozen=True)
-class _Remembered:
+class _Run:
+    """What a run that changed nothing leaves for recognising its repeats: never its output."""
+
     fingerprint: str
     step_id: str
-    text: str
-    refs: Mapping[str, Any]
+    exit_code: int | None
+    output: str  # a digest of the output and its size, to say whether a repeat's differs
 
 
 def _reports_change(result: CommandResult) -> bool:
@@ -483,50 +486,60 @@ def _reports_change(result: CommandResult) -> bool:
     return kept or bool(result.direct_changes) or not result.changes_listed
 
 
-class CommandMemory:
-    """What commands that changed nothing reported, by exact request and mandate, with the
-    workspace's fingerprint: ``fingerprint()`` is a digest the host computes itself (the
-    reference host's bounded workspace fingerprint), never the runner's word.
+def _output_digest(result: CommandResult) -> str:
+    digest = hashlib.sha256(result.output.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{result.output_bytes}:{digest}"
 
-    A request identical to one remembered (the same argv, working directory, environment,
-    ``apply`` and wall limit, under the same mandate), made while the workspace has that same
-    fingerprint, is answered from memory: the command is not run again, and the observation is
-    the earlier one, saying so in its own text and marked :data:`SAME_AS_REF` with the earlier
-    step (the engine leaves such an answer out of the progress signature, so it counts as no
-    progress, like an unchanged read).
 
-    The report is the first authority, the fingerprint the second: only a command whose report
-    is complete and names no change, that ran to its end (not timed out, not stopped at its
-    output cap), on a workspace whose fingerprint it left as it was, is remembered, and the
-    whole memory is dropped whenever an action reports or may make a change (a command that
-    reports one or fails, a write or an edit: :meth:`guard`). A command with egress
-    (``network`` other than ``none``) is never remembered; the memory trusts that declaration.
-    When the fingerprint cannot be taken (the workspace is larger than its bound, or it fails),
-    the memory is off for the rest of the run and every command runs."""
+class CommandRepeats:
+    """Recognises a command that repeats an identical earlier one on a workspace that has not
+    changed since, for the stall rule only: every command runs, and nothing is answered from
+    an earlier result.
+
+    ``fingerprint()`` is a digest of the workspace the host computes itself (the reference
+    host's bounded workspace fingerprint), never the runner's word. A run is a **repeat** of an
+    earlier run when both ran the identical request (the same argv, working directory,
+    environment, ``apply`` and wall limit, under the same mandate), both started on the same
+    fingerprint, and both left it as it was with a complete report that names no change. The
+    repeat's output references name the earlier step (:data:`REPEAT_OF_REF`), its exit code
+    (:data:`REPEAT_EXIT_REF`) and whether the output is ``identical`` or ``different``
+    (:data:`REPEAT_OUTPUT_REF`); the engine leaves a repeat out of the progress signature, so
+    it counts as no progress whatever it printed (a command whose result depends on something
+    outside the workspace stalls on an unchanged workspace, after one reflection turn).
+
+    The report is the first authority, the fingerprint the second: only a run that ran to its
+    end (not timed out, not stopped at its output cap) with a complete report naming no change
+    and an unchanged fingerprint can be repeated, and everything is forgotten whenever an action
+    reports or may make a change (a command that reports one or fails, and every handler passed
+    through :meth:`guard`: the reference host's writes and edits), so a command after a change
+    is never a repeat of one before it. A command with egress (``network`` other than ``none``)
+    is never a repeat. When the fingerprint cannot be taken (the workspace is larger than its
+    bound, or it fails), recognition is off for the rest of the run: the outcome comparison of
+    the progress signature alone applies."""
 
     def __init__(self, fingerprint: Callable[[], str]) -> None:
         self._fingerprint = fingerprint
-        self._results: dict[str, _Remembered] = {}
+        self._runs: dict[str, _Run] = {}
         self.off = False
 
     def fingerprint(self) -> str | None:
-        """The workspace's fingerprint now (``None`` when the memory is off)."""
+        """The workspace's fingerprint now (``None`` when recognition is off)."""
         if self.off:
             return None
         try:
             return self._fingerprint()
-        except Exception:  # noqa: BLE001 - no fingerprint: nothing is remembered from now on
+        except Exception:  # noqa: BLE001 - no fingerprint: nothing is recognised from now on
             self.off = True
-            self._results.clear()
+            self._runs.clear()
             return None
 
     def forget(self) -> None:
-        """Drop everything remembered (an action reported or may have made a change)."""
-        self._results.clear()
+        """Forget every earlier run (an action reported or may have made a change)."""
+        self._runs.clear()
 
     def guard(self, pack: Pack) -> Pack:
         """``pack`` with every handler that may change the world (any action not fixed at L0)
-        dropping the memory once it has run, whatever its outcome."""
+        forgetting every earlier run once it has run, whatever its outcome."""
         handlers = dict(pack.handlers)
         for descriptor in pack.descriptors:
             fixed_read = descriptor.level == EffectLevel.L0 and descriptor.derive is None
@@ -558,38 +571,38 @@ class CommandMemory:
             ]
         )
 
-    def recall(
+    def earlier(
         self, request: CommandRequest, fingerprint: str | None, scope: str = ""
-    ) -> _Remembered | None:
-        """The remembered answer to ``request`` under ``scope`` (the mandate's digest) on a
-        workspace with ``fingerprint``, if any."""
+    ) -> _Run | None:
+        """The earlier run of ``request`` under ``scope`` (the mandate's digest) that started
+        on a workspace with ``fingerprint`` and left it so, if any."""
         key = self._key(request, scope)
-        earlier = self._results.get(key) if key is not None and fingerprint else None
+        earlier = self._runs.get(key) if key is not None and fingerprint else None
         return earlier if earlier is not None and earlier.fingerprint == fingerprint else None
 
-    def remember(
+    def record(
         self,
         request: CommandRequest,
         result: CommandResult,
         before: str | None,
         after: str | None,
         step_id: str,
-        text: str,
-        refs: Mapping[str, Any],
         scope: str = "",
-    ) -> None:
-        """Keep ``result`` when its report names no change and the fingerprint did not move;
-        drop the whole memory when the report names one."""
+    ) -> bool:
+        """Record a run (the latest of its request) when it changed nothing; forget everything
+        when its report names a change. Whether it changed nothing (complete report naming no
+        change, an unchanged fingerprint, run to its end)."""
         if _reports_change(result):
             self.forget()
-            return
+            return False
         key = self._key(request, scope)
-        if key is None or not before or before != after:
-            self._results.pop(key or "", None)
-            return
-        if result.timed_out or result.output_overflow:
-            return
-        self._results[key] = _Remembered(after, step_id, text, dict(refs))
+        unchanged = bool(before) and before == after
+        if key is None or not unchanged or result.timed_out or result.output_overflow:
+            self._runs.pop(key or "", None)
+            return False
+        assert after is not None
+        self._runs[key] = _Run(after, step_id, result.exit_code, _output_digest(result))
+        return True
 
 
 # The output reference holding the workspace's fingerprint after a command (when the host
@@ -620,29 +633,19 @@ def run_observed(
     step: Any,
     *,
     remaining: Callable[[], float | None],
-    memory: CommandMemory | None,
-    reuse: bool,
+    repeats: CommandRepeats | None,
     bounded: bool = True,
     scope: str = "",
 ) -> dict[str, Any]:
     """Run ``request`` through ``runner`` (bounded, or inline when not ``bounded``: see
-    :func:`run_inline`; checked either way) and record what it observed; with ``memory``,
-    record the workspace's fingerprint after it, and (when ``reuse``) answer an identical
-    request under the same ``scope`` (the mandate's digest) on an unchanged workspace from
-    memory instead of running it. A command that fails to give a checked result drops the
-    memory, as does one whose report names a change."""
-    before = memory.fingerprint() if memory is not None else None
-    if memory is not None and reuse:
-        earlier = memory.recall(request, before, scope)
-        if earlier is not None:
-            note = (
-                f"(not run again: this exact command already ran as step {earlier.step_id}, "
-                "and the host's fingerprint shows the workspace unchanged since; that step's "
-                "result follows)\n"
-            )
-            return observe(
-                sink, note + earlier.text, **earlier.refs, **{SAME_AS_REF: earlier.step_id}
-            )
+    :func:`run_inline`; checked either way) and record what it observed. The command always
+    runs. With ``repeats``, the workspace's fingerprint after it is recorded too, and a run
+    that repeats an identical earlier one under the same ``scope`` (the mandate's digest) on an
+    unchanged workspace says so in its output references (:class:`CommandRepeats`). A command
+    that fails to give a checked result makes every earlier run forgotten, as does one whose
+    report names a change."""
+    before = repeats.fingerprint() if repeats is not None else None
+    earlier = repeats.earlier(request, before, scope) if repeats is not None else None
     try:
         if bounded:
             result = run_bounded(runner, workspace, request, writes_allowed, remaining=remaining)
@@ -650,19 +653,23 @@ def run_observed(
             result = run_inline(runner, workspace, request, writes_allowed)
         result = checked_result(request, result, writes_allowed)
     except BaseException:
-        if memory is not None:
-            memory.forget()  # what the command did is not known
+        if repeats is not None:
+            repeats.forget()  # what the command did is not known
         raise
     refs = command_refs(result)
-    after = memory.fingerprint() if memory is not None else None
+    after = repeats.fingerprint() if repeats is not None else None
     if after:
         refs[WORKSPACE_REF] = after
-    text = describe(request, result)
-    observed = observe(sink, text, **refs)
-    if memory is not None:
-        step_id = str(getattr(step, "id", ""))
-        memory.remember(request, result, before, after, step_id, text, refs, scope)
-    return observed
+    if repeats is not None:
+        unchanged = repeats.record(
+            request, result, before, after, str(getattr(step, "id", "")), scope
+        )
+        if earlier is not None and unchanged:
+            refs[REPEAT_OF_REF] = earlier.step_id
+            refs[REPEAT_EXIT_REF] = earlier.exit_code
+            same = earlier.output == _output_digest(result)
+            refs[REPEAT_OUTPUT_REF] = "identical" if same else "different"
+    return observe(sink, describe(request, result), **refs)
 
 
 def _handler(
@@ -671,7 +678,7 @@ def _handler(
     mandate_for: Callable[[Any], Mandate],
     sink: ObservationSink,
     remaining: Callable[[], float | None],
-    memory: CommandMemory | None,
+    repeats: CommandRepeats | None,
     bounded: bool,
 ) -> Handler:
     def handle(context: Any, run: Any, step: Any, profile: Any, /) -> dict[str, Any] | None:
@@ -688,10 +695,9 @@ def _handler(
             sink,
             step,
             remaining=remaining,
-            memory=memory,
-            reuse=True,
+            repeats=repeats,
             bounded=bounded,
-            scope=mandate.digest() if memory is not None else "",
+            scope=mandate.digest() if repeats is not None else "",
         )
 
     return handle
@@ -704,14 +710,14 @@ def pack(
     observations: ObservationSink,
     *,
     remaining: Callable[[], float | None] = lambda: None,
-    memory: CommandMemory | None = None,
+    repeats: CommandRepeats | None = None,
     bounded: bool = True,
 ) -> Pack:
     """The command pack: ``run_command`` through ``runner``. ``mandate_for(run)`` returns the
     run's effective mandate, whose file rule decides which of a command's changes are kept.
     ``remaining()`` is what is left of the run's wall budget (it bounds the wait for the
-    runner). With ``memory``, an identical command on an unchanged workspace is answered from
-    the earlier result (:class:`CommandMemory`).
+    runner). Every command runs. With ``repeats``, a run that repeats an identical earlier one
+    on an unchanged workspace says so, and counts as no progress (:class:`CommandRepeats`).
 
     ``bounded`` (default ``True``): the runner is called on a thread of the pack's own and
     waited for no longer than the command's wall limit plus :data:`RUNNER_GRACE_SECONDS` (or
@@ -722,7 +728,7 @@ def pack(
     reported change against the mandate and the interrupt stay. It is the host's decision,
     stated here; nothing a model, a mandate or the runner says changes it."""
     descriptor = RUN_COMMAND if runs_isolated(runner) else UNISOLATED_RUN_COMMAND
-    handler = _handler(workspace, runner, mandate_for, observations, remaining, memory, bounded)
+    handler = _handler(workspace, runner, mandate_for, observations, remaining, repeats, bounded)
     return Pack((descriptor,), {"run_command": handler})
 
 
