@@ -44,7 +44,7 @@ engine's own rules. Pass the mandate already capped by the run's stored policy
 
 | Order | Verdict | When |
 | --- | --- | --- |
-| 1 | refuse | an unknown or `other` kind, a missing claim; a path outside the workspace (**reads included**, whatever the write scope); a path not in its exact canonical form (`actions.path_problem`) or one that passes through a symbolic link; a capability not offered, or arguments that do not match its schema; a subagent when subagents are refused |
+| 1 | refuse | an unknown or `other` kind, a missing claim; a **relative** path (the harness resolves it against a current directory that moves and that the host cannot see); a path outside the workspace (**reads included**, whatever the write scope); a path not in its exact canonical form (`actions.path_problem`) or one that passes through a symbolic link; a capability not offered, or arguments that do not match its schema; a subagent when subagents are refused |
 | 2 | ask | a written file by `Mandate.write_verdict` (out of scope, protected); a command by `actions.command_allowed`; a destination not in the scope's `destinations`; then `mandate.level_gate` with reads, bookkeeping and subagents at L0, web at L1, commands and file changes at L2, a host capability at its declared level |
 | 3 | allow | everything else |
 
@@ -52,8 +52,20 @@ An ask becomes a refusal the delegate can read (`needs a person's approval: <rea
 host supplied an `asker`, whose `ActionDecision` then stands. Files a person approved that way
 are remembered, so the delta check accepts them.
 
-Web destinations are named exactly (a host name such as `docs.python.org`, or `web_search` for a
-search the harness's provider runs); a mandate admits them only through its scope.
+Web destinations are named exactly (a host name such as `docs.python.org`, `host:port` off the
+scheme's default port, or `web_search` for a search the harness's provider runs); a mandate admits
+them only through its scope. An adapter derives a URL's destination with `url_destination`, which
+names one only when every parser reads the URL the same way: printable ASCII with no space or
+backslash, a lower-case `http`/`https` scheme, an authority of DNS labels (no userinfo,
+percent-encoding, IPv6 literal, punycode, trailing dot or hyphen-edged label) with an optional
+port, and a numeric last label only as a canonical dotted-quad IPv4 address that the scope names
+exactly. Anything else (`https://evil.example\@docs.python.org/`, `http://2130706433/`,
+`HTTPS://…`, `//host`, `file:`, `data:`) has no destination and is refused.
+
+A command the scope allows is not thereby safe: an allowed prefix such as `pytest` runs code from
+the workspace, and an allowed `git` can write outside it (`git diff --output=/elsewhere`). The
+allowed-command list says which programs may start, not what they do; the delta check and the
+environment bound the rest.
 
 ## The runner
 
@@ -130,15 +142,29 @@ each executed call (outcome; an exit code only when the harness reported one).
 
 | Claude Code tool | Contract action |
 | --- | --- |
-| `Read`, `NotebookRead`, `LS` | `read` of its path |
-| `Glob`, `Grep` | `read` of its base path (the workspace by default); a `Glob` pattern is joined to the base and checked too |
-| `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `file_change` of its path |
-| `Bash` (background or not, any timeout), `PowerShell`, `Monitor` | `command` with its command line |
-| `WebFetch` / `WebSearch` | `web` to the URL's host / to `web_search` |
-| `Agent`, `Task` | `subagent` (its own tool calls pass the same hook) |
+| `Read`, `NotebookRead`, `LS` | `read` of its path (absolute, or refused) |
+| `Glob`, `Grep` | `read` of its base `path`; a `Glob` pattern is joined to the base and checked too. Without a `path` the call is asked about, and runs, with `path` set to the workspace (changed input). A pattern, or a `Grep` `glob` filter, holding `..` (also inside braces) is refused |
+| `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `file_change` of its path (absolute, or refused) |
+| `Bash` (background or not, any timeout) | `command` with its command line; `dangerouslyDisableSandbox: true` is refused |
+| `WebFetch` / `WebSearch` | `web` to `url_destination(url)` (none: refused) / to `web_search` |
+| `Agent`, `Task` | `subagent` (its own tool calls pass the same hook); only `description`, `prompt`, `subagent_type`, `model`, `run_in_background`, so `isolation` (`"remote"` runs the agent in a cloud environment no local hook sees, `"worktree"` elsewhere on disk) and `cwd` are refused |
 | `mcp__slimx_host__<name>` | `tool_call` of the offered capability `<name>` |
-| task list, background output, `TaskStop`/`KillShell`, `ToolSearch`, plan mode, `StructuredOutput`, `Sleep` | `internal` |
-| anything else (`AskUserQuestion`, `Skill`, `Config`, scheduling, worktrees, other MCP servers ...), and a file tool naming a path that starts with `~` (the harness may expand it to its home) | `other`: refused |
+| task list (`TodoWrite`, `TaskCreate`/`Get`/`List`/`Update`), own background output and stop, `ToolSearch`, plan mode | `internal` |
+| `StructuredOutput` | `internal` when an output schema was requested and its keys fit that schema; otherwise refused |
+| anything else (`AskUserQuestion`, `Skill`, `Config`, `Monitor`, `PowerShell`, scheduling, worktrees, other MCP servers ...), a file tool naming a path that starts with `~` (the harness may expand it to its home) | `other`: refused |
+
+Every mapped tool accepts only its known arguments (`KNOWN_ARGUMENTS`); any other argument refuses
+the call, because a newer argument may widen what the tool does (several tools gain an argument to
+run on an attached remote machine). The sets for `Read`, `Write`, `Edit`, `NotebookEdit`, `Bash`,
+`Glob`, `Grep`, `WebFetch`, `WebSearch`, `Agent`, `TaskStop`, `TaskUpdate`, `TodoWrite` and
+`ToolSearch` were read from the input schemas in the bundled Claude Code 2.1.332; the others follow
+their documented shapes, and a mismatch refuses rather than allows.
+
+The adapter requires Claude Code 2.1.248 or later (`MINIMUM_CLI_VERSION`, the first version that
+honours `verbatim_prompts`): the bundled CLI's recorded version is checked before anything starts,
+and every CLI's reported version is checked when its session starts; below it the session ends at
+once as `start_failed`. An older custom CLI may already have expanded an `@path` in the first
+prompt by then; the prompt is the host's own text.
 
 **What it cannot see or stop.** A file a `Bash` command writes is seen only as that command line;
 the runner's delta check judges it afterwards, and only the container limits what a command does

@@ -41,6 +41,7 @@ from slimx_agent.delegation import (
     REASON_HOST_ERROR,
     REASON_NOT_CANONICAL,
     REASON_OUTSIDE_WORKSPACE,
+    REASON_RELATIVE_PATH,
     REASON_SPECIAL_FILE,
     REASON_SUBAGENTS_REFUSED,
     REASON_SYMBOLIC_LINK,
@@ -251,14 +252,15 @@ def test_reads_outside_the_workspace_are_denied_whatever_the_write_scope(workspa
         ("/etc/passwd", REASON_OUTSIDE_WORKSPACE),
         (str(outside), REASON_OUTSIDE_WORKSPACE),
         (workspace + "x/a.py", REASON_OUTSIDE_WORKSPACE),
-        ("../outside.txt", REASON_NOT_CANONICAL),
+        ("../outside.txt", REASON_RELATIVE_PATH),
+        ("src/app.py", REASON_RELATIVE_PATH),
         (workspace + "/../outside.txt", REASON_NOT_CANONICAL),
-        ("src/link.txt", REASON_SYMBOLIC_LINK),
-        ("up/outside.txt", REASON_SYMBOLIC_LINK),
+        (workspace + "/src/link.txt", REASON_SYMBOLIC_LINK),
+        (workspace + "/up/outside.txt", REASON_SYMBOLIC_LINK),
     ]:
         decision = policy.decide(read(path))
         assert not decision.allowed and decision.reason_code == code, path
-    for path in ("src/app.py", workspace + "/src/app.py", workspace, "src/**/*.py"):
+    for path in (workspace + "/src/app.py", workspace, workspace + "/src/**/*.py"):
         assert policy.decide(read(path)).allowed, path
     assert not policy.decide(DelegateAction(READ, "Read")).allowed  # no path: unclassified
 
@@ -291,21 +293,20 @@ def test_a_write_outside_scope_is_denied_and_reported(workspace):
 
 @pytest.mark.parametrize("path", [".git/config", ".git/hooks/pre-commit", ".env", "app/.env.local"])
 def test_protected_paths_are_denied(workspace, path):
-    decision = DelegatePolicy(make_mandate(), workspace).decide(write(path))
+    decision = DelegatePolicy(make_mandate(), workspace).decide(write(f"{workspace}/{path}"))
     assert not decision.allowed and decision.reason_code == REASON_PROTECTED_PATH
 
 
 @pytest.mark.parametrize(
-    "path",
-    ["src/./a.py", "src//a.py", "src/a.py ", "src\\a.py", "src/", "./a.py", "a/../b.py", ""],
+    "suffix", ["/src/./a.py", "/src//a.py", "/src/a.py ", "/src\\a.py", "/src/", "/a/../b.py"]
 )
-def test_non_canonical_paths_are_denied(workspace, path):
+def test_non_canonical_paths_are_denied(workspace, suffix):
     policy = DelegatePolicy(make_mandate(), workspace)
-    for action in (write(path), read(path)):
+    for action in (write(workspace + suffix), read(workspace + suffix)):
         decision = policy.decide(action)
-        assert not decision.allowed and decision.reason_code == REASON_NOT_CANONICAL, path
-    absolute = DelegatePolicy(make_mandate(), workspace).decide(write(workspace + "/src/../x"))
-    assert absolute.reason_code == REASON_NOT_CANONICAL
+        assert not decision.allowed and decision.reason_code == REASON_NOT_CANONICAL, suffix
+    for action in (write(""), read("")):
+        assert policy.decide(action).reason_code == REASON_NOT_CANONICAL
     assert policy.decide(write(workspace)).reason_code == REASON_NOT_CANONICAL  # the root itself
 
 
@@ -367,12 +368,13 @@ def test_unknown_or_unclassifiable_actions_are_denied(workspace):
 
 
 def test_the_level_gate_applies_to_every_kind(workspace):
+    app = f"{workspace}/src/app.py"
     nothing_automatic = DelegatePolicy(make_mandate(auto_level=None), workspace)
-    decision = nothing_automatic.decide(read("src/app.py"))
+    decision = nothing_automatic.decide(read(app))
     assert not decision.allowed and decision.reason_code == REASON_EVERY_ACTION
     reads_only = DelegatePolicy(make_mandate(auto_level=EffectLevel.L1), workspace)
-    assert reads_only.decide(read("src/app.py")).allowed
-    assert reads_only.decide(write("src/app.py")).reason_code == REASON_ABOVE_LEVEL
+    assert reads_only.decide(read(app)).allowed
+    assert reads_only.decide(write(app)).reason_code == REASON_ABOVE_LEVEL
     shared = HostCapability("publish", "Publish a note.", {"type": "object"}, EffectLevel.L3)
     policy = DelegatePolicy(make_mandate(), workspace, capabilities=[shared])
     call = DelegateAction(TOOL_CALL, "mcp__h__publish", capability="publish", arguments={})
@@ -384,7 +386,7 @@ def test_an_asker_decides_asks_and_its_approvals_are_honoured_by_the_delta_check
 
     def asker(action: DelegateAction, reason: str) -> ActionDecision:
         seen.append(reason)
-        if action.writes == ("docs/ok.md",):
+        if action.writes == (f"{workspace}/docs/ok.md",):
             return ActionDecision.allow()
         return ActionDecision.deny("not today")
 
@@ -397,14 +399,15 @@ def test_an_asker_decides_asks_and_its_approvals_are_honoured_by_the_delta_check
     assert (refusal.reason_code, refusal.reason) == (REASON_ASKER_DENIED, "not today")
     assert len(seen) == 2 and "outside the files" in seen[0]
 
+    docs = write(f"{workspace}/docs/x.md")
     silent = DelegatePolicy(mandate, workspace, asker=lambda a, r: ActionDecision.deny(""))
-    assert silent.decide(write("docs/x.md")).reason == "A person declined this action."
+    assert silent.decide(docs).reason == "A person declined this action."
     broken = DelegatePolicy(mandate, workspace, asker=lambda a, r: "yes")  # type: ignore[arg-type,return-value]
-    assert broken.decide(write("docs/x.md")).reason_code == REASON_HOST_ERROR
+    assert broken.decide(docs).reason_code == REASON_HOST_ERROR
     changed = DelegatePolicy(
         mandate, workspace, asker=lambda a, r: ActionDecision.allow_with_input({"x": 1})
     )
-    assert changed.decide(write("docs/x.md")).updated_input == {"x": 1}
+    assert changed.decide(docs).updated_input == {"x": 1}
     assert changed.approved_writes == frozenset()  # a changed action is not the approved one
 
 

@@ -434,12 +434,14 @@ def request_for(workspace, **kwargs):
         ("NotebookRead", {"notebook_path": "n.ipynb"}, READ, {"reads": ("n.ipynb",)}),
         ("LS", {"path": "/ws/src"}, READ, {"reads": ("/ws/src",)}),
         ("Read", {}, READ, {"reads": ()}),
-        ("Glob", {"pattern": "**/*.py"}, READ, {"reads": ("/ws", "/ws/**/*.py")}),
+        # A search without a path has no claim here (the session pins it to the workspace).
+        ("Glob", {"pattern": "**/*.py"}, READ, {"reads": ()}),
+        ("Glob", {"pattern": "**/*.py", "path": "/ws"}, READ, {"reads": ("/ws", "/ws/**/*.py")}),
         ("Glob", {"pattern": "*.py", "path": "src"}, READ, {"reads": ("src", "src/*.py")}),
-        ("Glob", {"pattern": "/etc/*"}, READ, {"reads": ("/ws", "/etc/*")}),
+        ("Glob", {"pattern": "/etc/*", "path": "/ws"}, READ, {"reads": ("/ws", "/etc/*")}),
         ("Glob", {"path": "src"}, READ, {"reads": ()}),
         ("Grep", {"pattern": "def ", "path": "/ws/src"}, READ, {"reads": ("/ws/src",)}),
-        ("Grep", {"pattern": "x", "glob": "../*"}, READ, {"reads": ("/ws",)}),
+        ("Grep", {"pattern": "x", "path": "/ws", "glob": "../*"}, OTHER, {}),
         (
             "Write",
             {"file_path": "/ws/a.py", "content": "x"},
@@ -462,8 +464,6 @@ def request_for(workspace, **kwargs):
             COMMAND,
             {"command": "sleep 9"},
         ),
-        ("PowerShell", {"command": "dir"}, COMMAND, {"command": "dir"}),
-        ("Monitor", {"command": "tail -f log"}, COMMAND, {"command": "tail -f log"}),
         ("Bash", {"description": "nothing"}, OTHER, {}),
         (
             "WebFetch",
@@ -479,7 +479,6 @@ def request_for(workspace, **kwargs):
         ("BashOutput", {"bash_id": "1"}, INTERNAL, {}),
         ("KillShell", {"shell_id": "1"}, INTERNAL, {}),
         ("TaskStop", {"task_id": "1"}, INTERNAL, {}),
-        ("StructuredOutput", {"answer": 1}, INTERNAL, {}),
         ("ExitPlanMode", {"plan": "x"}, INTERNAL, {}),
         (
             f"mcp__{HOST_SERVER}__lookup",
@@ -499,7 +498,7 @@ def request_for(workspace, **kwargs):
         ("Write", {"file_path": "~/.bashrc", "content": "x"}, OTHER, {}),
         ("Grep", {"pattern": "~", "path": "~/x"}, OTHER, {}),
         ("Glob", {"pattern": "~/**"}, OTHER, {}),
-        ("Grep", {"pattern": "~home"}, READ, {"reads": ("/ws",)}),
+        ("Grep", {"pattern": "~home", "path": "/ws"}, READ, {"reads": ("/ws",)}),
         ("Read", "not a mapping", OTHER, {}),
         (None, {}, OTHER, {}),
     ],
@@ -1343,3 +1342,155 @@ def test_the_prompts_carry_the_objective_and_the_authority(workspace):
     assert "- src/app.py: entry point" in prompt and "- README.md" in prompt
     assert "AUTHORITY TEXT" in system_instructions(request)
     assert ClaudeCodeAgent().name == AGENT_NAME
+
+
+# --------------------------------------------------------------------------- review fixes: A
+
+
+from tests.test_delegation_hardening import HOSTILE_URLS
+
+
+@pytest.mark.parametrize("url", HOSTILE_URLS)
+def test_review_webfetch_takes_no_destination_from_a_url_the_parsers_could_disagree_on(url):
+    action = classify("WebFetch", {"url": url, "prompt": "x"}, "f", workspace="/ws")
+    assert action.destinations == ()
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input"),
+    [
+        ("Agent", {"description": "d", "prompt": "p", "isolation": "remote"}),
+        ("Agent", {"description": "d", "prompt": "p", "isolation": "worktree"}),
+        ("Agent", {"description": "d", "prompt": "p", "cwd": "/"}),
+        ("Task", {"description": "d", "prompt": "p", "team_name": "x"}),
+        ("Read", {"file_path": "/ws/a.py", "machine": "other-host"}),
+        ("Write", {"file_path": "/ws/a.py", "content": "x", "mode": "0777"}),
+        ("Edit", {"file_path": "/ws/a.py", "old_string": "a", "new_string": "b", "x": 1}),
+        ("Bash", {"command": "pytest", "env": {"LD_PRELOAD": "x"}}),
+        ("Bash", {"command": "pytest", "dangerouslyDisableSandbox": True}),
+        ("Glob", {"pattern": "*.py", "path": "/ws", "follow": True}),
+        ("Grep", {"pattern": "x", "path": "/ws", "--pre": "sh"}),
+        ("WebFetch", {"url": "https://docs.python.org/", "prompt": "x", "headers": {}}),
+        ("WebSearch", {"query": "pytest", "region": "x"}),
+        ("TodoWrite", {"todos": [], "persist": True}),
+        ("TaskStop", {"task_id": "1", "signal": 9}),
+        ("StructuredOutput", {"answer": 42}),  # no output schema was requested
+        ("Monitor", {"command": "tail -f log"}),
+        ("PowerShell", {"command": "dir"}),
+    ],
+)
+def test_review_an_unknown_argument_on_a_governed_tool_is_refused(name, tool_input):
+    assert classify(name, tool_input, "k", workspace="/ws").kind == OTHER
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input", "kind"),
+    [
+        (
+            "Agent",
+            {"description": "d", "prompt": "p", "subagent_type": "x", "model": "haiku"},
+            SUBAGENT,
+        ),
+        ("Agent", {"description": "d", "prompt": "p", "run_in_background": True}, SUBAGENT),
+        ("Read", {"file_path": "/ws/a.pdf", "pages": "1-2", "offset": 1, "limit": 5}, READ),
+        ("Read", {"file_path": "/ws/a.txt", "allow_large": True}, READ),
+        ("Bash", {"command": "pytest", "timeout": 1000, "description": "d"}, COMMAND),
+        ("Bash", {"command": "pytest", "dangerouslyDisableSandbox": False}, COMMAND),
+        ("Grep", {"pattern": "x", "path": "/ws", "-n": True, "output_mode": "content"}, READ),
+        ("WebSearch", {"query": "pytest", "allowed_domains": ["docs.pytest.org"]}, WEB),
+        ("TaskUpdate", {"taskId": "1", "status": "completed"}, INTERNAL),
+    ],
+)
+def test_review_the_known_arguments_still_classify(name, tool_input, kind):
+    assert classify(name, tool_input, "k", workspace="/ws").kind == kind
+
+
+def test_review_structured_output_takes_only_the_requested_keys():
+    closed = {"type": "object", "properties": {"answer": {}}, "additionalProperties": False}
+    good = classify("StructuredOutput", {"answer": 1}, workspace="/ws", output_schema=closed)
+    bad = classify("StructuredOutput", {"other": 1}, workspace="/ws", output_schema=closed)
+    opened = classify("StructuredOutput", {"x": 1}, workspace="/ws", output_schema={})
+    assert (good.kind, bad.kind, opened.kind) == (INTERNAL, OTHER, INTERNAL)
+
+
+@pytest.mark.parametrize(
+    "tool_input",
+    [
+        {"pattern": "{..,src}/*.py", "path": "/ws"},
+        {"pattern": "src/../../*", "path": "/ws"},
+        {"pattern": "**/..", "path": "/ws"},
+    ],
+)
+def test_review_a_glob_that_can_climb_is_refused(tool_input):
+    assert classify("Glob", tool_input, workspace="/ws").kind == OTHER
+
+
+def test_review_grep_glob_filter_that_climbs_is_refused():
+    action = classify("Grep", {"pattern": "x", "path": "/ws", "glob": "{..,x}/*"}, workspace="/ws")
+    assert action.kind == OTHER
+
+
+def test_review_a_search_without_a_path_runs_pinned_to_the_workspace(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        Tool("Grep", {"pattern": "PRIVATE KEY"}, "g1"),
+        Tool("Glob", {"pattern": "**/*.py"}, "g2"),
+        Tool("Read", {"file_path": "id_rsa"}, "r1"),
+        lambda client: result_message(client),
+    ]
+    harness = Harness(fake_cli, script)
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    grep, glob, relative = (o["hookSpecificOutput"] for o in harness.client.hook_outputs)
+    assert grep["permissionDecision"] == "allow" and grep["updatedInput"]["path"] == workspace
+    assert glob["permissionDecision"] == "allow" and glob["updatedInput"]["path"] == workspace
+    assert relative["permissionDecision"] == "deny"
+    assert [r.reason_code for r in outcome.result.refused] == ["relative_path"]
+
+
+def test_review_a_cli_older_than_the_verbatim_prompt_minimum_is_refused(workspace, fake_cli):
+    def old_init(client):
+        message = init_message(workspace)
+        message.data["claude_code_version"] = "2.1.100"
+        return message
+
+    harness = Harness(
+        fake_cli, [old_init, Tool("Read", {"file_path": f"{workspace}/src/app.py"}, "r"), "end"]
+    )
+    outcome = run_delegation(harness.agent, request_for(workspace), make_mandate())
+    assert outcome.result.status == FAILED and outcome.result.error.code == ERROR_START
+    assert "2.1.248" in outcome.result.error.message
+    assert harness.client.hook_outputs == [] and harness.client.disconnected
+
+
+def test_review_a_recorded_cli_version_below_the_minimum_refuses_before_starting(
+    workspace, tmp_path
+):
+    cli = tmp_path / "old" / "claude"
+    cli.parent.mkdir()
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o755)
+    (cli.parent / "claude.version").write_text("2.1.100 (Claude Code)\n")
+    started: list = []
+    agent = ClaudeCodeAgent(cli_path=cli, client_factory=lambda options: started.append(1))
+    with pytest.raises(DelegationUnsupported, match="2.1.248"):
+        agent.start(
+            request_for(workspace),
+            lambda a: ActionDecision.allow(),
+            lambda e: None,
+            environment={},
+            invoke=lambda n, a: CapabilityResult(""),
+        )
+    assert started == []
+    (cli.parent / "claude.version").write_text("2.1.332 (Claude Code)\n")
+    assert agent._cli() == str(cli.resolve())
+
+
+def test_review_the_cli_minimum_matches_the_sdks_verbatim_prompt_minimum():
+    from claude_agent_sdk._internal.transport import subprocess_cli
+
+    minimum = subprocess_cli.VERBATIM_PROMPTS_MINIMUM_CLAUDE_CODE_VERSION
+    assert claude_code.MINIMUM_CLI_VERSION == minimum
+    assert claude_code.cli_version_problem("2.1.248") is None
+    assert claude_code.cli_version_problem("2.2.0 (Claude Code)") is None
+    for bad in ("2.1.247", "1.9.999", "", "unknown", None):
+        assert claude_code.cli_version_problem(bad) is not None

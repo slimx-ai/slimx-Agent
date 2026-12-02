@@ -171,6 +171,7 @@ REASON_ASKER_DENIED: Final = "asker_denied"
 REASON_SPECIAL_FILE: Final = "special_file"
 REASON_SYMLINK_ESCAPES: Final = "symlink_escapes"
 REASON_ACTION_BUDGET: Final = "action_budget_exhausted"
+REASON_RELATIVE_PATH: Final = "relative_path"
 
 _POLICY_TEXT: dict[str, str] = {
     REASON_OUTSIDE_WORKSPACE: "It reaches outside the delegated workspace.",
@@ -185,6 +186,9 @@ _POLICY_TEXT: dict[str, str] = {
     REASON_SYMLINK_ESCAPES: "It left a symbolic link that points outside the workspace.",
     REASON_ACTION_BUDGET: (
         "This delegation's action budget is used up: finish, and summarise what is left to do."
+    ),
+    REASON_RELATIVE_PATH: (
+        "It names a relative path; name the absolute path inside the workspace instead."
     ),
 }
 
@@ -207,6 +211,52 @@ _CREDENTIAL_NAME = re.compile(
     r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH|COOKIE|SESSION", re.IGNORECASE
 )
 _POLL_SECONDS: Final = 0.05
+
+# A URL is named only when every parser reads it the same way: printable ASCII without a space or
+# a backslash, a lower-case http or https scheme, and an authority of DNS labels with an optional
+# port (no userinfo, no percent-encoding, no IPv6 literal, no IDN).
+_URL_CHARACTERS = re.compile(r"^[\x21-\x7e]*$")
+_AUTHORITY = re.compile(r"^([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?$")
+_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_NUMERIC_LABEL = re.compile(r"^(?:0x[0-9a-f]*|[0-9]+)$")
+_OCTET = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
+_DEFAULT_PORTS: Mapping[str, int] = {"http": 80, "https": 443}
+
+
+def url_destination(url: object) -> str | None:
+    """The destination an ``http(s)`` URL reaches (its host, or ``host:port`` off the scheme's
+    default port), or ``None`` when the URL is not one every parser reads the same way.
+
+    The host reads URLs with this function and a harness may read them with another parser (a
+    WHATWG ``new URL()`` treats ``\\`` as a path separator, drops tabs and newlines anywhere, and
+    reads ``2130706433``, ``0x7f.1`` or ``127.1`` as IPv4 addresses), so anything such a parser
+    could read differently has no destination and is refused: characters outside printable ASCII,
+    spaces, backslashes, a scheme other than lower-case ``http``/``https``, userinfo (``@``),
+    percent-encoding or brackets in the authority, empty, leading or trailing-hyphen labels (a
+    trailing dot included), punycode (``xn--``) labels, and a host whose last label is numeric
+    unless it is a canonical dotted-quad IPv4 address (which a scope must then name exactly)."""
+    if not isinstance(url, str) or not _URL_CHARACTERS.match(url) or "\\" in url:
+        return None
+    scheme = next((name for name in ("https", "http") if url.startswith(f"{name}://")), None)
+    if scheme is None:
+        return None
+    rest = url[len(scheme) + 3 :]
+    cut = [index for index in (rest.find("/"), rest.find("?"), rest.find("#")) if index >= 0]
+    match = _AUTHORITY.match(rest[: min(cut, default=len(rest))])
+    if match is None:
+        return None
+    host, port_text = match.group(1).lower(), match.group(2)
+    labels = host.split(".")
+    if any(not _DNS_LABEL.match(label) or label.startswith("xn--") for label in labels):
+        return None
+    if _NUMERIC_LABEL.match(labels[-1]) and (
+        len(labels) != 4 or any(not _OCTET.match(label) or int(label) > 255 for label in labels)
+    ):
+        return None
+    if port_text is None or int(port_text) == _DEFAULT_PORTS[scheme]:
+        return host
+    port = int(port_text)
+    return f"{host}:{port}" if 0 < port <= 65535 else None
 
 
 class DelegationError(Exception):
@@ -392,11 +442,12 @@ class DelegationRequest:
 class DelegateAction:
     """An action the harness is about to take, as its adapter classified it.
 
-    ``reads``/``writes`` are paths exactly as the harness gave them (absolute, or relative to the
-    workspace); the policy checks them and never rewrites them. ``command`` is a command line;
-    ``destinations`` are off-machine destinations (a web host, ``web_search``); ``capability``
-    and ``arguments`` name a host capability call. ``tool`` is the harness's own tool name and
-    ``action_id`` its identity for this call (a tool-use id, for example).
+    ``reads``/``writes`` are absolute paths exactly as the harness gave them; the policy checks
+    them and never rewrites them, and refuses a relative path (the harness resolves it against a
+    current directory the host cannot know). ``command`` is a command line; ``destinations``
+    are off-machine destinations (a host from :func:`url_destination`, or ``web_search``);
+    ``capability`` and ``arguments`` name a host capability call. ``tool`` is the harness's own
+    tool name and ``action_id`` its identity for this call (a tool-use id, for example).
     """
 
     kind: str
@@ -438,6 +489,19 @@ class ActionDecision:
     reason: str = ""
     reason_code: str = ""
     updated_input: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        # Strict: a truthy non-boolean (1, "yes") never reads as an allow.
+        allowed: object = self.allowed
+        if not isinstance(allowed, bool):
+            raise TypeError("ActionDecision.allowed must be True or False")
+        reason: object = self.reason
+        code: object = self.reason_code
+        if not isinstance(reason, str) or not isinstance(code, str):
+            raise TypeError("ActionDecision reason and reason_code must be strings")
+        changed: object = self.updated_input
+        if changed is not None and not isinstance(changed, Mapping):
+            raise TypeError("ActionDecision.updated_input must be a mapping or None")
 
     @classmethod
     def allow(cls) -> ActionDecision:
@@ -966,8 +1030,8 @@ def authority_summary(mandate: Mandate, capabilities: Sequence[HostCapability] =
             "writing outside it is refused."
         ),
         (
-            "Name paths exactly: inside the workspace, with no '.', '..' or empty segment, and "
-            "not through a symbolic link."
+            "Name every path as an exact absolute path inside the workspace: no relative path, "
+            "no '.', '..' or empty segment, and not through a symbolic link."
         ),
     ]
     if scope.file_globs:
@@ -1027,9 +1091,10 @@ class DelegatePolicy:
     Pass the mandate already capped by the run's stored policy (:meth:`Mandate.effective`). For
     each action, in order:
 
-    1. **refuse** what cannot be classified (``other``, an unknown kind, a missing claim); a path
-       outside the workspace, reads included, whatever the write scope; a path that is not in its
-       exact canonical form or that passes through a symbolic link; a host capability that was
+    1. **refuse** what cannot be classified (``other``, an unknown kind, a missing claim); a
+       relative path (the harness's current directory is not known to the host); a path outside
+       the workspace, reads included, whatever the write scope; a path that is not in its exact
+       canonical form or that passes through a symbolic link; a host capability that was
        not offered or whose arguments do not match its schema; a subagent when they are refused;
     2. **ask** by the engine's rule for each kind of claim: a written file through
        :meth:`Mandate.write_verdict` (out of scope, protected), a command through
@@ -1079,19 +1144,21 @@ class DelegatePolicy:
             return frozenset(self._approved_writes)
 
     def relative(self, path: object) -> tuple[str | None, str | None]:
-        """``(relative path, None)`` for a path inside the workspace in its exact canonical form
-        (``""`` for the workspace itself), else ``(None, reason code)``."""
+        """``(workspace-relative path, None)`` for an absolute path inside the workspace in its
+        exact canonical form (``""`` for the workspace itself), else ``(None, reason code)``. A
+        relative path is refused: what it names depends on the harness's current directory,
+        which moves (a shell ``cd``, a subagent's working directory) and which the host cannot
+        see."""
         if not isinstance(path, str) or not path:
             return None, REASON_NOT_CANONICAL
-        if path.startswith("/"):
-            if path == self.root:
-                return "", None
-            prefix = self.root + "/"
-            if not path.startswith(prefix):
-                return None, REASON_OUTSIDE_WORKSPACE
-            relative = path[len(prefix) :]
-        else:
-            relative = path
+        if not path.startswith("/"):
+            return None, REASON_RELATIVE_PATH
+        if path == self.root:
+            return "", None
+        prefix = self.root + "/"
+        if not path.startswith(prefix):
+            return None, REASON_OUTSIDE_WORKSPACE
+        relative = path[len(prefix) :]
         if path_problem(relative) is not None:
             return None, REASON_NOT_CANONICAL
         full = f"{self.root}/{relative}"
@@ -1148,7 +1215,10 @@ class DelegatePolicy:
         decision: object = self._asker(action, reason_text(ask))  # a host callable, unchecked
         if not isinstance(decision, ActionDecision):
             return _refuse(REASON_HOST_ERROR)
-        if not decision.allowed:
+        allowed: object = decision.allowed  # re-checked: a decision can be built past __init__
+        if not isinstance(allowed, bool):
+            return _refuse(REASON_HOST_ERROR)
+        if not allowed:
             return ActionDecision.deny(
                 decision.reason or _reason(REASON_ASKER_DENIED), REASON_ASKER_DENIED
             )

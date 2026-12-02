@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from slimx_agent.delegation import (
@@ -56,6 +56,7 @@ class Act:
     content: str | None = "changed\n"
     emit_event: bool = True
     decided_claim: bool | None = None  # what the ActionEvent claims; None: the truth
+    absolute: bool = True  # False: ask with the paths exactly as scripted (relative ones too)
 
 
 @dataclass(frozen=True)
@@ -234,8 +235,14 @@ class FakeSession:
             elif isinstance(step, Act):
                 allowed = True
                 asked = caps.approvals == APPROVALS_PER_ACTION
+                # Like a real harness at the workspace, it reports absolute paths.
+                action = replace(
+                    step.action,
+                    reads=tuple(self._path(p) if p else p for p in step.action.reads),
+                    writes=tuple(self._path(p) if p else p for p in step.action.writes),
+                )
                 if asked:
-                    decision = self.decide(step.action)
+                    decision = self.decide(action if step.absolute else step.action)
                     self.decisions.append(decision)
                     allowed = decision.allowed
                 if not allowed:

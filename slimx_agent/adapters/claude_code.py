@@ -7,16 +7,19 @@ against ``claude-agent-sdk`` 0.2.189, which bundles Claude Code 2.1.332.
 **What the host governs.** Every tool call passes a ``PreToolUse`` hook (no matcher: all tools,
 ``on_failure="block"``, which the SDK refuses to start without). The hook classifies the call
 (:func:`classify`) and asks the host's ``decide``: ``Read``/``Glob``/``Grep``/``LS``/
-``NotebookRead`` are reads of their paths; ``Write``/``Edit``/``MultiEdit``/``NotebookEdit``
-file changes; ``Bash`` (background or not, any timeout), ``PowerShell`` and ``Monitor`` commands;
-``WebFetch`` the URL's host and ``WebSearch`` the ``web_search`` destination; ``Agent``/``Task``
-subagents; ``mcp__slimx_host__<name>`` the offered host capabilities; the harness's bookkeeping
-(task list, its own background output, tool search, plan mode, structured output) internal;
-everything else (``AskUserQuestion``, ``Skill``, ``Config``, scheduling, worktrees, other MCP
-servers, ...) is unclassified and refused, and so is a file tool naming a path that starts with
-``~`` (the harness may expand it to its home, outside the workspace). A hook that raises or cannot evaluate fails closed
-(deny). ``can_use_tool`` is the second line where the CLI routes a call there, with the same
-decision. ``PostToolUse`` and ``PostToolUseFailure`` report each executed call as an action.
+``NotebookRead`` are reads of their (absolute) paths, a search without a ``path`` being pinned to
+the workspace; ``Write``/``Edit``/``MultiEdit``/``NotebookEdit`` file changes; ``Bash``
+(background or not, any timeout) a command; ``WebFetch`` the destination
+:func:`~slimx_agent.delegation.url_destination` names and ``WebSearch`` ``web_search``;
+``Agent``/``Task`` subagents; ``mcp__slimx_host__<name>`` the offered host capabilities; the
+harness's bookkeeping (task list, its own background output, tool search, plan mode, structured
+output) internal. Each mapped tool accepts only its known arguments (:data:`KNOWN_ARGUMENTS`).
+Everything else (``AskUserQuestion``, ``Skill``, ``Config``, ``Monitor``, scheduling, worktrees,
+other MCP servers, an unknown argument, Agent's ``isolation`` or ``cwd``, Bash's
+``dangerouslyDisableSandbox: true``, a path starting with ``~``, a climbing glob) is refused. A
+hook that raises or cannot evaluate fails closed (deny). ``can_use_tool`` is the second line where
+the CLI routes a call there, with the same decision. ``PostToolUse`` and ``PostToolUseFailure``
+report each executed call as an action.
 
 **What it cannot see.** A file a ``Bash`` command writes is seen only as that command line; the
 runner's delta check judges it afterwards. Built-in file tools and MCP servers run in the
@@ -84,7 +87,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol
-from urllib.parse import urlsplit
 
 try:
     import claude_agent_sdk
@@ -182,6 +184,7 @@ from slimx_agent.delegation import (
     UsageEvent,
     path_inside,
     redact,
+    url_destination,
 )
 
 AGENT_NAME: Final = "claude-code"
@@ -226,8 +229,81 @@ _WRITE_FIELDS: Mapping[str, str] = {
     "MultiEdit": "file_path",
     "NotebookEdit": "notebook_path",
 }
-_COMMAND_TOOLS: frozenset[str] = frozenset({"Bash", "PowerShell", "Monitor"})
 _SUBAGENT_TOOLS: frozenset[str] = frozenset({"Agent", "Task"})
+_SEARCH_TOOLS: frozenset[str] = frozenset({"Glob", "Grep"})
+STRUCTURED_OUTPUT: Final = "StructuredOutput"
+_SUBAGENT_ARGUMENTS: frozenset[str] = frozenset(
+    {"description", "prompt", "subagent_type", "model", "run_in_background"}
+)
+# The arguments each tool the classifier maps may carry; any other argument refuses the call, since
+# a newer argument may widen what the tool does (Bash's ``dangerouslyDisableSandbox``, Agent's
+# ``isolation: "remote"`` and ``cwd``, the attached-machine argument several tools gain). The sets
+# for Read, Write, Edit, NotebookEdit, Bash, Glob, Grep, WebFetch, WebSearch, Agent, TaskStop,
+# TaskUpdate, TodoWrite and ToolSearch were read from the input schemas in the bundled Claude Code
+# 2.1.332; the others follow those tools' documented shapes (a mismatch refuses, never allows).
+KNOWN_ARGUMENTS: Mapping[str, frozenset[str]] = {
+    "Read": frozenset({"file_path", "offset", "limit", "pages", "allow_large"}),
+    "NotebookRead": frozenset({"notebook_path", "cell_id"}),
+    "LS": frozenset({"path", "ignore"}),
+    "Glob": frozenset({"pattern", "path"}),
+    "Grep": frozenset(
+        {
+            "pattern",
+            "path",
+            "glob",
+            "output_mode",
+            "-B",
+            "-A",
+            "-C",
+            "context",
+            "-n",
+            "-i",
+            "-o",
+            "type",
+            "head_limit",
+            "offset",
+            "multiline",
+        }
+    ),
+    "Write": frozenset({"file_path", "content"}),
+    "Edit": frozenset({"file_path", "old_string", "new_string", "replace_all"}),
+    "MultiEdit": frozenset({"file_path", "edits"}),
+    "NotebookEdit": frozenset({"notebook_path", "cell_id", "new_source", "cell_type", "edit_mode"}),
+    "Bash": frozenset(
+        {"command", "timeout", "description", "run_in_background", "dangerouslyDisableSandbox"}
+    ),
+    "WebFetch": frozenset({"url", "prompt", "offset"}),
+    "WebSearch": frozenset({"query", "allowed_domains", "blocked_domains", "mode"}),
+    "Agent": _SUBAGENT_ARGUMENTS,
+    "Task": _SUBAGENT_ARGUMENTS,
+    "TodoWrite": frozenset({"todos"}),
+    "TaskCreate": frozenset({"subject", "description", "activeForm", "metadata"}),
+    "TaskGet": frozenset({"taskId"}),
+    "TaskList": frozenset(),
+    "TaskUpdate": frozenset(
+        {
+            "taskId",
+            "subject",
+            "description",
+            "activeForm",
+            "status",
+            "addBlocks",
+            "addBlockedBy",
+            "owner",
+            "metadata",
+        }
+    ),
+    "TaskOutput": frozenset({"task_id", "block", "timeout"}),
+    "BashOutput": frozenset({"bash_id", "filter"}),
+    "TaskStop": frozenset({"task_id", "shell_id"}),
+    "KillShell": frozenset({"shell_id"}),
+    "KillBash": frozenset({"shell_id"}),
+    "ToolSearch": frozenset({"query", "max_results"}),
+    "EnterPlanMode": frozenset(),
+    "ExitPlanMode": frozenset({"plan"}),
+}
+# The harness's own bookkeeping: its task list, its own background command's output and stop,
+# tool search, plan mode. (``StructuredOutput`` is bookkeeping too, keyed by the output schema.)
 _INTERNAL_TOOLS: frozenset[str] = frozenset(
     {
         "TodoWrite",
@@ -235,18 +311,20 @@ _INTERNAL_TOOLS: frozenset[str] = frozenset(
         "TaskGet",
         "TaskList",
         "TaskUpdate",
-        "BashOutput",
         "TaskOutput",
+        "BashOutput",
+        "TaskStop",
         "KillShell",
         "KillBash",
-        "TaskStop",
         "ToolSearch",
         "EnterPlanMode",
         "ExitPlanMode",
-        "StructuredOutput",
-        "Sleep",
     }
 )
+# The first Claude Code that honours ``verbatim_prompts`` (so an ``@path`` in a prompt is never
+# expanded into a file read no hook sees); the SDK's own constant of the same meaning.
+MINIMUM_CLI_VERSION: Final = "2.1.248"
+_VERSION = re.compile(r"^\s*(\d{1,9})\.(\d{1,9})\.(\d{1,9})")
 _ABORTED: frozenset[str] = frozenset({"aborted_streaming", "aborted_tools"})
 _RESULT_ERRORS: Mapping[str, str] = {
     "error_max_turns": ERROR_MAX_TURNS,
@@ -288,10 +366,28 @@ def _text(data: Mapping[str, Any], key: str) -> str | None:
 
 def _home_relative(name: str, data: Mapping[str, Any]) -> bool:
     """Whether a file tool names a path starting with ``~``."""
-    if name not in _READ_FIELDS and name not in _WRITE_FIELDS and name not in ("Glob", "Grep"):
+    if name not in _READ_FIELDS and name not in _WRITE_FIELDS and name not in _SEARCH_TOOLS:
         return False
     keys = ("file_path", "notebook_path", "path", *(("pattern",) if name == "Glob" else ()))
     return any((_text(data, key) or "").startswith("~") for key in keys)
+
+
+def _unknown_arguments(name: str, data: Mapping[str, Any]) -> list[str]:
+    known = KNOWN_ARGUMENTS.get(name)
+    if known is None:
+        return []
+    return sorted(str(key) for key in data if key not in known)
+
+
+def _structured_output_fits(data: Mapping[str, Any], schema: Mapping[str, Any] | None) -> bool:
+    """A ``StructuredOutput`` call carries the requested answer: only when an output schema was
+    requested, and only its properties when that schema closes them."""
+    if schema is None:
+        return False
+    properties = schema.get("properties")
+    if schema.get("additionalProperties") is False:
+        return isinstance(properties, Mapping) and all(key in properties for key in data)
+    return True
 
 
 def classify(
@@ -301,15 +397,25 @@ def classify(
     *,
     workspace: str,
     server: str = HOST_SERVER,
+    output_schema: Mapping[str, Any] | None = None,
 ) -> DelegateAction:
     """The contract's action for one Claude Code tool call. Paths are passed on exactly as the
-    harness gave them (the policy checks them); a call this function does not know, or whose
-    input lacks what its kind needs, comes out unclassified or without its claim, and is refused.
-    """
+    harness gave them (the policy checks them, and refuses a relative one); a call this function
+    does not know, one with an argument outside its known set, or one whose input lacks what its
+    kind needs comes out unclassified or without its claim, and is refused. A ``Glob`` or ``Grep``
+    without a ``path`` has no claim here: the session pins it to the workspace first."""
     name = tool_name if isinstance(tool_name, str) and tool_name else "unknown"
     if not isinstance(tool_input, Mapping):
         return DelegateAction(OTHER, name, action_id, summary=f"{name} (input not readable)")
     data: Mapping[str, Any] = tool_input
+    if name == STRUCTURED_OUTPUT:
+        if _structured_output_fits(data, output_schema):
+            return DelegateAction(INTERNAL, name, action_id)
+        return DelegateAction(OTHER, name, action_id, summary=f"{name} outside the output schema")
+    unknown = _unknown_arguments(name, data)
+    if unknown:
+        listed = redact(", ".join(unknown), 200)
+        return DelegateAction(OTHER, name, action_id, summary=f"{name} with unknown {listed}")
     if _home_relative(name, data):
         # The harness may expand "~" to its own home, outside the workspace, while the engine's
         # path rule reads it literally: such a path is never taken as inside the workspace.
@@ -317,29 +423,32 @@ def classify(
     if name in _READ_FIELDS:
         path = _text(data, _READ_FIELDS[name])
         return DelegateAction(READ, name, action_id, reads=(path,) if path else ())
-    if name in ("Glob", "Grep"):
-        base = _text(data, "path") or workspace
+    if name in _SEARCH_TOOLS:
+        base = _text(data, "path")
         pattern = _text(data, "pattern")
+        climbing = (pattern if name == "Glob" else _text(data, "glob")) or ""
+        if ".." in climbing:  # also inside braces: "{..,src}/*"
+            return DelegateAction(OTHER, name, action_id, summary=f"{name} that can climb")
+        if base is None or (name == "Glob" and pattern is None):
+            return DelegateAction(READ, name, action_id)
         reads: tuple[str, ...] = (base,)
-        if name == "Glob":
-            if pattern is None:
-                return DelegateAction(READ, name, action_id)
+        if name == "Glob" and pattern is not None:
             reads += (pattern if pattern.startswith("/") else f"{base}/{pattern}",)
         summary = f"{name.lower()} {pattern or ''} in {base}"
         return DelegateAction(READ, name, action_id, reads=reads, summary=summary)
     if name in _WRITE_FIELDS:
         path = _text(data, _WRITE_FIELDS[name])
         return DelegateAction(FILE_CHANGE, name, action_id, writes=(path,) if path else ())
-    if name in _COMMAND_TOOLS:
+    if name == "Bash":
         command = _text(data, "command")
-        if command is None:
-            return DelegateAction(OTHER, name, action_id, summary=f"{name} without a command")
+        if command is None or data.get("dangerouslyDisableSandbox") not in (None, False):
+            return DelegateAction(OTHER, name, action_id, summary=f"{name} outside its sandbox")
         background = " (background)" if data.get("run_in_background") is True else ""
         summary = f"run{background}: {command}"
         return DelegateAction(COMMAND, name, action_id, command=command, summary=summary)
     if name == "WebFetch":
         url = _text(data, "url") or ""
-        host = urlsplit(url).hostname if url else None
+        host = url_destination(url)
         return DelegateAction(
             WEB, name, action_id, destinations=(host,) if host else (), summary=f"fetch {url}"
         )
@@ -364,6 +473,31 @@ def classify(
 
 def _kind_of(tool_name: str, workspace: str) -> str:
     return classify(tool_name, {}, workspace=workspace).kind
+
+
+def pinned_input(tool_name: object, tool_input: object, workspace: str) -> dict[str, Any] | None:
+    """For a ``Glob`` or ``Grep`` without a ``path``: the same input with ``path`` set to the
+    workspace (the harness would otherwise search its current directory, which moves); ``None``
+    when nothing needs pinning."""
+    if tool_name in _SEARCH_TOOLS and isinstance(tool_input, Mapping) and "path" not in tool_input:
+        return {**tool_input, "path": workspace}
+    return None
+
+
+def cli_version_problem(version: object) -> str | None:
+    """Why a reported Claude Code version may not run a delegation, or ``None``: it must be
+    :data:`MINIMUM_CLI_VERSION` or later, so prompts are delivered verbatim."""
+    match = _VERSION.match(version) if isinstance(version, str) else None
+    if match is None:
+        return f"Claude Code did not report its version; {MINIMUM_CLI_VERSION} or later is required"
+    minimum = tuple(int(part) for part in MINIMUM_CLI_VERSION.split("."))
+    if tuple(int(part) for part in match.groups()) < minimum:
+        shown = redact(version, 40)
+        return (
+            f"Claude Code {shown} is older than {MINIMUM_CLI_VERSION}, the first version that "
+            "delivers prompts verbatim (an '@path' would be expanded into an unchecked read)"
+        )
+    return None
 
 
 # --------------------------------------------------------------------------- confinement
@@ -632,6 +766,14 @@ class ClaudeCodeAgent:
             )
         if not (os.path.isfile(cli) and os.access(cli, os.X_OK)):
             raise DelegationError("the Claude Code executable is missing or not executable")
+        # The SDK wheel records its bundled CLI's version beside it: check it before anything
+        # starts. Any CLI's version is checked again when its session reports it.
+        record = os.path.join(os.path.dirname(cli), "claude.version")
+        if os.path.isfile(record):
+            with open(record, encoding="utf-8") as handle:
+                problem = cli_version_problem(handle.read(64))
+            if problem is not None:
+                raise DelegationUnsupported(problem)
         return os.path.realpath(cli)
 
     def start(
@@ -715,6 +857,7 @@ class ClaudeCodeSession:
         self._session_id = request.resume or ""
         self._model = ""
         self._assistant_error: str | None = None
+        self._refusal: str | None = None  # set when the session must end at once (old CLI)
         self.stderr: deque[str] = deque(maxlen=40)
         self._result: DelegationResult | None = None
         self._done = threading.Event()
@@ -801,29 +944,45 @@ class ClaudeCodeSession:
     async def _ask(self, action: DelegateAction) -> ActionDecision:
         loop = asyncio.get_running_loop()
         decision: object = await loop.run_in_executor(None, self._decide, action)
-        if not isinstance(decision, ActionDecision):
+        allowed: object = getattr(decision, "allowed", None)
+        if not isinstance(decision, ActionDecision) or not isinstance(allowed, bool):
             return ActionDecision.deny(
                 "The host could not evaluate this action, so it is refused.", REASON_HOST_ERROR
             )
         return decision
 
+    def _classify(self, tool_name: object, tool_input: object, ident: str) -> DelegateAction:
+        return classify(
+            tool_name,
+            tool_input,
+            ident,
+            workspace=self.request.workspace,
+            output_schema=self.request.output_schema,
+        )
+
     async def _govern(self, tool_name: object, tool_input: object, ident: str) -> ActionDecision:
         """Classify, ask the host, and settle a changed input by asking again about the changed
-        call: only an unchanged second allow lets it run."""
+        call: only an unchanged second allow lets it run. A search without a ``path`` is asked
+        about, and runs, pinned to the workspace (:func:`pinned_input`)."""
         workspace = self.request.workspace
-        action = classify(tool_name, tool_input, ident, workspace=workspace)
+        pinned = pinned_input(tool_name, tool_input, workspace)
+        changed: dict[str, Any] | None = pinned
+        action = self._classify(tool_name, tool_input if pinned is None else pinned, ident)
         decision = await self._ask(action)
         if decision.allowed and decision.updated_input is not None:
-            changed = dict(decision.updated_input)
-            action = classify(tool_name, changed, ident, workspace=workspace)
+            proposed = dict(decision.updated_input)
+            proposed = pinned_input(tool_name, proposed, workspace) or proposed
+            action = self._classify(tool_name, proposed, ident)
             confirmed = await self._ask(action)
             if confirmed.allowed and confirmed.updated_input is None:
-                decision = ActionDecision(True, "", REASON_ALLOWED, changed)
+                changed = proposed
             else:
                 decision = ActionDecision.deny(
                     "The host changed this action and could not confirm the change.",
                     REASON_HOST_ERROR,
                 )
+        if decision.allowed:
+            decision = ActionDecision(True, decision.reason, REASON_ALLOWED, changed)
         with self._lock:
             if decision.allowed:
                 self._decided[ident] = action
@@ -859,7 +1018,7 @@ class ClaudeCodeSession:
     ) -> PermissionResult:
         ident = context.tool_use_id or ""
         try:
-            action = classify(tool_name, tool_input, ident, workspace=self.request.workspace)
+            action = self._classify(tool_name, tool_input, ident)
             self._emit(ApprovalRequestedEvent(action.kind, tool_name, action.describe(), ident))
             decision = await self._govern(tool_name, tool_input, ident)
         except Exception:  # noqa: BLE001 - an approval that cannot be decided is refused
@@ -883,9 +1042,7 @@ class ClaudeCodeSession:
                 action = self._decided.get(ident)
             decided = action is not None
             if action is None:
-                action = classify(
-                    name, data.get("tool_input"), ident, workspace=self.request.workspace
-                )
+                action = self._classify(name, data.get("tool_input"), ident)
             if not failed:
                 outcome = SUCCEEDED
             elif data.get("is_interrupt") is True:
@@ -1043,6 +1200,8 @@ class ClaudeCodeSession:
                     return final
             else:
                 self._on_message(message)
+                if self._refusal is not None:  # the session ends here; the CLI is closed
+                    return self._failure(ERROR_START, self._refusal)
         if self._close_requested:
             return self._closed()
         return self._failure(ERROR_EXECUTION, "Claude Code ended without a result")
@@ -1076,6 +1235,8 @@ class ClaudeCodeSession:
             self._model = str(data.get("model") or "")
             version = str(data.get("claude_code_version") or "")
             self._emit(StartedEvent(self._session_id, AGENT_NAME, version, self._model))
+            if self._refusal is None:
+                self._refusal = cli_version_problem(data.get("claude_code_version"))
             for server in data.get("mcp_servers") or []:
                 if (
                     isinstance(server, Mapping)

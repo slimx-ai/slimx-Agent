@@ -551,6 +551,24 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   proves that a core-only install refuses the adapter by naming the extra, and that the SDK stays
   behind the `claude` extra. The import-tier guard reads module sources without importing them,
   so it checks the adapter everywhere.
+- **Delegation hardening after an independent security review.**
+  - The policy refuses a relative path (`relative_path`): the harness resolves it against a
+    current directory that moves. `Glob`/`Grep` without a `path` are asked about, and run, pinned
+    to the workspace through changed input; a glob that can climb (`..`, also inside braces) is
+    refused.
+  - `url_destination` names a URL's destination only when every parser reads it the same way;
+    `WebFetch` uses it (`https://evil.example\@docs.python.org/` no longer passes as
+    `docs.python.org`, nor numeric IPv4 forms, userinfo, percent-encoding, punycode, a trailing
+    dot or a non-lower-case scheme).
+  - Every tool the Claude Code classifier maps accepts only its known arguments
+    (`KNOWN_ARGUMENTS`, read from the bundled CLI's schemas where possible); Agent's `isolation`
+    and `cwd`, Bash's `dangerouslyDisableSandbox: true` and any unknown argument are refused;
+    `Monitor` and `PowerShell` are no longer mapped; `StructuredOutput` must fit the requested
+    output schema.
+  - `ActionDecision` is strictly typed (`allowed` must be a real boolean), and the policy and the
+    adapter re-check it.
+  - The adapter requires Claude Code 2.1.248 or later (verbatim prompts): the bundled CLI's
+    recorded version before start, the reported version when the session starts.
 
 ### Changed
 
