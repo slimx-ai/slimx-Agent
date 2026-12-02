@@ -119,7 +119,10 @@ environment bound the rest.
    bound over it included) is recorded (`over_budget`, a `budget_exhausted` event, the error
    naming its basis), and a session that otherwise completed is `failed` (`over_budget`). For a
    harness that reports cost only at the end (Claude Code), the cost budget is checked after the
-   fact here; the harness's own `max_budget_usd` is the mid-run stop, and it is an estimate;
+   fact here; the harness's own `max_budget_usd` is the mid-run stop, and it is an estimate. A
+   limited figure the session could not count fully (unknown, or a lower bound still under its
+   limit) is named in `unenforced_budgets`: that budget could not be enforced, and the parent's
+   remainder for it becomes unknown;
 8. completes the result from its own records and lowers each label: `control` never above the
    agent's static ceiling, and `per_action` only when every observed action matches a decision
    the runner made (an adapter's own claim is not proof); `observation` never above the agent's
@@ -149,7 +152,8 @@ remaining = remaining_after(remaining, outcome.result.consumed)
   that asks before each action has its allowed actions counted (one past the cap is refused,
   `action_budget`); for any other agent the observed actions are counted (past the cap it is
   interrupted). The result's `consumed.actions`, the actions observed, is what the parent
-  subtracts.
+  subtracts. Since every tool call counts, a host delegating real work sets `max_actions` for it
+  in the mandate: a harness easily makes more than the default 60 calls on one objective.
 - `effective_budget` never gives the delegate more than the mandate allows or the parent has
   left, and refuses (`DelegationError`) when a remaining figure is unknown or used up: an
   unknown remainder cannot bound anything.
@@ -167,6 +171,15 @@ remaining = remaining_after(remaining, outcome.result.consumed)
 `claude-agent-sdk` 0.2.189, which bundles Claude Code 2.1.332). Static capabilities: guidance
 while running, interrupt, resume (only with a `state_dir`), per-action approvals, changed input,
 per-action events, host tools, structured output.
+
+**Usage.** Tokens come from the result's `model_usage` (every model, subagents included) as
+`reported`; without it, from the stream's assistant messages, only a `lower_bound` (the stream
+does not show every call a session makes). Cost is the CLI's estimate: the larger of the
+per-model `costUSD` sum and `total_cost_usd`. A model without a `costUSD`, one the CLI does not
+price (a model behind a gateway, for example), makes the cost a `lower_bound` (unknown when
+nothing is priced), never a zero. So a cost budget binds only for models the CLI prices: over
+an unpriced model it is reported in `unenforced_budgets` (unless the counted part already
+exceeds it), and the parent's cost remainder becomes unknown.
 
 **What the host governs.** Every tool call passes a `PreToolUse` hook with no matcher (all
 tools), `on_failure="block"` (the SDK refuses to start when the CLI cannot honour it) and a
@@ -284,15 +297,24 @@ before any tool of the delegate has run. Before it hands back its result, and so
 runner's final inspection, it kills each process of this user that carries the marker itself
 **and** descends from that launcher process (its parents lead to it, or it is still in the
 session the launcher leads, as an orphan of an exited shell is), checking each one again just
-before the signal; where Python has pidfds (`os.pidfd_open`) the process is pinned first, so a
-reused pid is never signalled, and elsewhere a reuse between that check and the signal remains
-possible. When the host process is PID 1 (a container's init) it also reaps the processes it
-killed and adopted. With the same uid a delegate can copy the marker into an unrelated process,
-which is why descent is required too; and it can clear the marker or leave the launcher's
-session after its parents exit, which escapes the reaping, as does a process of another user or
-anything on a system without `/proc`. Commands the scrub's bubblewrap starts are in a session of
-their own but still descend from the CLI while it runs, and `--die-with-parent` ends them with
-the CLI (a live run shows which applies; the example's `--probe` reports it). Guidance is tracked by
+before the signal; where Python has pidfds (`os.pidfd_open` and `signal.pidfd_send_signal`) the
+process is pinned first, so a reused pid is never signalled. Where it has not, the reaper checks
+and then kills by pid, and a reuse between that check and the signal remains possible: the
+uv-built Python 3.12.12 this was developed and gated with has neither function, so there the
+check-then-kill path is the one that runs. When the host process is PID 1 (a container's init)
+it also reaps the processes it killed and adopted. With the same uid a delegate can copy the
+marker into an unrelated process, which is why descent is required too; and it can clear the
+marker or leave the launcher's session after its parents exit, which escapes the reaping, as
+does a process of another user or anything on a system without `/proc`. In particular, with
+the bubblewrap scrub off, a `setsid nohup cmd &` now survives the session with its marker (it
+leaves the launcher's session and is orphaned, so it no longer descends from the launcher); the
+rule of 66e163b, which killed every marked process, would have killed it, at the price of also
+killing unrelated processes a delegate had marked. Commands the scrub's bubblewrap starts are in
+a session of their own but still descend from the CLI while it runs, and `--die-with-parent`
+ends them with the CLI (a live run shows which applies; the example's `--probe` reports it).
+The reaping runs at the end of the adapter's session thread: when the runner gives a session up
+as `did_not_stop`, the delegate's processes are bounded by nothing until that thread ends, and
+only the container bounds them if it never does. Guidance is tracked by
 message id: a turn's result must name the guidance (`user_message_uuids`) to count it as taken
 in; a result that names nothing proves nothing, and guidance still outstanding when the session
 ends is reported undelivered.
@@ -317,7 +339,10 @@ never a symbolic link, outside every workspace) they are kept in its `config`, a
   the adapter cannot tell it from the original. What tells them apart is the host's
   `workspace_identity` and the token the host keeps with the workspace it belongs to; a host that
   recreates a workspace and wants a fresh conversation does not pass the old token. A resume
-  continues that conversation, not its files.
+  continues that conversation, not its files. The binding protects against reuse (a session
+  resumed in another workspace, under another mandate, or from a guessed or logged session id),
+  not against a delegate running as the same user that rewrites the records, the transcripts or
+  the state directory while it runs.
 
 The delegate runs as the same user as the adapter, so no directory of that user is out of its
 reach: a command can still change the shared `config`, the session records or the state

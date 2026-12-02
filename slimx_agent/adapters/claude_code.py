@@ -1072,35 +1072,46 @@ def _int(value: object) -> int:
 
 
 def usage_from_result(message: ResultMessage, message_tokens: int | None) -> DelegateUsage:
-    """Usage for the session from its (cumulative) result: tokens from ``model_usage`` (all
-    models, subagents included) as reported, cost as the CLI's estimate. Without
-    ``model_usage``: tokens summed from assistant messages, cost from ``total_cost_usd``.
-    Anything missing or malformed stays unknown."""
+    """Usage for the session from its (cumulative) result.
+
+    Tokens: from ``model_usage`` (all models, subagents included) as ``reported``; without it,
+    the tokens summed from the stream's assistant messages, only a ``lower_bound`` (the stream
+    does not show every call a session makes). Cost, the CLI's estimate: the larger of the
+    per-model ``costUSD`` sum and ``total_cost_usd``. A model without a ``costUSD`` (one the CLI
+    does not price, behind a gateway for example) makes it a ``lower_bound``, never a zero, and
+    unknown when nothing is priced at all. Anything malformed stays unknown."""
     models = message.model_usage or {}
-    tokens: int | None = None
-    cost: float | None = None
     try:
-        if models:
-            tokens = sum(
-                _int(entry.get(key, 0))
-                for entry in models.values()
-                for key in (
-                    "inputTokens",
-                    "outputTokens",
-                    "cacheReadInputTokens",
-                    "cacheCreationInputTokens",
-                )
-            )
-            cost = float(sum(float(entry.get("costUSD", 0.0)) for entry in models.values()))
-        else:
+        total = None if message.total_cost_usd is None else float(message.total_cost_usd)
+        if not models:
             tokens = message_tokens
-            cost = None if message.total_cost_usd is None else float(message.total_cost_usd)
-        return DelegateUsage(
-            tokens,
-            UNKNOWN if tokens is None else REPORTED,
-            cost,
-            UNKNOWN if cost is None else ESTIMATED,
+            return DelegateUsage(
+                tokens,
+                UNKNOWN if tokens is None else LOWER_BOUND,
+                total,
+                UNKNOWN if total is None else ESTIMATED,
+            )
+        tokens = sum(
+            _int(entry.get(key, 0))
+            for entry in models.values()
+            for key in (
+                "inputTokens",
+                "outputTokens",
+                "cacheReadInputTokens",
+                "cacheCreationInputTokens",
+            )
         )
+        prices = [entry.get("costUSD") for entry in models.values()]
+        priced = [float(price) for price in prices if price is not None]
+        figures = [
+            figure for figure in (sum(priced) if priced else None, total) if figure is not None
+        ]
+        cost = max(figures) if figures else None
+        if cost is None:
+            basis = UNKNOWN
+        else:
+            basis = ESTIMATED if len(priced) == len(prices) else LOWER_BOUND
+        return DelegateUsage(tokens, REPORTED, cost, basis)
     except (ValueError, TypeError):
         return UNKNOWN_USAGE
 

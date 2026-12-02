@@ -1102,7 +1102,7 @@ def test_usage_comes_from_model_usage_or_stays_unknown():
     fallback = usage_from_result(_plain_result(total_cost_usd=0.5), 42)
     assert (fallback.tokens, fallback.tokens_basis, fallback.cost, fallback.cost_basis) == (
         42,
-        REPORTED,
+        core.LOWER_BOUND,  # summed from the stream, which misses calls (round E)
         0.5,
         ESTIMATED,
     )
@@ -2158,3 +2158,69 @@ def test_review_d_real_booleans_still_classify():
         classify("Bash", {"command": "ls", "dangerouslyDisableSandbox": True}, workspace="/w").kind
         == OTHER
     )
+
+
+# --------------------------------------------------------------------------- review fixes: E
+
+UNPRICED = {"inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 0}
+
+
+def test_review_e_a_model_without_a_price_makes_the_cost_a_lower_bound():
+    mixed = {"m1": model_usage(100, 50, 0.5), "m2": UNPRICED}
+    usage = usage_from_result(_plain_result(model_usage=mixed, total_cost_usd=9.0), None)
+    assert (usage.cost, usage.cost_basis) == (9.0, core.LOWER_BOUND)  # the larger figure
+    assert (usage.tokens, usage.tokens_basis) == (165, REPORTED)
+    usage = usage_from_result(_plain_result(model_usage=mixed), None)
+    assert (usage.cost, usage.cost_basis) == (0.5, core.LOWER_BOUND)  # never the unpriced 0
+    usage = usage_from_result(_plain_result(model_usage={"m2": UNPRICED}), None)
+    assert (usage.cost, usage.cost_basis) == (None, core.UNKNOWN)
+    usage = usage_from_result(_plain_result(model_usage={"m2": UNPRICED}, total_cost_usd=0.2), None)
+    assert (usage.cost, usage.cost_basis) == (0.2, core.LOWER_BOUND)
+    priced = {"m1": model_usage(1, 1, 0.5), "m3": model_usage(1, 1, 0.25)}
+    usage = usage_from_result(_plain_result(model_usage=priced, total_cost_usd=0.6), None)
+    assert (usage.cost, usage.cost_basis) == (0.75, ESTIMATED)
+    usage = usage_from_result(_plain_result(model_usage=priced, total_cost_usd=0.9), None)
+    assert (usage.cost, usage.cost_basis) == (0.9, ESTIMATED)
+
+
+def test_review_e_tokens_summed_from_the_stream_are_a_lower_bound():
+    usage = usage_from_result(_plain_result(total_cost_usd=0.5), 15)
+    assert (usage.tokens, usage.tokens_basis) == (15, core.LOWER_BOUND)
+    assert (usage.cost, usage.cost_basis) == (0.5, ESTIMATED)
+
+
+def test_review_e_an_unpriced_model_cannot_hide_an_overspend(workspace, fake_cli):
+    mixed = {"m1": model_usage(100, 50, 0.5), "m2": UNPRICED}
+
+    def ending(client):
+        return result_message(client, model_usage=mixed, total_cost_usd=9.0)
+
+    harness = Harness(fake_cli, [ending])
+    request = request_for(workspace, budget=core.DelegationBudget(max_cost=1.0))
+    result = run_delegation(harness.agent, request, make_mandate()).result
+    assert result.status == FAILED and result.error.code == core.ERROR_OVER_BUDGET
+    assert result.over_budget == ("cost",)
+    after = core.remaining_after(core.RemainingBudget(cost=2.0), result.consumed)
+    assert after.cost is None and "cost" in after.unknown  # not 1.5
+
+
+def test_review_e_a_budget_over_an_uncounted_figure_is_reported_unenforced(workspace, fake_cli):
+    def priced_in_part(client):
+        return result_message(client, model_usage={"m1": model_usage(1, 1, 0.1), "m2": UNPRICED})
+
+    request = request_for(workspace, budget=core.DelegationBudget(max_cost=1.0, max_tokens=1_000))
+    harness = Harness(fake_cli, [priced_in_part])
+    result = run_delegation(harness.agent, request, make_mandate()).result
+    assert result.status == COMPLETED and result.unenforced_budgets == ("cost",)
+    message = AssistantMessage(
+        content=[TextBlock(text="x")],
+        model="m",
+        message_id="msg-1",
+        usage={"input_tokens": 10, "output_tokens": 5},
+    )
+    script = [lambda c: init_message(workspace), message, result_message]  # no model_usage
+    result = run_delegation(Harness(fake_cli, script).agent, request, make_mandate()).result
+    assert result.usage.tokens_basis == core.LOWER_BOUND
+    assert result.unenforced_budgets == ("tokens", "cost")
+    after = core.remaining_after(core.RemainingBudget(tokens=1_000), result.consumed)
+    assert after.tokens is None and "tokens" in after.unknown  # not 985

@@ -624,6 +624,16 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     stop, resume, WebFetch, Glob and Grep through a link), each `observed`, `not_observed` or
     `could_not_test`, within `--max-cost` (default 0.75, about 20 to 30 model turns). Its
     verdicts are tested on synthetic evidence and its run against the scripted fake agent.
+  - Fourth review round. Claude Code cost is the larger of the per-model `costUSD` sum and
+    `total_cost_usd`; a model without a `costUSD` (one the CLI does not price) makes it a
+    `lower_bound`, or unknown, never a zero, and tokens summed from the stream (no
+    `model_usage`) are a `lower_bound`. A new `DelegationResult.unenforced_budgets` names a
+    token or cost limit the final usage could not be checked against (the parent's remainder
+    for it becomes unknown). The docs say a cost budget binds only for models the CLI prices,
+    that a host delegating real work sets `max_actions`, where the reaper checks and then kills
+    by pid (no pidfds in the uv-built Python 3.12 used here), that a `did_not_stop` session's
+    processes are unbounded until its thread ends, what the resume binding does not protect
+    against, and that with the scrub off a `setsid nohup cmd &` now survives with its marker.
 
 ### Changed
 

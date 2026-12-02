@@ -917,7 +917,10 @@ class DelegationResult:
     the agent's static capabilities and the runner's own evidence support. It never raises a
     label. ``resume_token`` is what a later request passes as ``resume`` to continue this
     session (``None`` when it cannot be resumed); the host keeps it with the workspace it
-    belongs to.
+    belongs to. ``over_budget`` names the token or cost figures counted over their limit;
+    ``unenforced_budgets`` the limited ones that could not be checked, because the figure is
+    unknown or only a lower bound under its limit (a cost budget over a model the harness does
+    not price, for example).
     """
 
     status: str
@@ -936,6 +939,7 @@ class DelegationResult:
     consumed: Consumption = Consumption()
     over_budget: tuple[str, ...] = ()
     resume_token: str | None = None
+    unenforced_budgets: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -1974,9 +1978,25 @@ class DelegationRun:
             agent=raw.agent or self.agent.name,
             consumed=consumed,
             over_budget=tuple(figure for figure, _ in over),
+            unenforced_budgets=self._unenforced(usage, over),
         )
         self._outcome = DelegationOutcome(result, delta, events)
         return self._outcome
+
+    def _unenforced(self, usage: DelegateUsage, over: list[tuple[str, str]]) -> tuple[str, ...]:
+        """The token or cost limits the final usage could not be checked against: the figure is
+        unknown, or a lower bound that has not passed the limit (the parent's remainder for it
+        becomes unknown too, :func:`remaining_after`)."""
+        budget = self.request.budget
+        flagged = {figure for figure, _ in over}
+        return tuple(
+            figure
+            for figure, maximum, basis in (
+                (TOKENS, budget.max_tokens, usage.tokens_basis),
+                (COST, budget.max_cost, usage.cost_basis),
+            )
+            if maximum is not None and figure not in flagged and basis in (UNKNOWN, LOWER_BOUND)
+        )
 
     def _inspect(self) -> tuple[WorkspaceDelta, str]:
         """The delta against the pre-run snapshot and why the post-run inspection was
