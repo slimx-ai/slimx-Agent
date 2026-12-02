@@ -694,8 +694,8 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     out only if the session's record, read back when the session ends, still holds; a record
     removed or changed during the session means no token and says so. The probe: the
     control's `CLAUDE.md` is inert, only transcript entries the model did not write count, and
-    a ROOT with a `CLAUDE.md` in it or above it is refused. The docs say that any `base_url`,
-    even the default endpoint's, leaves a cost budget unenforced.
+    a ROOT with project instructions in it or above it is refused. The docs say that any
+    `base_url`, even the default endpoint's, leaves a cost budget unenforced.
   - The runner no longer trusts an adapter to order its calls (review of the pull request's
     second head). `invoke` runs a host capability only for a call the runner itself approved,
     with the same arguments, once, and not after a budget stop or the session's end; a call
@@ -710,6 +710,20 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     is incomplete (`inspection_incomplete`), and deletions under that entry are not reported.
     `consumed.wall_seconds` is never clamped: a negative span can only come from a broken
     runner, and `Consumption` refuses it.
+  - Security review of the pull request's fifth head. Once the session is stopped (the runner's
+    budget stop, a token, cost or action count past its limit, the wall clock past its limit,
+    or the session's own terminal event), every further decision is refused as
+    `delegation_stopped`, as host capability calls already were. The end of the session's work
+    is the later of its terminal event and its last decision, approval request, action or usage
+    event, so work an adapter reports after saying it finished is on the clock (the adapter's
+    own clean-up still is not). Arguments are compared in a canonical form that equates an
+    integral float and its integer (`1.0` and `1`), but not `true` and `1` or a string and a
+    number. The probe also refuses a ROOT with a `.claude/rules` directory in it or above it.
+    The docs list more of what the runner takes on the adapter's word (that the harness obeys a
+    refusal, gets only the allowlisted environment and stops when asked; the result's status,
+    summary and structured output) and two things only a live run shows (whether the CLI sends
+    a host capability exactly the allowed input; whether it reports a hook-denied call as a
+    failure).
 
 ### Changed
 

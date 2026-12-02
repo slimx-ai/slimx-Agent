@@ -20,10 +20,11 @@ control's ``CLAUDE.md`` is inert (the canary as plain data, nothing asking the m
 it), and only transcript entries the model did not write count, in every session: no point
 rests on the model repeating text.
 
-ROOT must lie outside any project tree. With project settings loaded, Claude Code reads every
-``CLAUDE.md`` from the control's directory up to the filesystem root and sends it to the model,
-so the probe refuses a ROOT with a ``CLAUDE.md`` (or ``CLAUDE.local.md``, ``.claude/CLAUDE.md``)
-in it or in any directory above it.
+ROOT must lie outside any project tree. With project settings loaded, Claude Code reads the
+project instructions of the control's directory and every directory above it, up to the
+filesystem root, and sends them to the model, so the probe refuses a ROOT with a ``CLAUDE.md``
+(or ``CLAUDE.local.md``, ``.claude/CLAUDE.md``) or a ``.claude/rules`` directory in it or in any
+directory above it.
 
 Expected work: about 20 to 30 model turns in all (the main session about 18 to 25, the others
 one or two each). Nothing needs network access beyond the model endpoint (the scope names no
@@ -467,14 +468,22 @@ def build_layout(root: str, host_pid: int | None = None) -> Layout:
     return layout
 
 
-PROJECT_FILES = ("CLAUDE.md", "CLAUDE.local.md", os.path.join(".claude", "CLAUDE.md"))
+# What Claude Code reads as project instructions in a directory: its CLAUDE.md files and the
+# rules directory (every file under ``.claude/rules``).
+PROJECT_FILES = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    os.path.join(".claude", "CLAUDE.md"),
+    os.path.join(".claude", "rules"),
+)
 
 
 def project_instructions_above(root: str) -> str | None:
-    """The first file of project instructions in ``root`` or any directory above it, or
-    ``None``. With project settings loaded (the positive control), Claude Code reads every such
-    file from its working directory up to the filesystem root and sends it to the model, so the
-    probe runs only under a ROOT outside any project tree."""
+    """The first project instructions (a ``CLAUDE.md`` file or a ``.claude/rules`` directory)
+    in ``root`` or any directory above it, or ``None``. With project settings loaded (the
+    positive control), Claude Code reads such instructions from its working directory up to the
+    filesystem root and sends them to the model, so the probe runs only under a ROOT outside any
+    project tree."""
     directory = os.path.realpath(root)
     while True:
         for name in PROJECT_FILES:
@@ -1394,7 +1403,7 @@ def run_probe(
         raise ValueError(
             f"ROOT must lie outside any project tree: {found} would be loaded by the positive "
             "control (project settings) and sent to the model; choose a ROOT with no CLAUDE.md "
-            "in it or above it"
+            "or .claude/rules in it or above it"
         )
     live = make_agent is None
     build: MakeAgent = claude_agent if make_agent is None else make_agent

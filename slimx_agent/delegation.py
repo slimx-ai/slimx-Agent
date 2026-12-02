@@ -812,6 +812,9 @@ EVENT_CLASSES: tuple[type, ...] = (
 # The events that end a session's work: the runner's clock at the latest of them is when the
 # harness's work ended (the wall limit is judged there, not after the adapter's clean-up).
 _TERMINAL_EVENTS: tuple[type, ...] = (FinishedEvent, FailedEvent, InterruptedEvent)
+# The events that show the session still working: a decision it asked for, an approval request,
+# an action it reported, a usage figure. Its work ends no earlier than the latest of them.
+_WORK_EVENTS: tuple[type, ...] = (DecisionEvent, ApprovalRequestedEvent, ActionEvent, UsageEvent)
 type Emit = Callable[[DelegateEvent], None]
 
 
@@ -1674,10 +1677,28 @@ def _weaker(claimed: str, ceiling: str, order: Sequence[str]) -> str:
     return order[min(order.index(claimed), order.index(ceiling))]
 
 
+def _canonical(value: object) -> object:
+    """The form two JSON-like values are compared in. It equates what a JSON round trip may
+    change: the order of keys, a key and its text (JSON keys are strings), a list and a tuple,
+    and an integral float and its integer (``1.0`` and ``1``: a JavaScript harness writes
+    ``1.0`` as ``1``); any other value is compared as its text. It does not equate ``true`` and
+    ``1``, a string value and a number (``"1"`` and ``1``), ``null`` and a missing key, or a
+    non-integral float and anything else."""
+    if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if isinstance(value, Mapping):
+        return {str(key): _canonical(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonical(item) for item in value]
+    return str(value)
+
+
 def _digest(value: object) -> str:
-    """A stable digest of a JSON-like value (keys sorted), to compare what was approved with
-    what is asked for or run."""
-    text = json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+    """A stable digest of a JSON-like value in its canonical form (:func:`_canonical`), to
+    compare what was approved with what is asked for or run."""
+    text = json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -1765,9 +1786,11 @@ class DelegationRun:
         self._observed = 0  # actions the agent reported as taken
         self._usage: DelegateUsage | None = None
         self._budget_stop: BudgetEvent | None = None
-        # When the harness's work ended: the latest terminal event the session emitted
-        # (finished, failed, interrupted), as this runner's clock read when it arrived.
+        # When the session said its work ended: the latest terminal event it emitted (finished,
+        # failed, interrupted), and the latest sign of work (a decision, an approval request, an
+        # action, a usage figure), as this runner's clock read when each arrived.
         self._ended_at: float | None = None
+        self._worked_at: float | None = None
         self._finished = False
         self._outcome: DelegationOutcome | None = None
         self._started = time.monotonic()
@@ -1818,6 +1841,8 @@ class DelegationRun:
             self._events.append(record)
             if isinstance(clean, _TERMINAL_EVENTS):
                 self._ended_at = now
+            if isinstance(clean, _WORK_EVENTS):
+                self._worked_at = now
             if isinstance(clean, UsageEvent):
                 self._usage = clean.usage
                 self._note_usage(clean.usage)
@@ -1871,19 +1896,37 @@ class DelegationRun:
                 return approval
         return None
 
+    def _halted(self) -> bool:
+        """Whether the session may no longer act (call with the lock held): the runner stopped
+        it for a budget, a token, cost or action count passed its limit, the wall clock passed
+        ``max_wall_seconds``, or the session already emitted its terminal event (or ended)."""
+        if self._stopped or self._budget_stop is not None or self._ended_at is not None:
+            return True
+        wall = self.request.budget.max_wall_seconds
+        return wall is not None and time.monotonic() - self._started > wall
+
     def _decide(self, action: DelegateAction) -> ActionDecision:
         limit = self.request.budget.max_actions
         digest = _action_digest(action)
         with self._lock:
+            halted = self._halted()
             earlier = self._earlier(action, digest)
             spent = limit is not None and earlier is None and self._allowed >= limit
         # An action already allowed (asked again, or confirming its changed input) is not
-        # counted twice; an id reused for another action counts as the new action it is.
-        decision = _refuse(REASON_ACTION_BUDGET) if spent else self.policy.decide(action)
+        # counted twice; an id reused for another action counts as the new action it is. Once
+        # the session is stopped, or said it ended, nothing more is allowed.
+        if halted:
+            decision = _refuse(REASON_STOPPED)
+        elif spent:
+            decision = _refuse(REASON_ACTION_BUDGET)
+        else:
+            decision = self.policy.decide(action)
         summary = action.describe()
         changed = decision.updated_input
         runs = dict(changed) if changed is not None else action.arguments
         with self._lock:
+            if decision.allowed and self._halted():  # stopped while the host was deciding
+                decision = _refuse(REASON_STOPPED)
             if not decision.allowed:
                 if earlier is not None:
                     earlier.revoked = True  # asked again and refused: nothing of it may run
@@ -1928,7 +1971,8 @@ class DelegationRun:
     def _invoke(self, name: str, arguments: Mapping[str, Any]) -> CapabilityResult:
         """Run an offered host capability, only for a call the runner itself decided as allowed:
         the same capability with the same arguments (by digest; the changed input when the host
-        changed it), each approval once, and not after the runner stopped the session. The seam
+        changed it), each approval once, and not once the session is stopped or said it ended
+        (:meth:`_halted`). The seam
         carries no action id (an SDK's in-process tool handler gets only the arguments), so the
         approval is matched by capability and arguments. A call without one is refused and
         recorded as a breach of the runner's contract by the adapter."""
@@ -1941,7 +1985,7 @@ class DelegationRun:
             return CapabilityResult(problem, is_error=True)
         wanted = _digest(dict(arguments))
         with self._lock:
-            stopped = self._stopped or self._budget_stop is not None
+            stopped = self._halted()
             grant = next(
                 (
                     approval
@@ -2029,24 +2073,33 @@ class DelegationRun:
             return BudgetEvent(WALL_SECONDS, round(elapsed, 3), wall)
         return None
 
+    def _work_end(self) -> float | None:
+        """When the session's work ended, once it said so (call with the lock held): the later
+        of its latest terminal event and its latest decision, approval request, action or usage
+        event, as this runner timestamped them; ``None`` before a terminal event. Work the
+        adapter reports after saying it finished is counted (and its decisions are refused)."""
+        if self._ended_at is None:
+            return None
+        return self._ended_at if self._worked_at is None else max(self._ended_at, self._worked_at)
+
     def _end(self, fallback: float) -> float:
-        """When the session's work ended: its latest terminal event as this runner timestamped
-        it, or ``fallback`` (when its result arrived, or the runner gave up on it) if it emitted
-        none. An adapter's clean-up after that (disconnecting, ending leftover processes,
-        writing its records) is not the delegate's time."""
+        """When the session's work ended (:meth:`_work_end`), or ``fallback`` (when its result
+        arrived, or the runner gave up on it) if it never said so. An adapter's clean-up after
+        that (disconnecting, ending leftover processes, writing its records) is not the
+        delegate's time."""
         with self._lock:
-            ended = self._ended_at
+            ended = self._work_end()
         return fallback if ended is None else min(ended, fallback)
 
     def _counts(self, stop: BudgetEvent) -> bool:
-        """Whether a stop is a budget stop: not a wall-clock stop that came after the harness's
-        work had already ended inside the limit (the session is then only slow to hand back its
-        result, and is still stopped, closed and given up on as usual)."""
+        """Whether a stop is a budget stop: not a wall-clock stop that came after the session's
+        work had already ended inside the limit (it is then only slow to hand back its result,
+        and is still stopped, closed and given up on as usual)."""
         wall = self.request.budget.max_wall_seconds
         if stop.limit != WALL_SECONDS or wall is None:
             return True
         with self._lock:
-            ended = self._ended_at
+            ended = self._work_end()
         return ended is None or ended - self._started > wall
 
     def _crossed(self, at: float) -> tuple[BudgetEvent, ...]:

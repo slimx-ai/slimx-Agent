@@ -1260,36 +1260,49 @@ def test_offered_capabilities_become_an_in_process_mcp_server(workspace, fake_cl
         calls.append(dict(arguments))
         return {"name": "Ada"}
 
+    answers: list[dict] = []
+
+    def through_the_server(tool_input):
+        """What the CLI does once the hook allowed the call: run the in-process tool handler (in
+        a thread of its own, as the scripted session's loop is busy) with the call's input,
+        then a call that fails its schema, then the same call again."""
+
+        def run_handlers() -> None:
+            handler = {tool.name: tool for tool in captured["tools"]}["lookup"].handler
+            for arguments in (tool_input, {"nope": 1}, tool_input):
+                answers.append(asyncio.run(handler(dict(arguments))))
+
+        worker = threading.Thread(target=run_handlers)
+        worker.start()
+        worker.join(10)
+
     script = [
         lambda client: init_message(workspace, status="failed"),
-        Tool(f"mcp__{HOST_SERVER}__lookup", {"id": "7"}, "c1"),
+        Tool(f"mcp__{HOST_SERVER}__lookup", {"id": "7"}, "c1", effect=through_the_server),
         Tool(f"mcp__{HOST_SERVER}__secret", {}, "c2"),
         lambda client: result_message(client),
     ]
     harness = Harness(fake_cli, script)
-    run = start_delegation(
+    outcome = run_delegation(
         harness.agent,
         request_for(workspace, capabilities=capabilities),
         make_mandate(),
         handlers={"lookup": lookup, "ping": lambda arguments: "pong"},
     )
-    assert run._session is not None and run._session.wait(10) is not None
     assert captured["name"] == HOST_SERVER
     tools = {tool.name: tool for tool in captured["tools"]}
     assert set(tools) == {"lookup", "ping"}
     assert tools["ping"].input_schema == {"properties": {}, "type": "object"}
     assert tools["lookup"].input_schema["required"] == ["id"]
-    # The scripted CLI asked about the lookup (c1), so the runner approved that one call.
-    answer = asyncio.run(tools["lookup"].handler({"id": "7"}))
+    # The hook allowed the lookup (c1), so the runner ran that one call, once.
+    answer, bad, again = answers
     assert answer == {"content": [{"type": "text", "text": '{"name": "Ada"}'}], "is_error": False}
-    bad = asyncio.run(tools["lookup"].handler({"nope": 1}))
     assert bad["is_error"] is True
-    again = asyncio.run(tools["lookup"].handler({"id": "7"}))  # one approval, one run
-    assert again["is_error"] is True
-    outcome = run.wait()
+    assert again["is_error"] is True  # one approval, one run
     assert calls == [{"id": "7"}]
-    assert [r.tool for r in outcome.result.refused] == [f"mcp__{HOST_SERVER}__secret", "lookup"]
-    assert outcome.result.refused[1].reason_code == core.REASON_ADAPTER_CONTRACT
+    refused = {r.tool: r.reason_code for r in outcome.result.refused}
+    assert set(refused) == {f"mcp__{HOST_SERVER}__secret", "lookup"}
+    assert refused["lookup"] == core.REASON_ADAPTER_CONTRACT
     assert outcome.result.control == CONTROL_ENVIRONMENT_ONLY  # a run nobody approved
     assert any(
         "host capabilities server is failed" in e.text for e in events_of(outcome, ProgressEvent)

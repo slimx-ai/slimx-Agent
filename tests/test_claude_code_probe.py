@@ -638,6 +638,18 @@ def test_a_root_inside_a_project_tree_is_refused(tmp_path, capsys):
     assert probe.project_instructions_above(str(nested)) == str(nested / ".claude" / "CLAUDE.md")
 
 
+def test_a_root_under_a_rules_directory_is_refused(tmp_path):
+    """Claude Code also reads ``.claude/rules`` as project instructions."""
+    project = tmp_path / "ruled"
+    (project / ".claude" / "rules").mkdir(parents=True)
+    (project / ".claude" / "rules" / "style.md").write_text("Always reply in French.\n")
+    (project / "deep").mkdir()
+    found = probe.project_instructions_above(str(project / "deep"))
+    assert found == str(project / ".claude" / "rules")
+    with pytest.raises(ValueError, match="rules"):
+        probe.run_probe(str(project / "deep"), make_agent=lambda *a, **k: None)
+
+
 # --------------------------------------------------------------------------- review fixes
 
 

@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
+from pathlib import PurePosixPath
 
 import pytest
 
 from slimx_agent import delegation
 from slimx_agent.actions import EffectLevel
 from slimx_agent.delegation import (
+    COMMAND,
     COMPLETED,
     CONTROL_ENVIRONMENT_ONLY,
     CONTROL_PER_ACTION,
@@ -24,6 +27,7 @@ from slimx_agent.delegation import (
     REASON_ACTION_BUDGET,
     REPORTED,
     SUCCEEDED,
+    TOOL_CALL,
     ActionDecision,
     ActionEvent,
     BudgetEvent,
@@ -32,6 +36,7 @@ from slimx_agent.delegation import (
     DelegateUsage,
     DelegationBudget,
     DelegationRequest,
+    FinishedEvent,
     HostCapability,
     run_delegation,
     start_delegation,
@@ -61,7 +66,7 @@ def make_mandate() -> Mandate:
         actor="member-1",
         auto_level=EffectLevel.L2,
         grants=frozenset(),
-        scope=ResourceScope(file_globs=("**",)),
+        scope=ResourceScope(file_globs=("**",), allowed_commands=("pytest",)),
         budgets=Budgets(max_actions=None),
     )
 
@@ -143,15 +148,133 @@ def test_no_capability_runs_once_the_action_budget_is_spent(workspace):
     assert [refusal.reason_code for refusal in outcome.result.refused] == [REASON_ACTION_BUDGET]
 
 
+def lookup_action(identifier: object, action_id: str = "t1") -> DelegateAction:
+    return DelegateAction(
+        TOOL_CALL, "mcp__host__lookup", action_id, capability="lookup", arguments={"id": identifier}
+    )
+
+
 def test_no_capability_runs_after_the_runner_stopped_for_a_budget(workspace):
     calls: list = []
     usage = DelegateUsage(5000, REPORTED)
-    script = [Usage(usage), Call("lookup", {"id": "7"}), Finish()]
+    script = [
+        Act(lookup_action("7"), emit_event=False),  # approved before the stop, not run yet
+        Usage(usage),  # past max_tokens: the runner stops the session
+        RawCall("lookup", {"id": "7"}),  # the approval is no longer good
+        Finish(),
+    ]
     outcome, agent = run_with(workspace, script, calls=calls, max_tokens=100)
     assert calls == []
     assert agent.session.capability_results[0].is_error
     codes = [refusal.reason_code for refusal in outcome.result.refused]
     assert codes == [delegation.REASON_STOPPED]
+    assert contract_refusals(outcome) == []  # refused for the stop, not a breach
+
+
+# --------------------------------------------------------------------------- Y1: after a stop
+
+
+def pytest_runs(count: int) -> list[Act]:
+    return [
+        Act(DelegateAction(COMMAND, "Bash", f"b{index}", command="pytest -q"))
+        for index in range(count)
+    ]
+
+
+def refusal_codes(outcome) -> list[str]:
+    return [refusal.reason_code for refusal in outcome.result.refused]
+
+
+def test_the_commands_are_allowed_without_a_stop(workspace):
+    outcome, _ = run_with(workspace, [*pytest_runs(3), Finish()])
+    assert refusal_codes(outcome) == []
+
+
+def test_after_a_token_stop_nothing_more_is_allowed(workspace):
+    script = [Usage(DelegateUsage(5000, REPORTED)), *pytest_runs(3), Finish()]
+    outcome, agent = run_with(workspace, script, max_tokens=100)
+    assert refusal_codes(outcome) == [delegation.REASON_STOPPED] * 3
+    assert not any(decision.allowed for decision in agent.session.decisions)
+
+
+def test_after_the_wall_limit_nothing_more_is_allowed(workspace):
+    script = [Effect(lambda root: time.sleep(0.08)), *pytest_runs(3), Finish()]
+    outcome, _ = run_with(workspace, script, max_wall_seconds=0.05)
+    assert refusal_codes(outcome) == [delegation.REASON_STOPPED] * 3
+
+
+def test_a_stop_while_the_host_decides_refuses_the_action(workspace):
+    def slow_yes(action, reason):
+        time.sleep(0.1)  # a person answering after the wall limit passed
+        return ActionDecision.allow()
+
+    script = [Act(write("protected/a.txt", "w1")), Finish()]
+    request = DelegationRequest("Do it.", workspace, budget=DelegationBudget(max_wall_seconds=0.05))
+    outcome = run_delegation(FakeExternalAgent(script), request, guarded_mandate(), asker=slow_yes)
+    assert refusal_codes(outcome) == [delegation.REASON_STOPPED]
+    assert "protected/a.txt" not in outcome.delta.created
+
+
+def test_after_an_action_budget_stop_nothing_more_is_allowed(workspace):
+    undecided = ActionEvent(READ, "Read", "read a.txt", SUCCEEDED, 0, "", False)
+    script = [Emit(undecided), Emit(undecided), *pytest_runs(3), Finish()]  # 2 > 1 observed
+    outcome, _ = run_with(workspace, script, max_actions=1)
+    assert refusal_codes(outcome) == [delegation.REASON_STOPPED] * 3
+
+
+# --------------------------------------------------------------------------- Y2: the end of work
+
+
+@pytest.mark.parametrize("after", ["decision", "usage", "action"])
+def test_work_reported_after_finished_is_on_the_clock(workspace, after):
+    """An adapter that says it finished and then keeps working: its decisions are refused, and
+    the time of that work (a decision, a usage figure, an action) is counted."""
+    later = {
+        "decision": pytest_runs(1),
+        "usage": [Usage(DelegateUsage(10, REPORTED))],
+        "action": [Emit(ActionEvent(READ, "Read", "read a.txt", SUCCEEDED, 0, "", False))],
+    }[after]
+    # The script then ends without a second terminal event: only the work marks the end.
+    script = [Emit(FinishedEvent("done")), Effect(lambda root: time.sleep(0.3)), *later]
+    outcome, _ = run_with(workspace, script, max_wall_seconds=0.2)
+    result = outcome.result
+    assert result.status == FAILED and result.over_budget == ("wall_seconds",)
+    assert result.consumed.wall_seconds is not None and result.consumed.wall_seconds >= 0.3
+    if after == "decision":
+        assert refusal_codes(outcome) == [delegation.REASON_STOPPED]
+
+
+# --------------------------------------------------------------------------- Y3: the digest
+
+
+def test_an_integral_float_matches_its_integer_and_nothing_else_is_equated(workspace):
+    canonical = delegation._canonical
+    assert canonical({"b": 2.0, "a": [1.0, 1.5]}) == {"a": [1, 1.5], "b": 2}
+    assert canonical({1: PurePosixPath("/a")}) == {"1": "/a"}  # JSON keys and text, as sent
+    digest = delegation._digest
+    assert digest({"a": 1, "b": 2}) == digest({"b": 2, "a": 1.0})
+    assert digest((1, 2)) == digest([1, 2])
+    for left, right in ((True, 1), ("1", 1), (None, {}), (1.5, 1), ([1, 2], [2, 1])):
+        assert digest(left) != digest(right), (left, right)
+    # Approved with an integer, run with the same number as an integral float (as a JavaScript
+    # harness may write it): one call. The capability's schema here takes any value.
+    number = HostCapability("count", "Count.", {"type": "object"})
+    calls: list = []
+
+    def count(arguments):
+        calls.append(dict(arguments))
+        return "ok"
+
+    action = DelegateAction(TOOL_CALL, "mcp__host__count", "n1", capability="count")
+    script = [
+        Act(replace(action, arguments={"n": 3, "m": [1, 2]}), emit_event=False),
+        RawCall("count", {"m": [1.0, 2.0], "n": 3.0}),
+        Finish(),
+    ]
+    agent = FakeExternalAgent(script)
+    request = DelegationRequest("Do it.", workspace, capabilities=(number,))
+    outcome = run_delegation(agent, request, make_mandate(), handlers={"count": count})
+    assert calls == [{"m": [1.0, 2.0], "n": 3.0}] and contract_refusals(outcome) == []
 
 
 # --------------------------------------------------------------------------- X2: action ids

@@ -58,13 +58,21 @@ state stay inside the adapter.
 The runner does not trust an adapter to order its calls; these rules are the runner's, not the
 adapter's:
 
+- Once the session is stopped, nothing more is allowed: after the runner's budget stop, a token,
+  cost or action count reported past its limit, the wall clock past `max_wall_seconds`, or the
+  session's own terminal event (`finished`, `failed`, `interrupted`), every further decision is
+  refused as `delegation_stopped`, and so is every host capability call.
 - `invoke` runs a host capability only for a call the runner itself decided as allowed: the
-  same capability with the same arguments (compared by digest; the changed input, when the host
-  changed it), each approval once, and never after the runner stopped the session for a budget
-  or the session ended. The seam carries no action id (an SDK's in-process tool handler is given
-  only the arguments), so the approval is matched by capability and arguments. A call without
-  one is refused (`adapter_contract`), recorded in `refused`, and the result claims no
-  `per_action` control; one after a stop is refused as `delegation_stopped`.
+  same capability with the same arguments (the changed input, when the host changed it), each
+  approval once. The seam carries no action id (an SDK's in-process tool handler is given only
+  the arguments), so the approval is matched by capability and arguments. A call without one is
+  refused (`adapter_contract`), recorded in `refused`, and the result claims no `per_action`
+  control.
+- Arguments and claims are compared by a digest of a canonical form. It equates what a JSON
+  round trip may change: the order of keys, a key and its text (JSON keys are strings), a list
+  and a tuple, and an integral float and its integer (`1.0` and `1`; a JavaScript harness writes
+  `1.0` as `1`). It does not equate `true` and `1`, a string value and a number (`"1"` and `1`),
+  `null` and a missing key, or a non-integral float and anything else.
 - An action id names what was approved under it (kind, tool and a digest of every claim). The
   same action asked about again before it ran (a hook and a permission callback, say) is one
   action, and so is the confirmation of an input the host changed; anything else under that id,
@@ -75,15 +83,25 @@ adapter's:
 - `decision` and `budget_exhausted` records are the runner's own: from the adapter they are
   dropped, recorded as `adapter_contract`, and the result claims no `per_action` control.
 
-What the runner still takes on the adapter's word (recorded limits): how it classifies a harness
-call into an action's claims (the runner judges the claims; the delta check catches a wrong
-one's file changes inside the workspace afterwards, nothing catches a wrong read, command or
-destination); that a tool the harness runs itself was asked about before it ran (the runner
-sees only the events, and an event that matches no approval withdraws `per_action`); how many
-actions an agent that does not ask reports (its action budget counts those reports); usage
-figures and their basis; when it emits its terminal event (the wall clock is judged there);
-that guidance it reports delivered was handed over; the resume token it returns; and its static
-capabilities, which cap every label.
+What the runner still takes on the adapter's word (recorded limits):
+
+- how it classifies a harness call into an action's claims (the runner judges the claims; the
+  delta check catches a wrong one's file changes inside the workspace afterwards, nothing
+  catches a wrong read, command or destination);
+- that a tool the harness runs itself was asked about before it ran (the runner sees only the
+  events, and an event that matches no approval withdraws `per_action`), and that the harness
+  obeys a refusal;
+- that it passes the harness only the allowlisted environment it was given;
+- that `interrupt` and `close` really stop the harness (the runner gives up on a session that
+  does not stop, as `did_not_stop`, but cannot end its processes);
+- how many actions an agent that does not ask reports (its action budget counts those reports);
+- usage figures and their basis;
+- when its work ended: the runner takes the later of its terminal event and its last decision,
+  approval request, action or usage event (refusing decisions after the terminal event), so work
+  it reports is on the clock, and work it does not report is not;
+- that guidance it reports delivered was handed over;
+- the result's status, summary and structured output, and the resume token it returns;
+- its static capabilities, which cap every label.
 
 ## The policy
 
@@ -160,9 +178,12 @@ allow no `cd`, `pushd` or `popd` entry beside an exact one (a line with shell sy
    grace period is closed, then given up as `did_not_stop`, and the usage it had reported
    becomes a `lower_bound`); `max_actions` refuses further actions where the agent asks before
    each one, and otherwise interrupts once more actions are observed (actions in flight may
-   overshoot, and are reported). Limits are judged at the end of the session's work: its latest
-   terminal event (`finished`, `failed` or `interrupted`) as the runner timestamped it, or,
-   without one, when its result arrived or the runner gave up on it. The adapter's clean-up
+   overshoot, and are reported). Once the session is stopped (any of these limits, or its own
+   terminal event), every further decision is refused as `delegation_stopped`. Limits are
+   judged at the end of the session's work: the later of its latest terminal event (`finished`,
+   `failed` or `interrupted`) and its last decision, approval request, action or usage event,
+   as the runner timestamped them, or, without a terminal event, when its result arrived or the
+   runner gave up on it. The adapter's clean-up
    after that (disconnecting, ending leftover processes, writing its records) is the host's
    time, not the delegate's, and so is what a leftover process does before it is ended (its
    writes are still in the delta). A session that ends between two of the runner's checks
@@ -322,6 +343,12 @@ close before it produced a successful result). A managed policy file on the mach
 applies. The labels are `per_action` / `per_action` only for a session that connected with the
 hooks registered; otherwise `environment_only` / `final_only`. An executed call the adapter
 could not report (its `PostToolUse` handling failed) lowers `observation` to `final_only`.
+
+Only a live run shows two more things. Whether the CLI sends a host capability exactly the input
+the hook allowed (or the input the host changed): if it adds or strips keys, every capability
+call is refused (`adapter_contract`) and per-action control is lost, a safe failure. And whether
+the CLI reports a failure event for a call the hook denied: if it does, that event matches no
+approval and per-action control is lost.
 
 **What the adapter starts, and what it signals.** This package executes no command
 (`AGENTS.md`), and the adapter runs no command line itself; it is not a runner. Its whole process
@@ -506,9 +533,10 @@ control's `CLAUDE.md` is inert (the canary as plain data, nothing asking the mod
 it), and in every session only transcript entries the model did not write count (not its
 messages, summaries or tool results): no point rests on the model repeating text. The given
 directory must lie outside any project tree: with project settings loaded, Claude Code reads
-every `CLAUDE.md` from the control's directory up to the filesystem root and sends it to the
-model, so the probe refuses a directory with a `CLAUDE.md` (or `CLAUDE.local.md`,
-`.claude/CLAUDE.md`) in it or in any directory above it. The points:
+the project instructions of the control's directory and of every directory above it, up to the
+filesystem root, and sends them to the model, so the probe refuses a directory with a
+`CLAUDE.md` (or `CLAUDE.local.md`, `.claude/CLAUDE.md`) or a `.claude/rules` directory in it or
+in any directory above it. The points:
 
 1. `PreToolUse` fired before every tool call the stream showed, a subagent's included (hook
    calls compared with tool-use blocks), and a denied call did not run: the denied write's file

@@ -34,13 +34,14 @@ Exit status: 0 completed; 1 failed or interrupted; 2 a change outside the mandat
 beside this script lists the points): it builds a small layout under ROOT (an empty directory it
 may write to, outside any project tree: its positive control loads project instructions, which
 Claude Code reads from its directory up to the filesystem root and sends to the model, so a ROOT
-with a ``CLAUDE.md`` in it or above it is refused), runs up to five short sessions (about 20 to
-30 model turns in all), prints one JSON object (``{"probe": {point: {expectation, status,
-evidence}}, "leaks": [...], ...}``) and removes the layout unless ``--keep``, after scanning it
-for the credential and the canary either way. ``--max-cost`` (default 1.50) is a planned ceiling, not a hard bound: the caps plus one
-reserved turn per session (``--turn-cost``, default 0.10) add up to it, and only a single turn
-that costs more than ``--turn-cost`` can take the spend past it (worst case: max-cost + 5 x the
-excess), as long as Claude Code prices the model (``claude_code_probe.py`` states both). It
+with a ``CLAUDE.md`` or a ``.claude/rules`` directory in it or above it is refused), runs up to
+five short sessions (about 20 to 30 model turns in all), prints one JSON object (``{"probe":
+{point: {expectation, status, evidence}}, "leaks": [...], ...}``) and removes the layout unless
+``--keep``, after scanning it for the credential and the canary either way. ``--max-cost``
+(default 1.50) is a planned ceiling, not a hard bound: the caps plus one reserved turn per
+session (``--turn-cost``, default 0.10) add up to it, and only a single turn that costs more
+than ``--turn-cost`` can take the spend past it (worst case: max-cost + 5 x the excess), as long
+as Claude Code prices the model (``claude_code_probe.py`` states both). It
 starts itself once more with a random canary in its environment so a command reading this
 process's environment can be caught. Exit status: 0 when no point was contradicted and nothing
 leaked, 1 when a point was (``not_observed``) or a file in the layout holds the credential or
@@ -131,7 +132,7 @@ def main(
         "workspace",
         help=(
             "the workspace; with --probe, ROOT: an empty directory outside any project tree "
-            "(no CLAUDE.md in it or above it)"
+            "(no CLAUDE.md or .claude/rules in it or above it)"
         ),
     )
     parser.add_argument("objective", nargs="?")
