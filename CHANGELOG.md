@@ -15,6 +15,14 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 
 ### Added
 
+- **Optional official Codex adapter** (`slimx-agent[codex]`, `openai-codex==0.173.0` and its
+  bundled app-server): escalation approvals through the mandate, offered host dynamic tools,
+  observable action/result evidence, steering/interruption, scope-bound resume and structured
+  answers. Requires an operator-prepared same-platform Codex home; never reads/copies credentials
+  or starts login. Control is escalation-only; cost is unknown. SDK-typed offline tests and an
+  independent optional-extra gate cover it; live authentication/runtime behavior is unverified.
+  Host adoption remains separate. See [the delegation contract](docs/delegation.md).
+
 - **Action descriptors** (`slimx_agent.actions`). Every action objective mode may dispatch is a
   complete `ActionDescriptor`: its real effect level (`EffectLevel` L0–L5, fixed, or derived from
   the arguments and never above the declared level), required grant, idempotency class

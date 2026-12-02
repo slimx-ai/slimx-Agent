@@ -581,7 +581,7 @@ applied. What a host can claim depends on the adapter:
 | Adapter | `control` at best | `observation` at best | What it cannot see or stop |
 | --- | --- | --- | --- |
 | `adapters.claude_code` (extra `claude`, Claude Agent SDK) | `per_action`: every tool call passes a `PreToolUse` hook that asks the host (fails closed) | `per_action` (`PostToolUse` / `PostToolUseFailure`) | what a `Bash` command does beyond its command line (its file writes are judged by the delta afterwards); server-side tools the API runs for the model (reported, and they withdraw `per_action`); the adapter confines no command itself: the CLI's own bubblewrap sandbox (with the credential scrub) does what it does, and built-in file tools run in the CLI process outside it |
-| Codex (not built yet; app-server) | `escalations_only`: only what its sandbox escalates can be answered | `per_action` (command and file-change items) | everything its sandbox allows without asking |
+| `adapters.codex` (extra `codex`, official Python SDK 0.173.0 / app-server) | `escalations_only`: only what its sandbox escalates can be answered | `per_action` (command and file-change items) | everything its sandbox allows without asking; prepared same-platform login and host isolation are operator prerequisites |
 | Any adapter without approvals | `environment_only` | as its events allow | everything inside the session; only the delta and the environment bound it |
 
 The Claude Code adapter starts the CLI bundled in the SDK wheel through a private launcher that
@@ -601,6 +601,14 @@ the model: an unpriced model or any `base_url` (a gateway, even one set to the d
 endpoint) leaves it in `unenforced_budgets`. The example and its live probe
 ([`examples/delegate_claude_code.py`](examples/delegate_claude_code.py)) are for a disposable
 container, and the probe runs only under a directory outside any project tree.
+
+The optional Codex adapter uses the official pinned SDK and bundled app-server. It supports
+host dynamic tools, steering, interruption, scope-bound resume and structured results, with
+**escalation-only** approval control and unknown cost. It requires an explicitly prepared,
+same-platform Codex home; it neither starts login nor copies credentials. See the
+[Codex contract and limits](docs/delegation.md#codex-slimx_agentadapterscodex-extra-codex) and
+[opt-in example](examples/delegate_codex.py). SDK-typed offline tests pass; live login and runtime
+behavior are not operationally verified.
 
 ## Static contracts
 
@@ -639,7 +647,8 @@ The core install needs only pydantic. The `service` extra adds FastAPI, uvicorn,
 `slimx` extra adds the `slimx` model library that `slimx-agent run` uses. The `claude` extra adds
 the Claude Agent SDK for `slimx_agent.adapters.claude_code`; its platform wheel bundles the
 Claude Code CLI (about 170 MB). The development install does not download it; the `claude-test`
-extra pins it exactly for the adapter's own tests.
+extra pins it exactly for the adapter's own tests. The `codex` extra pins the official
+`openai-codex==0.173.0` and its bundled CLI; default development installs download neither SDK.
 Release identity and the gated release procedure are in [`docs/release.md`](docs/release.md);
 changes are in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -666,6 +675,16 @@ mypy                                           # the adapter against the SDK's r
 pytest tests/test_claude_code_adapter.py --cov --cov-report=json:coverage.json
 python scripts/check_coverage.py coverage.json --extra claude
 python scripts/verify_distribution.py --extra claude
+```
+
+The Codex adapter has its own optional CI job and floor:
+
+```bash
+pip install -e '.[dev,service,codex]'
+mypy
+pytest tests/test_codex_adapter.py tests/test_package.py --cov --cov-report=json:coverage.json
+python scripts/check_coverage.py coverage.json --extra codex
+python scripts/verify_distribution.py --extra codex
 ```
 
 Tests are offline: no provider, database, or host service; models are scripted. The one live

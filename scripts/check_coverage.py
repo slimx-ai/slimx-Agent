@@ -61,6 +61,7 @@ MODULE_FLOORS: dict[str, float] = {
 # Modules whose tests run only where an optional extra is installed, by extra.
 EXTRA_FLOORS: dict[str, dict[str, float]] = {
     "claude": {"slimx_agent/adapters/claude_code.py": 96.0},
+    "codex": {"slimx_agent/adapters/codex.py": 96.0},
 }
 
 

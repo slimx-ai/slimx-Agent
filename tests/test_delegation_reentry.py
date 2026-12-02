@@ -149,3 +149,53 @@ def test_on_event_sees_every_event_once_in_the_logs_order(workspace):
     outcome = run.wait()
     logged = [record.sequence for record in outcome.events]
     assert delivered == logged == list(range(1, len(logged) + 1))
+
+
+def test_publication_acknowledgement_precedes_callback_delivery(workspace):
+    from slimx_agent.delegation import emit_with_publication
+
+    class Capture(Quiet):
+        def start(self, request, decide, emit, **kwargs):
+            self.emit = emit
+            return super().start(request, decide, emit, **kwargs)
+
+    agent = Capture()
+    phases = []
+
+    def on_event(record):
+        assert phases == ["recorded"]
+        phases.append("delivered")
+        raise Interrupted
+
+    run = start_delegation(
+        agent, DelegationRequest("Do", workspace), make_mandate(), on_event=on_event
+    )
+
+    def published():
+        assert run._delivering == threading.get_ident()
+        assert run._lock.acquire(blocking=False)
+        run._lock.release()
+        phases.append("recorded")
+
+    try:
+        with pytest.raises(Interrupted):
+            emit_with_publication(agent.emit, ProgressEvent("one"), published)
+        assert phases == ["recorded", "delivered"]
+        assert [record.event.text for record in run._events] == ["one"]
+    finally:
+        run.close()
+        run.wait()
+
+
+def test_plain_emit_publication_hook_runs_once_even_on_recording_failure():
+    from slimx_agent.delegation import emit_with_publication
+
+    phases = []
+
+    def emit(event):
+        phases.append("recording")
+        raise RuntimeError("recording failed")
+
+    with pytest.raises(RuntimeError, match="recording failed"):
+        emit_with_publication(emit, ProgressEvent("one"), lambda: phases.append("released"))
+    assert phases == ["recording", "released"]
