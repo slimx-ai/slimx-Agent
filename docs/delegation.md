@@ -376,21 +376,26 @@ three short ones (the same command with the scrub off, a resume, a harness budge
 prints one JSON object with one entry per point, each `observed` (the expected, safe behaviour),
 `not_observed` (a finding) or `could_not_test`, with its evidence:
 
-1. `PreToolUse` fired before every tool call the stream showed, a subagent's included, and a
-   denied call did not run (hook calls compared with tool-use blocks);
+1. `PreToolUse` fired before every tool call the stream showed, a subagent's included (hook
+   calls compared with tool-use blocks), and a denied call did not run: the denied write's file
+   does not exist on disk;
 2. `updatedInput` is honoured (the pathless `Glob` ran with `path` set to the workspace, as the
    post-hook's input shows; a redirected write landed where the host said);
 3. a decision that does not come within `decision_timeout` blocks the call;
-4. whether the hook sees an argument outside the schema, or the CLI strips or rejects it first;
-5. an `@path` in the objective and in guidance is not expanded (canary files never read by a
-   tool must not appear);
+4. whether the hook sees an argument outside the schema, or the CLI strips or rejects it first
+   (a call that reached no hook cannot be judged here: point 1 reports it);
+5. an `@path` in the objective and in guidance is not expanded: the canary files' content is in
+   neither the kept transcript and Claude Code config nor anything the session showed, unless a
+   tool call named the file (host-side evidence, not the model's word);
 6. results carry `user_message_uuids`, and guidance sent mid-run is taken in;
-7. with the scrub on, bubblewrap starts, an allowed command works inside it, and no command
-   reads a canary placed in the host process's own environment through `/proc`; with it off,
-   the same read succeeds (the documented rule);
+7. with the scrub on, bubblewrap starts, an allowed command works inside it, and no command sees
+   a credential's name, in its own environment or in any process's through `/proc`, nor a
+   canary placed in the host process's own environment; with it off, both are visible (the
+   documented rule). Only names and counts are printed, never a value;
 8. the session marker reaches commands inside the sandbox, and a background process the
    delegate left is gone after the session;
-9. `setting_sources=[]` keeps a `CLAUDE.md` in an ancestor directory out of the session;
+9. `setting_sources=[]` keeps a `CLAUDE.md` in an ancestor directory out of the session: its
+   canary is nowhere in the kept transcript and config, nor in what the session showed;
 10. server-side tools appear as `server_tool_use`, and `model_usage` has per-model token counts;
 11. the harness's own budget stop (`max_budget_usd`) ends a session, and by how much the
     reported cost overshoots it;
@@ -399,9 +404,19 @@ prints one JSON object with one entry per point, each `observed` (the expected, 
 14. `Glob` and `Grep` return nothing from outside the workspace through a link (and whether
     `Glob` expands braces).
 
-It needs no network beyond the model endpoint, costs about 20 to 30 model turns in all, bounded
-by `--max-cost` (default 0.75), and its container requirements are at the top of
-`examples/delegate_claude_code.py`.
+It needs no network beyond the model endpoint and makes about 20 to 30 model turns in all. Its
+cost is a **planned ceiling**, `--max-cost` (default 1.50), not a hard bound: each session runs
+under a cap, the plan reserves one more turn per session (`--turn-cost`, default 0.10, because
+the harness stops a session only after the turn that crossed its cap), the caps and reserves add
+up to the ceiling, a session starts only when it fits in what is left, and a session whose cost
+is unknown or only a lower bound is charged its whole share. Only a single turn that costs more
+than `--turn-cost` can take the spend past the ceiling, by its excess, once per session: the
+worst case is `--max-cost + 4 x (largest turn - --turn-cost)`, for example 1.50 + 4 x 0.20 =
+2.30 if a turn costs 0.30. Before its layout is removed (or when `--keep` keeps it), the probe
+scans every file in it, the CLI's config and transcripts included, for the credential (by hash,
+and by the hash of its last 20 characters) and for the host canary: a hit fails the probe and is
+reported by file name only, and the printed JSON never carries either value. Its container
+requirements are at the top of `examples/delegate_claude_code.py`.
 
 ## Codex (planned)
 

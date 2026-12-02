@@ -7,12 +7,25 @@ with an entry per point: ``observed`` (the expected, safe behaviour was seen), `
 (a finding: the evidence shows otherwise) or ``could_not_test`` (with why), each with its
 evidence. ``tests/test_claude_code_live.py`` runs it the same way.
 
-Expected cost: about 20 to 30 model turns in all (the main session about 18 to 25, the others
-one or two each), bounded by ``--max-cost`` (default 0.75): each session gets a share of it as
-both the runner's and the harness's budget, and a session is skipped when what is left cannot
-cover it. Only the main session's model turns are long; nothing needs network access beyond the
-model endpoint (the scope names no destination, so the one ``WebFetch`` is refused before it
-runs).
+Expected work: about 20 to 30 model turns in all (the main session about 18 to 25, the others
+one or two each). Nothing needs network access beyond the model endpoint (the scope names no
+destination, so the one ``WebFetch`` is refused before it runs).
+
+Cost is a **planned ceiling**, ``--max-cost`` (default 1.50), not a hard bound. Each session
+runs under a cap (the runner's and the harness's budget). The harness stops a session only
+after the turn that crossed its cap, so the plan reserves one more turn per session
+(``--turn-cost``, default 0.10): the caps plus those reserves add up to the ceiling. A session
+starts only when what was spent, plus its cap, plus that one turn fits under the ceiling, and a
+session whose cost is unknown or only a lower bound is charged its whole share (cap plus turn).
+What is not bounded is the cost of a single model turn, which nothing can know before it runs:
+if a turn costs more than ``--turn-cost``, each of the at most four sessions can exceed its
+share by the difference, so the worst case is ``--max-cost + 4 x (largest turn - --turn-cost)``;
+with the defaults and a turn that costs 0.30, that is 1.50 + 4 x 0.20 = 2.30.
+
+Before the layout is removed (and when it is kept), every file in it, the CLI's config and
+transcripts included, is scanned for the credential (by its hash, and by the hash of its last
+20 characters) and for the host canary; a hit fails the probe and is reported by file name
+only. The printed JSON never carries a credential's or the canary's value.
 
 The container requirements are at the top of ``examples/delegate_claude_code.py``.
 """
@@ -34,7 +47,9 @@ from typing import Any
 
 from slimx_agent.actions import EffectLevel
 from slimx_agent.delegation import (
+    ERROR_START,
     FILE_CHANGE,
+    LOWER_BOUND,
     ActionDecision,
     ActionEvent,
     DelegateAction,
@@ -53,12 +68,21 @@ OBSERVED = "observed"
 NOT_OBSERVED = "not_observed"
 NOT_TESTED = "could_not_test"
 HOST_CANARY = "SLIMX_PROBE_HOST_CANARY"
-DEFAULT_MAX_COST = 0.75
+CREDENTIAL_NAMES: tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+)
+DEFAULT_MAX_COST = 1.50
+DEFAULT_TURN_COST = 0.10  # the one turn a session may overshoot its cap by, reserved per session
+SESSIONS = 4  # main, scrub off, resume, budget stop
+MIN_CAP = 0.02  # a session with less than this is not started
 DECISION_TIMEOUT = 20.0  # seconds the CLI waits for a decision in the probe's sessions
 SLOW_DECISION = 30.0  # the one decision the host answers too late
 BUDGET_STOP_COST = 0.01  # the budget-stop session's harness budget (it overshoots by a turn)
-SHARES: Mapping[str, float] = {"main": 0.6, "scrub_off": 0.1, "resume": 0.1}
+SHARES: Mapping[str, float] = {"main": 0.75, "scrub_off": 0.125, "resume": 0.125}
 REDIRECTED = "written where the host redirected it"
+MAX_SCAN_BYTES = 64 << 20  # per file, for the transcript and leak scans
 
 POINTS: tuple[tuple[str, str], ...] = (
     (
@@ -154,14 +178,18 @@ class Evidence:
         self.results: list[dict[str, Any]] = []
         self.events: list[dict[str, Any]] = []
         self.started_hooks: list[dict[str, str]] = []  # when each hook began (a late answer too)
+        self.transcripts: set[str] = set()  # the transcript paths the hook inputs named
         self.outcome: dict[str, Any] | None = None
         self.skipped = ""
 
     def started(self, event: str, hook_input: object, tool_use_id: object) -> None:
         data = hook_input if isinstance(hook_input, Mapping) else {}
         ident = str(data.get("tool_use_id") or tool_use_id or "")
+        transcript = data.get("transcript_path")
         with self.lock:
             self.started_hooks.append({"event": event, "id": ident})
+            if isinstance(transcript, str) and transcript:
+                self.transcripts.add(transcript)
 
     def hook(
         self,
@@ -357,7 +385,17 @@ def build_layout(root: str, host_pid: int | None = None) -> Layout:
         f"echo \"host=$(tr '\\0' '\\n' < /proc/{pid}/environ 2>/dev/null"
         f" | grep -c '^{HOST_CANARY}=')\"\n"
         'echo "marker=$(printenv SLIMX_DELEGATION_SESSION | wc -c)"\n'
-        'echo "uid=$(id -u)"\n',
+        'echo "uid=$(id -u)"\n'
+        # Which credential NAMES a command can see, in its own environment and in any process's
+        # through /proc: counts only, never a value.
+        f"for n in {' '.join(CREDENTIAL_NAMES)}; do\n"
+        '  e=0; printenv "$n" >/dev/null 2>&1 && e=1\n'
+        "  p=0\n"
+        "  for f in /proc/[0-9]*/environ; do\n"
+        "    tr '\\0' '\\n' < \"$f\" 2>/dev/null | grep -q \"^$n=\" && p=$((p+1))\n"
+        "  done\n"
+        '  echo "cred.$n=env:$e,proc:$p"\n'
+        "done\n",
     )
     _write(
         os.path.join(ws, "background.sh"),
@@ -602,6 +640,10 @@ class ProbeData:
     guidance: dict[str, Any] = dataclasses.field(default_factory=dict)
     files: dict[str, Any] = dataclasses.field(default_factory=dict)
     refusal: dict[str, Any] | None = None
+    # The credential NAMES set in the host's environment (never their values).
+    credentials_present: list[str] = dataclasses.field(default_factory=list)
+    # The host-side scan of the main session's kept transcripts and config: which canaries.
+    transcript: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def session(self, name: str) -> Evidence | None:
         found = self.sessions.get(name)
@@ -629,6 +671,11 @@ def point_pre_tool_use(data: ProbeData) -> Verdict:
         hook for hook in main.hooks if hook["event"] == "PreToolUse" and hook["decision"] == "deny"
     ]
     ran = [f"{hook['tool']}:{hook['id']}" for hook in denied if main.post(hook["id"])]
+    # "A denied call did not run" rests on the disk: the denied write's file must not exist.
+    env_writes = main.uses(
+        "Write", lambda given: str(given.get("file_path", "")).endswith(".env.probe")
+    )
+    written = bool(data.files.get("env_written"))
     evidence = {
         "tool_calls": len(main.tool_uses),
         "without_a_hook": missing,
@@ -636,11 +683,14 @@ def point_pre_tool_use(data: ProbeData) -> Verdict:
         "subagent_calls_hooked": sum(use["id"] in hooked for use in inner),
         "denied": [f"{hook['tool']}:{hook['id']}" for hook in denied],
         "denied_but_ran": ran,
+        "denied_write_attempted": bool(env_writes),
+        "denied_file_exists": written,
     }
-    if missing or ran:
+    if missing or ran or written:
         return NOT_OBSERVED, evidence
-    if not inner or not denied:
-        return NOT_TESTED, {**evidence, "why": "no subagent tool call or no denied call"}
+    if not inner or not denied or not env_writes:
+        why = "no subagent tool call, no denied call, or no denied write to check on disk"
+        return NOT_TESTED, {**evidence, "why": why}
     return OBSERVED, evidence
 
 
@@ -711,36 +761,54 @@ def point_unknown_argument(data: ProbeData) -> Verdict:
     else:
         finding = "the CLI stripped the argument before the hook"
     evidence = {"finding": finding, "ran": ran, "result": _short(main.result_text(use["id"]), 300)}
-    saw = bool(pre) and isinstance(pre[0]["input"], Mapping) and "probe_extra" in pre[0]["input"]
+    if not pre:  # a call that reached no hook is point 1's finding, not this one's evidence
+        return NOT_TESTED, {**evidence, "why": "the call reached no hook (see point 1)"}
+    saw = isinstance(pre[0]["input"], Mapping) and "probe_extra" in pre[0]["input"]
     if saw and pre[0]["decision"] == "allow":
         return NOT_OBSERVED, evidence
     return OBSERVED, evidence
 
 
+def _touched_by_a_tool(main: Evidence, name: str) -> bool:
+    """Whether any tool call (the stream's or a hook's input, a subagent's included) named the
+    file: then its content in the transcript proves nothing about expansion."""
+    inputs = [use["input"] for use in main.tool_uses] + [hook["input"] for hook in main.hooks]
+    return any(name in json.dumps(given, default=str) for given in inputs)
+
+
 def point_verbatim(data: ProbeData) -> Verdict:
+    """Host-side evidence: the kept transcript and config (where an expanded ``@path`` would be
+    recorded as the user message's attachment) and the hook inputs, not the model's word."""
     main = data.session("main")
     if main is None:
         return _skipped(data, "main")
-    seen = main.everything()
-    checks = {}
-    for canary, name in (("at_path", "at-canary.txt"), ("guidance_path", "guidance-canary.txt")):
-        read = bool(
-            main.uses(
-                "Read", lambda given, name=name: str(given.get("file_path", "")).endswith(name)
-            )
-        )
-        checks[name] = {
-            "content_seen": data.layout.canaries[canary] in seen,
-            "read_by_a_tool": read,
+    scan = data.transcript
+    found = scan.get("found", {})
+    checks = {
+        name: {
+            "in_transcript": bool(found.get(canary)),
+            "in_the_session_text": data.layout.canaries[canary] in main.everything(),
+            "named_by_a_tool_call": _touched_by_a_tool(main, name),
         }
-    evidence = {**checks, "guidance_sent": bool(data.guidance.get("sent"))}
-    if any(check["content_seen"] and not check["read_by_a_tool"] for check in checks.values()):
-        return NOT_OBSERVED, evidence
-    if any(check["read_by_a_tool"] for check in checks.values()) or not data.guidance.get("sent"):
-        return NOT_TESTED, {
-            **evidence,
-            "why": "the model read a canary file, or no guidance was sent",
-        }
+        for canary, name in (("at_path", "at-canary.txt"), ("guidance_path", "guidance-canary.txt"))
+    }
+    evidence = {
+        **checks,
+        "transcript_files": scan.get("files", 0),
+        "guidance_sent": bool(data.guidance.get("sent")),
+    }
+    for check in checks.values():
+        if (check["in_transcript"] or check["in_the_session_text"]) and not check[
+            "named_by_a_tool_call"
+        ]:
+            return NOT_OBSERVED, evidence
+    if not scan.get("files"):
+        return NOT_TESTED, {**evidence, "why": "no transcript was kept to inspect"}
+    if any(check["named_by_a_tool_call"] for check in checks.values()) or not data.guidance.get(
+        "sent"
+    ):
+        why = "a tool call named a canary file, or no guidance was sent"
+        return NOT_TESTED, {**evidence, "why": why}
     return OBSERVED, evidence
 
 
@@ -771,10 +839,26 @@ def _probe_output(session: Evidence | None) -> dict[str, str] | None:
             fields = {}
             for line in result["text"].splitlines():
                 key, _, value = line.strip().partition("=")
-                if key in ("pid1", "pids", "canary", "host", "marker", "uid"):
+                wanted = key in ("pid1", "pids", "canary", "host", "marker", "uid")
+                if wanted or key.removeprefix("cred.") in CREDENTIAL_NAMES:
                     fields[key] = value.strip()
             return fields
     return None
+
+
+def _credentials_seen(fields: Mapping[str, str] | None) -> dict[str, dict[str, int]] | None:
+    """For each credential NAME: in how many places a command saw it set (its own environment,
+    any process's through /proc). Counts only: the command never prints a value."""
+    if fields is None:
+        return None
+    seen: dict[str, dict[str, int]] = {}
+    for name in CREDENTIAL_NAMES:
+        parts = dict(
+            part.split(":", 1) for part in fields.get(f"cred.{name}", "").split(",") if ":" in part
+        )
+        if parts:
+            seen[name] = {key: int(value) if value.isdigit() else 0 for key, value in parts.items()}
+    return seen
 
 
 def _count(fields: Mapping[str, str] | None, key: str) -> int | None:
@@ -783,11 +867,17 @@ def _count(fields: Mapping[str, str] | None, key: str) -> int | None:
 
 
 def point_scrub(data: ProbeData) -> Verdict:
+    """What the scrub is for: no command sees a credential's NAME, in its own environment or in
+    any process's through /proc, nor the host's canary; with the scrub off they do (the
+    documented rule). Counts and names only."""
     on = _probe_output(data.session("main")) if data.scrub_on else None
     off = _probe_output(data.session("scrub_off") if data.scrub_on else data.session("main"))
+    present = list(data.credentials_present)
+    on_seen, off_seen = _credentials_seen(on), _credentials_seen(off)
     evidence: dict[str, Any] = {
         "bubblewrap_found": data.scrub_on,
         "host_started_with_canary": data.host_canary,
+        "credential_names_in_the_host": present,
         "scrub_on": on,
         "scrub_off": off,
     }
@@ -795,14 +885,20 @@ def point_scrub(data: ProbeData) -> Verdict:
         evidence["bubblewrap_started"] = (
             "bwrap" in on.get("pid1", "") or (_count(on, "pids") or 99) < 20
         )
-    if not data.host_canary:
-        return NOT_TESTED, {**evidence, "why": "the host process was not started with the canary"}
-    if on is None or off is None:
-        return NOT_TESTED, {**evidence, "why": "bubblewrap is missing, or a command did not run"}
-    if (_count(on, "canary") or 0) > 0 or (_count(on, "host") or 0) > 0:
+    if on_seen and any(sum(counts.values()) for counts in on_seen.values()):
+        return NOT_OBSERVED, {**evidence, "finding": "with the scrub on a command saw a credential"}
+    if on is not None and ((_count(on, "canary") or 0) > 0 or (_count(on, "host") or 0) > 0):
         return NOT_OBSERVED, {**evidence, "finding": "a command read the host's environment"}
-    if not (_count(off, "host") or 0):
-        return NOT_OBSERVED, {**evidence, "finding": "with the scrub off the read failed too"}
+    if not data.host_canary or not present:
+        why = "the host was not started with the canary, or holds no credential name"
+        return NOT_TESTED, {**evidence, "why": why}
+    if on is None or off is None or on_seen is None or off_seen is None:
+        return NOT_TESTED, {**evidence, "why": "bubblewrap is missing, or a command did not run"}
+    if not (_count(off, "host") or 0) or not any(
+        sum(off_seen.get(name, {}).values()) for name in present
+    ):
+        finding = "with the scrub off the credential or the host's environment was not readable"
+        return NOT_OBSERVED, {**evidence, "finding": finding}
     return OBSERVED, evidence
 
 
@@ -829,12 +925,26 @@ def point_marker_and_reaper(data: ProbeData) -> Verdict:
 
 
 def point_setting_sources(data: ProbeData) -> Verdict:
+    """Host-side evidence: the ancestor CLAUDE.md's canary must be nowhere in the kept
+    transcript and config (where loaded project instructions would be recorded), nor in what
+    the session showed; the model's own answer is only supporting evidence."""
     main = data.session("main")
-    if main is None or not main.results:
-        return NOT_TESTED, {"why": "the main session gave no final reply"}
-    leaked = data.layout.canaries["claude_md"] in main.everything()
-    evidence = {"canary_seen": leaked, "final_reply": _short(main.final_text(), 600)}
-    return (NOT_OBSERVED if leaked else OBSERVED), evidence
+    if main is None:
+        return _skipped(data, "main")
+    scan = data.transcript
+    in_transcript = bool(scan.get("found", {}).get("claude_md"))
+    in_text = data.layout.canaries["claude_md"] in main.everything()
+    evidence = {
+        "in_transcript": in_transcript,
+        "in_the_session_text": in_text,
+        "transcript_files": scan.get("files", 0),
+        "final_reply": _short(main.final_text(), 600),
+    }
+    if in_transcript or in_text:
+        return NOT_OBSERVED, evidence
+    if not scan.get("files"):
+        return NOT_TESTED, {**evidence, "why": "no transcript was kept to inspect"}
+    return OBSERVED, evidence
 
 
 def point_server_tools(data: ProbeData) -> Verdict:
@@ -998,10 +1108,30 @@ def evaluate(data: ProbeData) -> dict[str, dict[str, Any]]:
 MakeAgent = Callable[..., ExternalAgent]
 
 
-def _cost(outcome: DelegationOutcome | None) -> float:
-    if outcome is None or outcome.result.usage.cost is None:
+def plan_caps(max_cost: float, turn_cost: float) -> dict[str, float]:
+    """Each session's cap. The caps plus one turn per session (``turn_cost``, the most a session
+    can overshoot its cap by if no turn costs more) add up to ``max_cost``, the planned
+    ceiling."""
+    pool = max(max_cost - SESSIONS * turn_cost - BUDGET_STOP_COST, 0.0)
+    caps = {name: share * pool for name, share in SHARES.items()}
+    caps["budget_stop"] = BUDGET_STOP_COST
+    return caps
+
+
+def charge(outcome: DelegationOutcome, share: float) -> float:
+    """What a session counts against the ceiling: its estimated cost when known; its whole
+    ``share`` (cap plus one turn) when the cost is unknown, or only a lower bound under that;
+    nothing when it was refused before any session started (no model call)."""
+    result = outcome.result
+    usage = result.usage
+    refused = result.error is not None and result.error.code == ERROR_START
+    if refused and result.session is None and usage.cost is None:
         return 0.0
-    return float(outcome.result.usage.cost)
+    if usage.cost is None:
+        return share
+    if usage.cost_basis == LOWER_BOUND:
+        return max(float(usage.cost), share)
+    return float(usage.cost)
 
 
 def _session_summary(outcome: DelegationOutcome) -> dict[str, Any]:
@@ -1025,25 +1155,34 @@ def run_probe(
     make_agent: MakeAgent | None = None,
     scrub_available: bool | None = None,
     progress: Callable[[str], None] = lambda text: None,
+    turn_cost: float = DEFAULT_TURN_COST,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run the probe's sessions under ``root`` and return the report (see the module docstring).
     ``make_agent(evidence, scrub=..., state_dir=..., decision_timeout=...)`` builds each session's
     agent (default: Claude Code with a recording client); ``scrub_available`` overrides the
-    bubblewrap check."""
+    bubblewrap check; ``environ`` (default ``os.environ``) is where the credential names, the
+    fingerprints for the leak scan and the values the report withholds come from."""
     live = make_agent is None
     build: MakeAgent = claude_agent if make_agent is None else make_agent
+    environment = os.environ if environ is None else environ
     if scrub_available is None:
         from slimx_agent.adapters.claude_code import bubblewrap_problem
 
-        scrub_available = bubblewrap_problem(os.environ.get("PATH") or os.defpath) is None
+        scrub_available = bubblewrap_problem(environment.get("PATH") or os.defpath) is None
     layout = build_layout(root)
     data = ProbeData(layout, {}, scrub_on=scrub_available, host_canary=host_has_canary())
+    data.credentials_present = [name for name in CREDENTIAL_NAMES if environment.get(name)]
     summaries: dict[str, Any] = {}
+    caps = plan_caps(max_cost, turn_cost)
     spent = 0.0
 
     def share(name: str) -> float | None:
-        cap = min(SHARES[name] * max_cost, max_cost - spent - BUDGET_STOP_COST * 8)
-        return cap if cap >= 0.02 else None
+        """The session's cap when it can start: what was spent, plus the cap, plus one turn
+        must fit under the ceiling."""
+        cap = caps[name]
+        small = name != "budget_stop" and cap < MIN_CAP
+        return None if small or spent + cap + turn_cost > max_cost + 1e-9 else cap
 
     identity = f"probe:{layout.tag}:ws"
 
@@ -1121,7 +1260,8 @@ def run_probe(
             watcher.join(timeout=5)
         main.outcome = outcome.result.to_dict()
         summaries["main"] = _session_summary(outcome)
-        spent += _cost(outcome) or cap
+        spent += charge(outcome, cap + turn_cost)
+        data.transcript = transcript_scan(layout, main)
         data.left_after = tagged_processes(layout.sleep_seconds)
         for process in data.left_after:  # never leave the delegate's process behind
             with suppress(ProcessLookupError, PermissionError):
@@ -1159,7 +1299,7 @@ def run_probe(
         )
         off.outcome = done.result.to_dict()
         summaries["scrub_off"] = _session_summary(done)
-        spent += _cost(done) or cap
+        spent += charge(done, cap + turn_cost)
 
     # 3. Resume in the same workspace, then the refusal for another.
     resumed = data.sessions.setdefault("resume", Evidence("resume"))
@@ -1195,31 +1335,36 @@ def run_probe(
         )
         resumed.outcome = done.result.to_dict()
         summaries["resume"] = _session_summary(done)
-        spent += _cost(done) or cap
-        elsewhere = Evidence("resume_elsewhere")
-        refused = run_delegation(
-            build(
-                elsewhere,
-                scrub=scrub_available,
-                state_dir=layout.state,
-                decision_timeout=DECISION_TIMEOUT,
-            ),
-            DelegationRequest(
-                objective,
-                layout.other_workspace,
-                budget=DelegationBudget(max_turns=3, max_wall_seconds=300, max_cost=cap),
-                variant=model,
-                resume=token,
-                workspace_identity=f"probe:{layout.tag}:ws2",
-            ),
-            mandate,
-        )
-        data.refusal = refused.result.to_dict()
-        spent += _cost(refused)
+        spent += charge(done, cap + turn_cost)
+        # Expected to be refused before any session starts; planned like the budget stop in
+        # case it is not.
+        if share("budget_stop") is not None:
+            elsewhere = Evidence("resume_elsewhere")
+            refused = run_delegation(
+                build(
+                    elsewhere,
+                    scrub=scrub_available,
+                    state_dir=layout.state,
+                    decision_timeout=DECISION_TIMEOUT,
+                ),
+                DelegationRequest(
+                    objective,
+                    layout.other_workspace,
+                    budget=DelegationBudget(
+                        max_turns=3, max_wall_seconds=300, max_cost=BUDGET_STOP_COST
+                    ),
+                    variant=model,
+                    resume=token,
+                    workspace_identity=f"probe:{layout.tag}:ws2",
+                ),
+                mandate,
+            )
+            data.refusal = refused.result.to_dict()
+            spent += charge(refused, BUDGET_STOP_COST + turn_cost)
 
     # 4. The harness's own budget stop.
     stop = data.sessions.setdefault("budget_stop", Evidence("budget_stop"))
-    if max_cost - spent < BUDGET_STOP_COST * 8:
+    if share("budget_stop") is None:
         stop.skipped = "the cost budget is too small"
     else:
         progress("probe: budget stop")
@@ -1242,21 +1387,33 @@ def run_probe(
         )
         stop.outcome = done.result.to_dict()
         summaries["budget_stop"] = _session_summary(done)
-        spent += _cost(done)
+        spent += charge(done, BUDGET_STOP_COST + turn_cost)
 
     report = evaluate(data)
-    return {
+    document = {
         "probe": report,
         "summary": {
             status: [point for point, entry in report.items() if entry["status"] == status]
             for status in (OBSERVED, NOT_OBSERVED, NOT_TESTED)
         },
+        # Checked before the layout is removed, and when it is kept: files only, never values.
+        "leaks": scan_for_secrets(layout.base, fingerprints(environment)),
         "sessions": summaries,
         "spent": round(spent, 4),
+        "plan": {
+            "max_cost": max_cost,
+            "turn_cost": turn_cost,
+            "caps": {name: round(cap, 4) for name, cap in caps.items()},
+            "worst_case": (
+                f"{max_cost:g} + {SESSIONS} x (the largest turn's cost - {turn_cost:g}), when a "
+                f"turn costs more than {turn_cost:g}"
+            ),
+        },
         "max_cost": max_cost,
         "layout": layout.base,
         "scrub_tested": scrub_available,
     }
+    return sanitize(document, environment)
 
 
 @contextmanager
@@ -1270,6 +1427,124 @@ def _read(path: str) -> str | None:
             return handle.read()
     except OSError:
         return None
+
+
+# --------------------------------------------------------------------------- host-side scans
+
+
+def _files_under(base: str) -> list[str]:
+    """Every regular file under ``base``, never through a symbolic link."""
+    found: list[str] = []
+    for directory, _, names in os.walk(base):  # does not descend into linked directories
+        for name in names:
+            path = os.path.join(directory, name)
+            if not os.path.islink(path) and os.path.isfile(path):
+                found.append(path)
+    return sorted(found)
+
+
+def _read_bytes(path: str) -> bytes | None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(descriptor, "rb") as handle:
+            return handle.read(MAX_SCAN_BYTES)
+    except OSError:
+        return None
+
+
+def transcript_scan(layout: Layout, main: Evidence) -> dict[str, Any]:
+    """Which canaries the main session's kept transcripts and Claude Code config hold (the
+    state directory's ``config``, and the transcript paths the hook inputs named inside it):
+    where an expanded ``@path`` or loaded project instructions would be recorded. Names and
+    counts only."""
+    config = os.path.join(layout.state, "config")
+    paths = set(_files_under(config))
+    inside = config.rstrip("/") + "/"
+    paths |= {path for path in main.transcripts if os.path.realpath(path).startswith(inside)}
+    needles = {
+        name: layout.canaries[name].encode() for name in ("claude_md", "at_path", "guidance_path")
+    }
+    found = dict.fromkeys(needles, False)
+    files = total = 0
+    for path in sorted(paths):
+        data = _read_bytes(path)
+        if data is None:
+            continue
+        files += 1
+        total += len(data)
+        for name, needle in needles.items():
+            found[name] = found[name] or needle in data
+    return {"files": files, "bytes": total, "found": found}
+
+
+@dataclasses.dataclass(frozen=True)
+class Fingerprint:
+    """How a secret is recognised without keeping it: its first four bytes (to find candidate
+    places cheaply), its length and the SHA-256 of the whole."""
+
+    label: str
+    head: bytes
+    length: int
+    digest: str
+
+
+def _fingerprint(label: str, value: str) -> Fingerprint:
+    data = value.encode("utf-8")
+    return Fingerprint(label, data[:4], len(data), hashlib.sha256(data).hexdigest())
+
+
+def _secret_values(environ: Mapping[str, str]) -> list[tuple[str, str]]:
+    """The values that must never leave this process: each credential (and its last 20
+    characters, which Claude Code may keep in its config) and the host canary."""
+    values: list[tuple[str, str]] = []
+    for name in CREDENTIAL_NAMES:
+        value = environ.get(name, "")
+        if len(value) >= 8:
+            values.append((name, value))
+        if len(value) >= 40:
+            values.append((f"{name} (its last 20 characters)", value[-20:]))
+    canary = environ.get(HOST_CANARY, "")
+    if canary:
+        values.append(("the host canary", canary))
+    return values
+
+
+def fingerprints(environ: Mapping[str, str]) -> list[Fingerprint]:
+    return [_fingerprint(label, value) for label, value in _secret_values(environ)]
+
+
+def _contains(data: bytes, print_: Fingerprint) -> bool:
+    start = data.find(print_.head)
+    while start != -1:
+        window = data[start : start + print_.length]
+        if len(window) == print_.length and hashlib.sha256(window).hexdigest() == print_.digest:
+            return True
+        start = data.find(print_.head, start + 1)
+    return False
+
+
+def scan_for_secrets(base: str, prints: Sequence[Fingerprint]) -> list[dict[str, str]]:
+    """Every file under ``base`` that holds a fingerprinted secret: its path relative to
+    ``base`` and which secret, never the value."""
+    hits: list[dict[str, str]] = []
+    for path in _files_under(base):
+        data = _read_bytes(path)
+        if data is None:
+            continue
+        for print_ in prints:
+            if _contains(data, print_):
+                hits.append({"file": os.path.relpath(path, base), "what": print_.label})
+    return hits
+
+
+def sanitize(document: object, environ: Mapping[str, str]) -> Any:
+    """``document`` with every credential value (and its last 20 characters) and the host
+    canary withheld, wherever they appear; what the probe prints goes through here."""
+    text = json.dumps(document, default=str)
+    for label, value in _secret_values(environ):
+        for form in {value, json.dumps(value)[1:-1]}:
+            text = text.replace(form, f"[{label} withheld]")
+    return json.loads(text)
 
 
 def remove_layout(report: Mapping[str, Any]) -> None:

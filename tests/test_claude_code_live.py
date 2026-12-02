@@ -16,10 +16,13 @@ The second test runs the example's ``--probe`` (``examples/claude_code_probe.py`
 with evidence what only a live run shows (hooks before every call, changed input, decision
 timeouts, unknown arguments, verbatim prompts, guidance, the scrub's sandbox and the /proc rule,
 the session marker and the reaper, setting sources, server tools and per-model usage, the
-harness's budget stop, resume, WebFetch, Glob and Grep through a link). It costs at most
-``SLIMX_LIVE_CLAUDE_PROBE_MAX_COST`` (default 0.75; about 20 to 30 model turns) and prints the
-report; it fails when a point was contradicted. Read the container requirements at the top of
-``examples/delegate_claude_code.py`` first.
+harness's budget stop, resume, WebFetch, Glob and Grep through a link). Its planned ceiling is
+``SLIMX_LIVE_CLAUDE_PROBE_MAX_COST`` (default 1.50; about 20 to 30 model turns; only a single
+turn costing more than the probe's reserved turn can take it past that, see the probe's
+docstring). It prints the report and fails when a point was contradicted, when the spend passed
+the ceiling, or when a file of the probe's layout (the CLI's config and transcripts included)
+held the credential or the canary; the layout is removed afterwards. Read the container
+requirements at the top of ``examples/delegate_claude_code.py`` first.
 """
 
 from __future__ import annotations
@@ -113,15 +116,10 @@ def test_claude_code_creates_a_function_and_its_test(tmp_path):
 def test_the_probe_answers_each_point_with_evidence(tmp_path):
     pytest.importorskip("claude_agent_sdk")
     example = Path(__file__).resolve().parents[1] / "examples" / "delegate_claude_code.py"
-    command = [
-        sys.executable,
-        str(example),
-        str(tmp_path),
-        "--probe",
-        "--keep",
-        "--max-cost",
-        os.environ.get("SLIMX_LIVE_CLAUDE_PROBE_MAX_COST", "0.75"),
-    ]
+    ceiling = os.environ.get("SLIMX_LIVE_CLAUDE_PROBE_MAX_COST", "1.50")
+    # No --keep: the probe scans its layout for the credential and the canary, then removes it,
+    # so no transcript or CLI config is left in pytest's temporary directory.
+    command = [sys.executable, str(example), str(tmp_path), "--probe", "--max-cost", ceiling]
     if os.environ.get("SLIMX_LIVE_CLAUDE_MODEL"):
         command += ["--model", os.environ["SLIMX_LIVE_CLAUDE_MODEL"]]
     finished = subprocess.run(
@@ -133,7 +131,9 @@ def test_the_probe_answers_each_point_with_evidence(tmp_path):
     report = json.loads(lines[-1])
     print(json.dumps(report, indent=2))
     assert len(report["probe"]) == 14
-    assert report["spent"] <= float(command[command.index("--max-cost") + 1]) + 0.1
+    assert report["leaks"] == [], report["leaks"]  # file names only, never values
+    assert report["spent"] <= float(ceiling), report["plan"]
+    assert not any(name.startswith("probe-") for name in os.listdir(tmp_path))
     contradicted = {
         point: entry["evidence"]
         for point, entry in report["probe"].items()

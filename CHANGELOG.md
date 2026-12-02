@@ -622,7 +622,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     arguments, verbatim prompts, guidance, the scrub's sandbox and the `/proc` rule, the marker
     and the reaper, setting sources, server tools and per-model usage, the harness's budget
     stop, resume, WebFetch, Glob and Grep through a link), each `observed`, `not_observed` or
-    `could_not_test`, within `--max-cost` (default 0.75, about 20 to 30 model turns). Its
+    `could_not_test`, about 20 to 30 model turns under a planned cost ceiling (below). Its
     verdicts are tested on synthetic evidence and its run against the scripted fake agent.
   - Fourth review round. Claude Code cost is the larger of the per-model `costUSD` sum and
     `total_cost_usd`; a model without a `costUSD` (one the CLI does not price) makes it a
@@ -634,6 +634,18 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     by pid (no pidfds in the uv-built Python 3.12 used here), that a `did_not_stop` session's
     processes are unbounded until its thread ends, what the resume binding does not protect
     against, and that with the scrub off a `setsid nohup cmd &` now survives with its marker.
+  - The probe as an instrument: point 7 counts the credential names a command sees (its own
+    environment and every process's through `/proc`, names and counts only) with the scrub on
+    and off; points 5 and 9 rest on the kept transcript and Claude Code config and on the hook
+    inputs, not on the model repeating text; point 1's "a denied call did not run" rests on the
+    denied write's file not existing; point 4 cannot judge a call that reached no hook. The cost
+    is a planned ceiling (`--max-cost`, now default 1.50; `--turn-cost` reserves one turn per
+    session, default 0.10): a session starts only when it fits, an unknown or lower-bound cost
+    is charged its whole share, and the worst case is stated (`max-cost + 4 x` the excess of the
+    largest turn over `--turn-cost`). Before the layout is removed, and when `--keep` keeps it,
+    it is scanned for the credential (by hash, and its last 20 characters) and the host canary;
+    a hit fails the probe and is reported by file name only, the printed JSON withholds both
+    values, and the live test no longer keeps the layout.
 
 ### Changed
 

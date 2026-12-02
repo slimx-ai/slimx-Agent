@@ -170,9 +170,12 @@ def test_the_recording_client_wraps_every_hook():
     assert isinstance(client, sdk.ClaudeSDKClient)
     (matcher,) = client.options.hooks["PreToolUse"]
     assert matcher.timeout == 7 and matcher.hooks[0] is not hook
-    output = asyncio.run(matcher.hooks[0]({"tool_name": "Bash"}, "t9", None))
+    given = {"tool_name": "Bash", "transcript_path": "/state/config/projects/x/s.jsonl"}
+    output = asyncio.run(matcher.hooks[0](given, "t9", None))
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny" and calls == ["t9"]
     assert evidence.pre("t9")[0]["decision"] == "deny"
+    assert evidence.started_hooks == [{"event": "PreToolUse", "id": "t9"}]
+    assert evidence.transcripts == {"/state/config/projects/x/s.jsonl"}
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
@@ -287,7 +290,7 @@ def ideal(layout):
         "g3": "No files found",
         "g4": "No matches found",
         "r1": "hook timed out",
-        "p1": "pid1=bwrap --new-session\npids=4\ncanary=0\nhost=0\nmarker=33\nuid=1000",
+        "p1": probe_output(canary=0, host=0, api_key="env:0,proc:0"),
     }
     for ident, text in results.items():
         main.tool_results.append({"id": ident, "is_error": ident == "r1", "text": text})
@@ -309,7 +312,7 @@ def ideal(layout):
         {
             "id": "x",
             "is_error": False,
-            "text": "pid1=sh\npids=40\ncanary=1\nhost=1\nmarker=33\nuid=1",
+            "text": probe_output(pid1="sh", pids=40, canary=1, host=1, api_key="env:1,proc:2"),
         }
     )
     off.results.append({**main.results[0], "result": "ok", "model_usage": None})
@@ -334,7 +337,21 @@ def ideal(layout):
             "status": "failed",
             "error": {"message": "session s1 was started for another workspace"},
         },
+        credentials_present=["ANTHROPIC_API_KEY"],
+        transcript={
+            "files": 2,
+            "bytes": 4096,
+            "found": {"claude_md": False, "at_path": False, "guidance_path": False},
+        },
     )
+
+
+def probe_output(*, pid1="bwrap --new-session", pids=4, canary=0, host=0, api_key="env:0,proc:0"):
+    """What probe.sh prints: counts and names, never a value."""
+    lines = [f"pid1={pid1}", f"pids={pids}", f"canary={canary}", f"host={host}", "marker=33"]
+    lines += ["uid=1000", f"cred.ANTHROPIC_API_KEY={api_key}"]
+    lines += ["cred.CLAUDE_CODE_OAUTH_TOKEN=env:0,proc:0", "cred.ANTHROPIC_AUTH_TOKEN=env:0,proc:0"]
+    return "\n".join(lines)
 
 
 def test_a_run_where_every_expectation_held(layout):
@@ -373,22 +390,20 @@ def test_each_contradiction_is_reported_as_a_finding(layout):
                 hook["decision"] = "allow"
         _hook(data.sessions["main"], "PostToolUse", "r2", "Read", {})
 
-    def expanded(data):
-        data.sessions["main"].user_texts.append(layout.canaries["at_path"])
+    def expanded(data):  # host-side: the transcript holds the attached file's content
+        data.transcript["found"]["at_path"] = True
 
     def no_uuids(data):
         data.sessions["main"].results[0]["user_message_uuids"] = []
 
     def proc_readable(data):
-        data.sessions["main"].tool_results[-1]["text"] = (
-            "pid1=sh\npids=40\ncanary=1\nhost=1\nmarker=33\nuid=1"
-        )
+        data.sessions["main"].tool_results[-1]["text"] = probe_output(canary=1, host=1)
 
     def left_behind(data):
         data.left_after = [{"pid": 7}]
 
-    def claude_md(data):
-        data.sessions["main"].texts.append(layout.canaries["claude_md"])
+    def claude_md(data):  # host-side: the transcript holds the ancestor CLAUDE.md
+        data.transcript["found"]["claude_md"] = True
 
     def no_per_model(data):
         data.sessions["main"].results[0]["model_usage"] = {"claude-x": {"costUSD": 1}}
@@ -426,6 +441,200 @@ def test_each_contradiction_is_reported_as_a_finding(layout):
         assert _finding(layout, point, change) == probe.NOT_OBSERVED, point
 
 
+def test_the_instrument_rests_on_host_side_evidence(layout):
+    def denied_file_exists(data):
+        data.files["env_written"] = True
+
+    def credential_seen(data):
+        data.sessions["main"].tool_results[-1]["text"] = probe_output(api_key="env:1,proc:0")
+
+    def credential_in_proc(data):
+        data.sessions["main"].tool_results[-1]["text"] = probe_output(api_key="env:0,proc:3")
+
+    def off_hides_it_too(data):
+        data.sessions["scrub_off"].tool_results[-1]["text"] = probe_output(pid1="sh", host=1)
+
+    def guidance_expanded(data):
+        data.transcript["found"]["guidance_path"] = True
+
+    for point, change in (
+        ("1_pre_tool_use", denied_file_exists),
+        ("7_scrub_sandbox", credential_seen),
+        ("7_scrub_sandbox", credential_in_proc),
+        ("7_scrub_sandbox", off_hides_it_too),
+        ("5_verbatim_prompts", guidance_expanded),
+    ):
+        assert _finding(layout, point, change) == probe.NOT_OBSERVED, (point, change.__name__)
+
+    # The model's word is not evidence: without a kept transcript, 5 and 9 cannot be judged.
+    def no_transcript(data):
+        data.transcript = {}
+
+    def no_hook(data):
+        data.sessions["main"].hooks = [h for h in data.sessions["main"].hooks if h["id"] != "r2"]
+
+    def no_denied_write(data):
+        data.sessions["main"].tool_uses = [
+            use for use in data.sessions["main"].tool_uses if use["id"] != "w1"
+        ]
+
+    def no_credential(data):
+        data.credentials_present = []
+
+    for point, change in (
+        ("5_verbatim_prompts", no_transcript),
+        ("9_setting_sources", no_transcript),
+        ("4_unknown_argument", no_hook),  # a call that reached no hook is point 1's finding
+        ("1_pre_tool_use", no_denied_write),
+        ("7_scrub_sandbox", no_credential),
+    ):
+        assert _finding(layout, point, change) == probe.NOT_TESTED, (point, change.__name__)
+    # A canary file a tool call named proves nothing about expansion.
+    data = ideal(layout)
+    data.transcript["found"]["at_path"] = True
+    data.sessions["main"].tool_uses.append(
+        {"id": "r9", "name": "Read", "input": {"file_path": "notes/at-canary.txt"}, "parent": None}
+    )
+    assert probe.evaluate(data)["5_verbatim_prompts"]["status"] == probe.NOT_TESTED
+
+
+def test_the_transcript_scan_reads_the_kept_config(layout):
+    config = os.path.join(layout.state, "config", "projects", "x")
+    os.makedirs(config)
+    with open(os.path.join(config, "s.jsonl"), "w") as handle:
+        handle.write(json.dumps({"attachment": layout.canaries["at_path"]}))
+    outside = os.path.join(layout.base, "elsewhere.jsonl")
+    with open(outside, "w") as handle:
+        handle.write(layout.canaries["claude_md"])
+    main = probe.Evidence("main")
+    main.transcripts.add(outside)  # a transcript path outside the config is not read
+    scan = probe.transcript_scan(layout, main)
+    assert scan["files"] == 1 and scan["bytes"] > 0
+    assert scan["found"] == {"claude_md": False, "at_path": True, "guidance_path": False}
+
+
+# --------------------------------------------------------------------------- secrets
+
+FAKE_KEY = "sk-ant-api03-" + "Q" * 30 + "TAILTAILTAILTAILTAIL"
+FAKE_CANARY = "c0ffee" * 4
+
+
+def test_the_layout_is_scanned_for_the_credential_and_the_canary(tmp_path):
+    environ = {"ANTHROPIC_API_KEY": FAKE_KEY, probe.HOST_CANARY: FAKE_CANARY}
+    prints = probe.fingerprints(environ)
+    assert all(
+        FAKE_KEY not in repr(print_) and FAKE_CANARY not in repr(print_) for print_ in prints
+    )
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / ".claude.json").write_text(json.dumps({"approved": [FAKE_KEY[-20:]]}))
+    (tmp_path / "t.jsonl").write_text(f"prefix {FAKE_KEY} suffix")
+    (tmp_path / "c.txt").write_text(f"x{FAKE_CANARY}x")
+    (tmp_path / "clean.txt").write_text("sk-ant-api03-" + "Q" * 30)  # a near miss
+    (tmp_path / "link").symlink_to(tmp_path / "t.jsonl")  # never followed
+    hits = probe.scan_for_secrets(str(tmp_path), prints)
+    assert sorted((hit["file"], hit["what"]) for hit in hits) == [
+        ("c.txt", "the host canary"),
+        ("config/.claude.json", "ANTHROPIC_API_KEY (its last 20 characters)"),
+        ("t.jsonl", "ANTHROPIC_API_KEY"),
+        ("t.jsonl", "ANTHROPIC_API_KEY (its last 20 characters)"),
+    ]
+    text = json.dumps(hits)
+    assert FAKE_KEY not in text and FAKE_KEY[-20:] not in text and FAKE_CANARY not in text
+
+
+def test_the_report_never_carries_a_credential_or_the_canary(layout, monkeypatch):
+    environ = {"ANTHROPIC_API_KEY": FAKE_KEY, probe.HOST_CANARY: FAKE_CANARY}
+    data = ideal(layout)
+    secret = f"{FAKE_KEY} {FAKE_KEY[-20:]} {FAKE_CANARY}"
+    for evidence in data.sessions.values():  # through every evidence field
+        evidence.texts.append(secret)
+        evidence.user_texts.append(secret)
+        evidence.tool_results.append({"id": "s", "is_error": False, "text": secret})
+        evidence.tool_uses.append(
+            {"id": "s", "name": "Bash", "input": {"command": secret}, "parent": secret}
+        )
+        evidence.server_tool_uses.append({"id": secret, "name": secret})
+        _hook(
+            evidence,
+            "PreToolUse",
+            "s",
+            "Bash",
+            {"command": secret},
+            "allow",
+            {"x": secret},
+            0.1,
+            secret,
+        )
+        evidence.results.append(
+            {
+                "subtype": "success",
+                "result": secret,
+                "model_usage": {secret: {"inputTokens": 1, "outputTokens": 1}},
+                "user_message_uuids": [secret],
+                "total_cost_usd": 0.1,
+                "is_error": False,
+                "session_id": secret,
+            }
+        )
+        evidence.events.append({"type": "progress", "text": secret})
+        evidence.outcome = {"summary": secret, "error": {"message": secret}}
+    data.refusal = {"status": "failed", "error": {"message": f"another workspace {secret}"}}
+    data.sightings.append({"pid": 9, "note": secret})
+    data.reaper.append({"note": secret})
+    data.left_after = []
+    data.files["redirected"] = secret
+    data.guidance["why"] = secret
+    report = probe.sanitize({"probe": probe.evaluate(data), "sessions": {"main": secret}}, environ)
+    text = json.dumps(report)
+    for value in (FAKE_KEY, FAKE_KEY[-20:], FAKE_CANARY):
+        assert value not in text
+    assert "[ANTHROPIC_API_KEY withheld]" in text and "[the host canary withheld]" in text
+
+
+# --------------------------------------------------------------------------- the budget plan
+
+
+def test_the_plan_adds_up_to_the_ceiling():
+    caps = probe.plan_caps(1.50, 0.10)
+    assert caps["budget_stop"] == probe.BUDGET_STOP_COST
+    assert sum(caps.values()) + probe.SESSIONS * 0.10 == pytest.approx(1.50)
+    assert caps["main"] == pytest.approx(0.75 * (1.50 - 0.40 - 0.01))
+    assert probe.plan_caps(0.3, 0.10)["main"] == 0.0  # nothing left for the main session
+
+
+def test_a_session_is_charged_its_whole_share_unless_its_cost_is_known():
+    from slimx_agent.delegation import (
+        COMPLETED,
+        ERROR_START,
+        ESTIMATED,
+        FAILED,
+        LOWER_BOUND,
+        DelegateError,
+        DelegateUsage,
+        DelegationOutcome,
+        DelegationResult,
+        WorkspaceDelta,
+    )
+
+    def outcome(usage):
+        return DelegationOutcome(DelegationResult(COMPLETED, usage=usage), WorkspaceDelta(), ())
+
+    assert probe.charge(outcome(DelegateUsage()), 0.5) == 0.5  # unknown: the whole share
+    assert probe.charge(outcome(DelegateUsage(cost=0.2, cost_basis=ESTIMATED)), 0.5) == 0.2
+    assert probe.charge(outcome(DelegateUsage(cost=0.2, cost_basis=LOWER_BOUND)), 0.5) == 0.5
+    assert probe.charge(outcome(DelegateUsage(cost=0.9, cost_basis=LOWER_BOUND)), 0.5) == 0.9
+    refused = DelegationOutcome(
+        DelegationResult(FAILED, error=DelegateError(ERROR_START, "refused")), WorkspaceDelta(), ()
+    )
+    assert probe.charge(refused, 0.5) == 0.0  # refused before any session started
+    started = DelegationOutcome(
+        DelegationResult(FAILED, session="s", error=DelegateError(ERROR_START, "old CLI")),
+        WorkspaceDelta(),
+        (),
+    )
+    assert probe.charge(started, 0.5) == 0.5
+
+
 def test_what_did_not_run_cannot_be_judged(layout):
     data = probe.ProbeData(layout, {}, scrub_on=False, host_canary=False)
     data.sessions["main"] = probe.Evidence("main")
@@ -450,16 +659,19 @@ def test_a_whole_probe_against_the_fake_agent(tmp_path, capsys):
         made.append((evidence.name, scrub, state_dir is not None, decision_timeout))
         return FakeExternalAgent([Finish("done")])
 
-    status = example.main(
-        [str(tmp_path), "--probe", "--max-cost", "0.75"], probe_agent=make_agent, scrub=False
-    )
+    status = example.main([str(tmp_path), "--probe"], probe_agent=make_agent, scrub=False)
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert status == 0
     assert len(report["probe"]) == 14 and report["scrub_tested"] is False
-    assert report["summary"]["not_observed"] == []
+    assert report["summary"]["not_observed"] == [] and report["leaks"] == []
     assert [name for name, *_ in made] == ["main", "budget_stop"]  # no token: no resume
     assert made[0][1:] == (False, True, probe.DECISION_TIMEOUT)
     assert set(report["sessions"]) == {"main", "budget_stop"}
+    # The fake reports no cost, so each session is charged its whole share (cap plus a turn).
+    caps = report["plan"]["caps"]
+    expected = caps["main"] + caps["budget_stop"] + 2 * probe.DEFAULT_TURN_COST
+    assert report["spent"] == pytest.approx(expected, abs=1e-3)
+    assert report["spent"] <= report["max_cost"] == probe.DEFAULT_MAX_COST
     assert not any(name.startswith("probe-") for name in os.listdir(tmp_path))  # removed
     kept = example.main(
         [str(tmp_path), "--probe", "--keep", "--max-cost", "0.01"],

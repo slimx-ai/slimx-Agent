@@ -18,8 +18,8 @@ Usage::
 
     python examples/delegate_claude_code.py WORKSPACE "OBJECTIVE" [--allow-commands]
         [--model NAME] [--max-turns N] [--max-seconds S] [--max-cost USD] [--state-dir DIR]
-    python examples/delegate_claude_code.py ROOT --probe [--max-cost USD] [--model NAME]
-        [--keep]
+    python examples/delegate_claude_code.py ROOT --probe [--max-cost USD] [--turn-cost USD]
+        [--model NAME] [--keep]
 
 The mandate lets the delegate change any file in WORKSPACE except ``.git`` and ``.env*`` (at any
 depth), reach no network destination, and run commands only with ``--allow-commands`` (then any
@@ -32,12 +32,16 @@ Exit status: 0 completed; 1 failed or interrupted; 2 a change outside the mandat
 
 ``--probe`` answers, with evidence, what only a live run can establish (``claude_code_probe.py``
 beside this script lists the points): it builds a small layout under ROOT (an empty directory it
-may write to), runs up to four short sessions (about 20 to 30 model turns in all, bounded by
-``--max-cost``, default 0.75), prints one JSON object (``{"probe": {point: {expectation, status,
-evidence}}, ...}``) and removes the layout unless ``--keep``. It starts itself once more with a
-random canary in its environment so a command reading this process's environment can be caught.
-Exit status: 0 when no point was contradicted, 1 when one was (``not_observed``), 3 when it could
-not be set up.
+may write to), runs up to four short sessions (about 20 to 30 model turns in all), prints one
+JSON object (``{"probe": {point: {expectation, status, evidence}}, "leaks": [...], ...}``) and
+removes the layout unless ``--keep``, after scanning it for the credential and the canary either
+way. ``--max-cost`` (default 1.50) is a planned ceiling, not a hard bound: the caps plus one
+reserved turn per session (``--turn-cost``, default 0.10) add up to it, and only a single turn
+that costs more than ``--turn-cost`` can take the spend past it (worst case: max-cost + 4 x the
+excess; ``claude_code_probe.py`` states it). It starts itself once more with a random canary in
+its environment so a command reading this process's environment can be caught. Exit status: 0
+when no point was contradicted and nothing leaked, 1 when a point was (``not_observed``) or a
+file in the layout holds the credential or the canary, 3 when it could not be set up.
 """
 
 from __future__ import annotations
@@ -101,6 +105,7 @@ def probe(args: argparse.Namespace, *, make_agent: Any = None, scrub: bool | Non
         report = module.run_probe(
             args.workspace,
             max_cost=args.max_cost if args.max_cost is not None else module.DEFAULT_MAX_COST,
+            turn_cost=args.turn_cost if args.turn_cost is not None else module.DEFAULT_TURN_COST,
             model=args.model,
             make_agent=make_agent,
             scrub_available=scrub,
@@ -109,10 +114,10 @@ def probe(args: argparse.Namespace, *, make_agent: Any = None, scrub: bool | Non
     except (DelegationError, DelegationUnsupported, ValueError, OSError) as error:
         print(f"probe not started: {error}", file=sys.stderr)
         return 3
-    _print(report)
+    _print(report)  # the layout was scanned for the credential and the canary already
     if not args.keep:
         module.remove_layout(report)
-    return 1 if report["summary"][module.NOT_OBSERVED] else 0
+    return 1 if report["summary"][module.NOT_OBSERVED] or report["leaks"] else 0
 
 
 def main(
@@ -128,6 +133,7 @@ def main(
     parser.add_argument("--max-cost", type=float)
     parser.add_argument("--state-dir")
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--turn-cost", type=float)
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args(argv)
     if args.probe:
