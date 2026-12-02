@@ -11,11 +11,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import example_runner
 import pytest
+import runner_double
 
 import slimx_agent
 from slimx_agent import contracts, engine
-from slimx_agent.capabilities.command import UnisolatedLocalRunner
 from slimx_agent.capabilities.notes import Note
 from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.mandate import Budgets, describe_mandate
@@ -126,8 +127,9 @@ def greet(tmp_path: Path) -> Path:
     return root
 
 
-def _runner() -> UnisolatedLocalRunner:
-    return UnisolatedLocalRunner(unisolated_host_commands=True, max_wall_seconds=60)
+def _runner() -> Any:
+    """The example host runner (real processes): for the end-to-end runs only."""
+    return example_runner.runner(max_wall_seconds=60)
 
 
 # --------------------------------------------------------------------------- the repair journey
@@ -301,7 +303,10 @@ def test_a_proposed_command_without_the_grant_is_refused_by_policy(greet):
 
     registry: ToolRegistry[Any, Any, Any, Any] = ToolRegistry()
     pack = command_pack.pack(
-        Workspace(greet), _runner(), lambda r: mandate, FileObservations(greet.parent / "obs")
+        Workspace(greet),
+        runner_double.ScriptedRunner(),
+        lambda r: mandate,
+        FileObservations(greet.parent / "obs"),
     )
     pack.register(registry)
     decider = Proposer()
@@ -797,7 +802,13 @@ def test_run_objective_refuses_unsafe_or_inconsistent_setups(greet, tmp_path):
             OBJECTIVE, workspace=greet, model=model, state_dir=tmp_path / "s", resume=True
         )
     with pytest.raises(ValueError, match="finish check is empty"):
-        run_objective(OBJECTIVE, workspace=greet, model=model, runner=_runner(), check="  ")
+        run_objective(
+            OBJECTIVE,
+            workspace=greet,
+            model=model,
+            runner=runner_double.ScriptedRunner(),
+            check="  ",
+        )
     with pytest.raises(ValueError, match="need run_commands"):
         reference_mandate(OBJECTIVE, allowed_commands=("make",))
     state = tmp_path / "used"
@@ -893,7 +904,7 @@ def test_the_commands_flag_says_plainly_what_it_does():
     help_text = " ".join(
         cli.build_parser()._subparsers._group_actions[0].choices["run"].format_help().split()
     )
-    assert "--unisolated-host-commands" in help_text
+    assert "--runner MODULE_OR_PATH:CALLABLE" in help_text
     assert "ON THIS MACHINE, AS THIS USER, WITH NO ISOLATION" in help_text
 
 
@@ -908,10 +919,10 @@ def test_cli_refuses_commands_without_the_flag_and_the_flag_without_an_allowance
         str(tmp_path / "s"),
     ]
     code, _, err = _cli([*base, "--allow-command", "make"], [])
-    assert code == cli.EXIT_USAGE and "need --unisolated-host-commands" in err
+    assert code == cli.EXIT_USAGE and "with --runner" in err
     code, _, err = _cli([*base, "--check", "make test"], [])
-    assert code == cli.EXIT_USAGE and "need --unisolated-host-commands" in err
-    code, _, err = _cli([*base, "--unisolated-host-commands"], [])
+    assert code == cli.EXIT_USAGE and "never runs a command itself" in err
+    code, _, err = _cli([*base, "--runner", runner_double.SPEC], [])
     assert code == cli.EXIT_USAGE and "at least one --allow-command" in err
     code, _, err = _cli(["run", "--workspace", str(greet), "--state-dir", str(tmp_path / "s")], [])
     assert code == cli.EXIT_USAGE and "--objective" in err
@@ -932,7 +943,8 @@ def test_cli_runs_an_objective_with_a_verified_finish(greet, tmp_path):
             str(objective_file),
             "--state-dir",
             str(tmp_path / "s"),
-            "--unisolated-host-commands",
+            "--runner",
+            example_runner.spec(),
             "--check",
             "python -m unittest -q",
             "--max-actions",
@@ -1009,7 +1021,8 @@ def test_cli_resume_of_a_checked_run_needs_the_commands_flag(greet, tmp_path):
             *base,
             "--objective",
             OBJECTIVE,
-            "--unisolated-host-commands",
+            "--runner",
+            runner_double.SPEC,
             "--check",
             "python -m unittest -q",
         ],
@@ -1017,12 +1030,14 @@ def test_cli_resume_of_a_checked_run_needs_the_commands_flag(greet, tmp_path):
     )
     assert code == cli.EXIT_RESUMABLE
     code, _, err = _cli([*base, "--resume"], [])
-    assert code == cli.EXIT_USAGE and "resume it with --unisolated-host-commands" in err
+    assert code == cli.EXIT_USAGE and "resume it with --runner" in err
     code, _, err = _cli(
-        [*base, "--resume", "--unisolated-host-commands", "--allow-command", "git status"], []
+        [*base, "--resume", "--runner", runner_double.SPEC, "--allow-command", "git status"], []
     )
     assert code == cli.EXIT_USAGE and "--allow-command would change" in err
-    code, _, err = _cli([*base, "--resume", "--unisolated-host-commands"], [ModelRefused("again")])
+    code, _, err = _cli(
+        [*base, "--resume", "--runner", runner_double.SPEC], [ModelRefused("again")]
+    )
     assert code == cli.EXIT_RESUMABLE, err
     allowed = load_config(state)["mandate"]["scope"]["allowed_commands"]
     assert allowed == ["=python -m unittest -q"]  # the finish check, exactly

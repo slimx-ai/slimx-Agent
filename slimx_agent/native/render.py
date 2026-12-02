@@ -129,7 +129,14 @@ def action_card(descriptor: ActionDescriptor) -> str:
 
 
 def index_line(descriptor: ActionDescriptor) -> str:
-    return f"- {descriptor.name}: {descriptor.summary} (call {DESCRIBE_ACTION} for its input)"
+    summary = clip(descriptor.summary, 100)
+    return f"- {descriptor.name}: {summary} (call {DESCRIBE_ACTION} for its input)"
+
+
+def spec_size(spec: ActionSpec) -> int:
+    """What one declared tool adds to a request, in characters: its name, its description and
+    its input schema (as JSON)."""
+    return len(spec.name) + len(spec.description) + len(json.dumps(spec.input_schema))
 
 
 def action_spec(descriptor: ActionDescriptor) -> ActionSpec:

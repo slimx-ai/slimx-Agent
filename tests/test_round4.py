@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from runner_double import ScriptedRunner
 from test_reference import MODES, OBJECTIVE, ScriptedModel, finish, say
 
 from slimx_agent import contracts
 from slimx_agent.capabilities import notes as notes_pack
-from slimx_agent.capabilities.command import UNISOLATED_RUN_COMMAND, UnisolatedLocalRunner
+from slimx_agent.capabilities.command import UNISOLATED_RUN_COMMAND
 from slimx_agent.capabilities.workspace import Workspace, WorkspaceError
 from slimx_agent.mandate import ASK, AUTO, Budgets, describe_mandate, evaluate
 from slimx_agent.model import ActionCall, ModelCapabilities, ModelReply
@@ -48,10 +49,12 @@ class Cycle:
         return ModelReply("next", (ActionCall(name, dict(arguments)),))
 
 
-class IsolatedRunner(UnisolatedLocalRunner):
-    """A runner that declares isolation (what an attested runner reports)."""
-
-    isolated = True
+# What the loops' commands report (no process runs).
+COMMANDS = {
+    "echo hi": {"exit": 0, "output": "hi\n"},
+    "false": {"exit": 1},
+    "sh -c 'exit 3'": {"exit": 3},
+}
 
 
 READ_A = ("read_file", {"path": "a.txt"})
@@ -94,7 +97,7 @@ def test_every_loop_stops_within_four_actions(ws, loop):
             allowed_commands=commands,
             budgets=Budgets(max_actions=24, max_decisions=24),
         ),
-        runner=UnisolatedLocalRunner(unisolated_host_commands=True) if commands else None,
+        runner=ScriptedRunner(COMMANDS) if commands else None,
     )
     assert outcome.status == "paused" and outcome.actions <= 4, (loop, outcome)
     assert outcome.reason_code in ("repeated_action", "no_progress"), outcome.reason_code
@@ -130,8 +133,8 @@ def test_a_command_that_changed_nothing_does_not_make_a_re_read_new(ws):
         assert outcome.reason_code == "repeated_action"
         return outcome.actions
 
-    assert loop(IsolatedRunner(unisolated_host_commands=True)) == 3
-    assert loop(UnisolatedLocalRunner(unisolated_host_commands=True)) == 4
+    assert loop(ScriptedRunner(COMMANDS, isolated=True)) == 3
+    assert loop(ScriptedRunner(COMMANDS)) == 4
 
 
 def test_a_re_read_after_a_real_change_is_still_progress(ws):
@@ -312,7 +315,7 @@ def test_allow_always_refuses_a_command_parked_for_another_reason(ws, tmp_path):
         workspace=ws,
         model=ScriptedModel([say("actions", fetch)], MODES["actions"]),
         mandate=reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("echo",)),
-        runner=UnisolatedLocalRunner(unisolated_host_commands=True),
+        runner=ScriptedRunner(COMMANDS),
         state_dir=state,
     )
     (waiting,) = outcome.asked

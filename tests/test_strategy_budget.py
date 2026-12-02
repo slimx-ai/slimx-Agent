@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_reference import CHECK, MODES, OBJECTIVE, ScriptedModel, _runner, _user, finish, say
+from runner_double import ScriptedRunner, unittest_check
+from test_reference import CHECK, MODES, OBJECTIVE, ScriptedModel, _user, finish, say
 
 from slimx_agent import contracts
 from slimx_agent.mandate import Budgets
@@ -266,3 +267,14 @@ def test_every_action_carries_a_reason_that_never_reaches_the_handler(pkg, tmp_p
     assert step.arguments == {"path": "c.py", "content": "GAMMA = 3\n"}
     made = [e["payload_json"] for e in store.events(run_id) if e["type"] == contracts.DECISION_MADE]
     assert made[0]["rationale"] == "write_file: add the constant"
+
+
+def _runner() -> ScriptedRunner:
+    """A runner double: the finish check passes unless a test calls self.fail, and
+    ``python make_b.py`` rewrites b.py and deletes c.py (no process runs)."""
+    return ScriptedRunner(
+        {
+            "python -m unittest -q": unittest_check,
+            "python make_b.py": {"files": {"b.py": "BETA = 9\n", "c.py": None}},
+        }
+    )

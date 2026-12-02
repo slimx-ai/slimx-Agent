@@ -71,7 +71,7 @@ testpaths = ["tests"]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
-files = ["slimx_agent", "scripts"]
+files = ["slimx_agent", "scripts", "examples"]
 
 [tool.coverage.run]
 branch = true

@@ -224,14 +224,24 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   search results and kept output are bounded. POSIX only. Handlers store what they observed after a
   best-effort redaction of credentials of well-known shapes. The workspace pack's `write_file`
   is not the plan-mode built-in of that name: a catalog holds one of them.
-- **`UnisolatedLocalRunner`**: runs commands on this machine, as this user, with no isolation,
-  and refuses to be constructed without `unisolated_host_commands=True`. Each command gets an
-  explicit minimal environment (never the parent's; loader, interpreter, runner and
-  credential-named variables are refused), a working directory inside a temporary copy of the
-  workspace, a wall-clock limit that kills its process group, and capped output (head and
-  tail). Its changes are copied back only with `apply: true`, never when it timed out or created
-  links or special files, and only where `Mandate.write_verdict` allows; changes it made to the
-  workspace directly are reported.
+- **No runner in the package.** The package executes no command (`AGENTS.md`): it ships the
+  `CommandRunner` port, the `run_command` and `finish_check` actions, the mandate's command
+  rules (`allowed_commands`, `=` exact entries, `command_settings`, the write verdict for
+  applied changes), the `workspace_changed` references and the working-set and stall rules. A
+  host supplies the runner and states through it what it attests (`isolated = True`, or the
+  "(no isolation)" label, no replay and no `*`). `tests/test_package.py` scans the package
+  source for anything that could start a process (allow-listing nothing), and
+  `scripts/verify_distribution.py` refuses a wheel that ships the example runner or anything
+  from `examples/`. The repository's `examples/local_runner.py` (not in the wheel) is an example
+  of a host's runner for disposable environments only: it runs commands on the machine, as the
+  user, with no isolation, in a temporary copy of the workspace with a minimal environment
+  (loader, interpreter, runner and credential-named variables refused), a wall-clock limit that
+  kills its process group, output read as it streams with a hard cap, changes copied back only
+  with `apply: true` and only where the mandate allows, and Ctrl-C ending a running command's
+  process group. *Migration:* `UnisolatedLocalRunner`, `forbidden_variable`,
+  `CommandInterrupted` and the runner limits (`MAX_OUTPUT_BYTES`, `MAX_STREAMED_OUTPUT_BYTES`,
+  `MAX_APPLIED_FILE_BYTES`, `MAX_WORKSPACE_FILES`, `MAX_WORKSPACE_BYTES`) left
+  `slimx_agent.capabilities.command` for that example.
 - **Reference host** (`slimx_agent.reference`, core): `run_objective()` and `RunOutcome`,
   `reference_mandate()`, `ReferenceHost` (guidance inbox, transcript from stored observations, a
   deferred-verdict finish check), `StoreSink`, and the stores: `InMemoryRunStore` and
@@ -245,10 +255,10 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   writes), redacted observations, notes and guidance; prompts only when asked
   (`record_prompts`).
 - **`slimx-agent` command line** (`[project.scripts]`): `slimx-agent run` (workspace, objective,
-  provider and model; `--scope`, `--protect`, budgets; `--unisolated-host-commands` with
-  `--allow-command` or `--check`; `--resume`, `--record-prompts`, `--json`) and
-  `slimx-agent guide`. It prints the mandate summary first and exits 0 completed, 3 resumable,
-  2 for a usage or setup error.
+  provider and model; `--scope`, `--protect`, budgets; `--runner MODULE_OR_PATH:CALLABLE`, the
+  host's runner, with `--allow-command` or `--check`; `--resume`, `--record-prompts`, `--json`)
+  and `slimx-agent guide`. Without `--runner` no command runs. It prints the mandate summary
+  first and exits 0 completed, 3 resumable, 2 for a usage or setup error.
 - **`[slimx]` extra** (`slimx>=1.7.2`): `slimx_agent.adapters.slimx_model.SlimxModel`, a model
   port over a `slimx` client. It needs only a provider name, a model name and the provider's
   own credential variable, which `slimx` reads. Actions are offered as tools the library never
@@ -310,29 +320,29 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   (on the native path only as the whole reply, or in the JSON or fenced format) is understood, an empty
   `"finish"` or `"ask"` beside actions means "not now", and the transcript echoes the model's
   read calls in its own output format instead of a `Called: ...` line it then imitated.
-- **Reference runner limits.** The command line makes itself non-dumpable
-  (`make_process_undumpable`, Linux `PR_SET_DUMPABLE`) before any command runs, so a command
-  cannot read its environment through `/proc/$PPID/environ`. Command output is read as it
-  streams (head and tail kept in memory, never a file) and the process group is killed past
-  `MAX_STREAMED_OUTPUT_BYTES` (`output_overflow`). The finish check is the host's own exact
-  `finish_check` action, never an allowed command prefix that other commands could extend (the
-  agent may run exactly the check line; see below); `run_command` is withheld while the mandate
-  allows no command. Documented, not closed: a `setsid` child outlives the kill; a check runs
-  tests the agent may have written; the provider key stays readable from a launching
+- **Command-line hygiene and the finish check.** The command line makes itself non-dumpable
+  (`make_process_undumpable`, Linux `PR_SET_DUMPABLE`) before it loads a runner, so a command
+  the runner starts cannot read its environment through `/proc/$PPID/environ`. A runner may
+  report that output passed its cap (`output_overflow`). The finish check is the host's own
+  exact `finish_check` action, run by the host's runner, never an allowed command prefix that
+  other commands could extend (the agent may run exactly the check line; see below);
+  `run_command` is withheld while the mandate allows no command. Documented, not closed: a check
+  runs tests the agent may have written; the provider key stays readable from a launching
   ancestor's environment and `/proc/<parent>/cmdline` shows the state directory (being
   non-dumpable covers the CLI process only); an allowed prefix admits any options after it;
-  mount points inside the workspace are crossed; a directory above a walk that is renamed
-  during it carries the operation along.
+  mount points inside the workspace are crossed by listing and search; a directory above a walk
+  that is renamed during it carries the operation along; what a runner does (the example's
+  `setsid` children outlive its kill) is the runner's.
 - **Default protections** (any letter case): `.git`, `.githooks`, `.husky`, `.envrc`, `.env*`,
   `.vscode`, `.idea`, `.github/workflows`, `.gitlab-ci.yml`. Tests are not protected by default.
 - **Prompt fencing.** Observation blocks carry a random tag per decision on their opening and
   closing lines, so text inside cannot close its fence; a `read_observation` reference outside
   `[A-Za-z0-9._-]` is refused, never echoed; working notes are labelled as the model's own
   earlier writing that may hold copied untrusted text.
-- **Commands on an unisolated runner** are described as such (`Run command (no isolation)`),
-  are never replay-safe (an unknown outcome pauses, it is never retried), and a mandate's `*`
-  (any command in an attested isolated runner) is refused with such a runner. The CLI strips
-  control characters from everything model- or observation-derived it prints.
+- **Commands on a runner that attests no isolation** are described as such (`Run command (no
+  isolation)`), are never replay-safe (an unknown outcome pauses, it is never retried), and a
+  mandate's `*` (any command in an attested isolated runner) is refused with such a runner. The
+  CLI strips control characters from everything model- or observation-derived it prints.
 - **Text the engine never trips on.** An undecodable file name (a lone surrogate in Python) is
   listed escaped and marked, and reading or writing it is refused cleanly; observation text is
   stored with lone surrogates escaped; content and workspace digests hash bytes
@@ -361,13 +371,14 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   failed, with a step event), recorded as **`agent.outcome.resolved`** with who decided (the
   member's word, not a verification). A
   replay-safe L0 read left unknown is retried once per drive (it runs again on every resume);
-  other replay-safe actions keep the once-per-action rule. Ctrl-C while a command runs ends
-  the command's process group, settles its step as failed (`CommandInterrupted`) and stops the
-  drive once that is recorded (the host's `check_lease`); the CLI exits 3.
+  other replay-safe actions keep the once-per-action rule. A runner that sets `interrupted`
+  after the person interrupted its command (the example runner ends the command's process group
+  and settles its step as failed) makes the reference host stop the drive once that step is
+  recorded (the host's `check_lease`); the CLI exits 3 on Ctrl-C.
 - **One supported, recorded way to change a mandate.** `slimx-agent run --resume` refuses
   `--scope`, `--protect`, `--allow-command`, every budget flag and a different `--check`,
   naming `revise`; it keeps the stored grants (no command grant is added or dropped by
-  `--unisolated-host-commands`). Budget changes are recorded as **`agent.budget.revised`** with
+  `--runner`). Budget changes are recorded as **`agent.budget.revised`** with
   old and new values (budgets are outside the mandate digest); `agent.mandate.revised` is for
   authority changes only. `EVENT_TYPES` has 37 entries. The reference host journals the
   digest of `run.json` (objective, mandate with budgets, check, model-call budget) as
@@ -376,8 +387,9 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   and `approve --allow-always` refuse a `run.json` that is not the one last recorded, saying it
   was changed outside `slimx-agent`. This makes an out-of-band edit of the stored mandate
   evident and refused. It does not protect the state directory from a process running as the
-  same user, which can rewrite the journal too: with `--unisolated-host-commands` a command can
-  still forge its way to a wider mandate, and only an isolation backend closes that. A run
+  same user, which can rewrite the journal too: with a runner that attests no isolation a
+  command can still forge its way to a wider mandate, and only a runner whose isolation keeps
+  commands away from the state directory closes that. A run
   whose journal records no digest yet is accepted and recorded from then on.
 - **Exact allowed commands.** An allowed-command entry starting with `=` (`exact_command`)
   admits exactly that invocation: those words, nothing appended, no added environment and the
@@ -387,7 +399,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   verify its finish; `approve STEP --allow-always` adds a parked command's exact line, recorded
   as a member's mandate revision, and only for a command that waits because it is not an
   allowed command (`command_not_in_scope`). `run --help` and the README agree that `*` is
-  refused by the unisolated runner.
+  refused unless the runner attests isolation.
 - **Model calls with a deadline.** The reference host gives every call a hard total deadline
   (`DeadlineModel`: `call_seconds`, default 300, or what remains of the wall budget when less);
   past it the run pauses resumably naming the timeout, the call counts (`usage.json`
@@ -401,6 +413,22 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   under any model budget. A token budget needs both input and output counts; a call whose
   estimated input alone would exceed what remains is not made; the call that crosses a budget
   completes.
+- **Requests that fit the model.** The native strategy assembles every request against one
+  budget (the model's context less its output reserve) that counts the messages and the
+  declared tool schemas. The mandatory parts come first (the rules, the reply format, the
+  strategy's own actions, the objective, the mandate summary and the notes down to stated floors
+  of 1,000, 3,000 and 200 characters, the closing lines, and one action counted at the size of
+  the largest offered); when they alone do not fit, no request is made and the run pauses
+  (`DeciderBudgetExhausted("context")`, `budget_exhausted`). The rest is granted in priority
+  order from one remaining counter: guidance, new observations, the working set, more actions,
+  the index of the others, notes, the log, the rest of the objective and summary, the actions
+  not available now. The first request of a decision leaves an eighth of the budget for its
+  later turns, and each later request is fitted to the whole budget (earlier turns dropped
+  first). A property test checks generated inputs against the budget.
+- **Indexed actions can be called.** With native action calls, an action the model describes
+  (`describe_action`), or names in a call that cannot be used, is declared as a tool on the
+  following requests, the most recent first (at most six; older ones may be evicted, the one
+  just described never), so a provider that accepts only declared tools can call it.
 - **Text that cannot be written.** A lone surrogate in a proposed action's arguments is a reply
   problem (the repair turn, then the usual path), never a `decider_error`; `write_file` and
   `edit_file` refuse such text cleanly. `edit_file` keeps bytes that are not valid UTF-8

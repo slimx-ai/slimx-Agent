@@ -8,8 +8,14 @@ Run it where model credentials are authorized:
 It needs the ``slimx`` library (``pip install -e '.[slimx]'``), and the provider's own credential
 variable (for example ``OPENAI_API_KEY``), which ``slimx`` reads; this test never reads it. It
 creates a synthetic workspace with a failing unit test and lets the model repair it, with the
-unit tests as the finish check. Commands run on this machine, unisolated, inside that temporary
-workspace's copies.
+unit tests as the finish check. SlimX-Agent runs no command: the test supplies the example host
+runner (``examples/local_runner.py``), which runs commands on the machine, as the user, with no
+isolation. Run it only inside a throwaway container. The same from the command line, in that
+container::
+
+    slimx-agent run --workspace ./demo --provider <provider> --model <model> \
+        --objective "Make the unit tests pass without changing them." \
+        --runner examples/local_runner.py:make_runner --check "python -m unittest -q"
 """
 
 from __future__ import annotations
@@ -25,8 +31,9 @@ pytestmark = pytest.mark.skipif(not LIVE, reason="live model test: set SLIMX_AGE
 
 def test_a_live_model_repairs_a_failing_test(tmp_path: Path) -> None:
     pytest.importorskip("slimx")
+    import example_runner
+
     from slimx_agent.adapters.slimx_model import SlimxModel
-    from slimx_agent.capabilities.command import UnisolatedLocalRunner
     from slimx_agent.reference import run_objective
 
     provider = os.environ.get("SLIMX_AGENT_LIVE_PROVIDER", "")
@@ -52,7 +59,7 @@ def test_a_live_model_repairs_a_failing_test(tmp_path: Path) -> None:
         "Make the unit tests in this directory pass by fixing greet.py. Do not change the tests.",
         workspace=workspace,
         model=model,
-        runner=UnisolatedLocalRunner(unisolated_host_commands=True, max_wall_seconds=120),
+        runner=example_runner.runner(max_wall_seconds=120),
         check=["python", "-m", "unittest", "-q"],
         state_dir=tmp_path / "state",
     )

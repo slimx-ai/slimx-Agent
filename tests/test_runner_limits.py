@@ -1,22 +1,19 @@
-"""The reference runner's limits, the finish check, default protections and prompt fencing."""
+"""The command line's runner hygiene, the finish check, default protections and prompt
+fencing."""
 
 from __future__ import annotations
 
 import io
 import json
-import os
-import subprocess
-import sys
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+import runner_double
 from test_reference import CHECK, MODES, OBJECTIVE, ScriptedModel, _system, _user, finish, say
 
-import slimx_agent
-from slimx_agent.capabilities.command import CommandRequest, UnisolatedLocalRunner
-from slimx_agent.capabilities.workspace import WRITE_FILE, Workspace
+from slimx_agent.capabilities.command import CommandRequest
+from slimx_agent.capabilities.workspace import WRITE_FILE
 from slimx_agent.mandate import ASK, AUTO, evaluate
 from slimx_agent.model import ActionCall, ModelReply
 from slimx_agent.reference import JsonlRunStore, cli, reference_mandate
@@ -40,70 +37,6 @@ def _allow_all(paths: Any) -> None:
     return None
 
 
-# --------------------------------------------------------------------------- the host process
-
-PEEK = r"""
-import json, os, sys
-from pathlib import Path
-from slimx_agent.capabilities.command import (
-    CommandRequest, UnisolatedLocalRunner, make_process_undumpable,
-)
-from slimx_agent.capabilities.workspace import Workspace
-
-protected = sys.argv[2] == "protected"
-if protected:
-    assert make_process_undumpable()
-root = Path(sys.argv[1])
-(root / "peek.py").write_text(
-    "import os\n"
-    "try:\n"
-    "    print(open(f'/proc/{os.getppid()}/environ', 'rb').read().decode('latin-1'))\n"
-    "except OSError as exc:\n"
-    "    print('refused', exc.errno)\n"
-)
-result = UnisolatedLocalRunner(unisolated_host_commands=True).run(
-    Workspace(root),
-    CommandRequest(argv=(sys.executable, "peek.py"), shown="python peek.py"),
-    writes_allowed=lambda paths: None,
-)
-print(json.dumps({"output": result.output}))
-"""
-
-
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux") or os.geteuid() == 0,
-    reason="needs Linux /proc and a non-root user",
-)
-def test_a_command_cannot_read_the_host_process_environment_once_undumpable(tmp_path):
-    script = tmp_path / "peek_host.py"
-    script.write_text(PEEK)
-    package = Path(slimx_agent.__file__).resolve().parents[1]
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "PYTHONPATH": str(package),
-        # What a provider key in the host process's environment looks like.
-        "SLIMX_TEST_PROVIDER_KEY": "sk-test-provider-key-do-not-leak",
-    }
-
-    def output(mode: str) -> str:
-        root = tmp_path / mode
-        root.mkdir()
-        done = subprocess.run(
-            [sys.executable, str(script), str(root), mode],
-            env={**env, "PYTHONDONTWRITEBYTECODE": "1"},
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        return str(json.loads(done.stdout.strip().splitlines()[-1])["output"])
-
-    # Without the protection the risk is real: the host's environment is readable.
-    assert "sk-test-provider-key-do-not-leak" in output("plain")
-    protected = output("protected")
-    assert "sk-test-provider-key-do-not-leak" not in protected and "refused" in protected
-
-
 def test_the_cli_makes_itself_undumpable_before_any_command_runs(greet, tmp_path, monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(cli, "make_process_undumpable", lambda: calls.append("x") or True)
@@ -117,7 +50,8 @@ def test_the_cli_makes_itself_undumpable_before_any_command_runs(greet, tmp_path
             OBJECTIVE,
             "--state-dir",
             str(tmp_path / "s"),
-            "--unisolated-host-commands",
+            "--runner",
+            runner_double.SPEC,
             "--allow-command",
             "make",
         ],
@@ -133,36 +67,6 @@ def test_the_cli_makes_itself_undumpable_before_any_command_runs(greet, tmp_path
 
 
 # --------------------------------------------------------------------------- output
-
-
-def test_output_is_capped_while_it_streams(greet, tmp_path):
-    runner = UnisolatedLocalRunner(
-        unisolated_host_commands=True, output_bytes=4096, max_output_bytes=200_000
-    )
-    started = time.monotonic()
-    result = runner.run(
-        Workspace(greet),
-        CommandRequest(
-            argv=(sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('x' * 65536)"),
-            shown="python -c flood",
-            wall_seconds=60,
-        ),
-        writes_allowed=_allow_all,
-    )
-    assert result.output_overflow and result.exit_code is None
-    assert time.monotonic() - started < 30
-    assert 200_000 <= result.output_bytes < 2_000_000 and len(result.output) < 8_000
-
-
-def test_a_command_that_exits_leaving_a_silent_child_returns_promptly(greet):
-    started = time.monotonic()
-    result = UnisolatedLocalRunner(unisolated_host_commands=True).run(
-        Workspace(greet),
-        CommandRequest(argv=("/bin/sh", "-c", "sleep 30 & echo started"), shown="sh"),
-        writes_allowed=_allow_all,
-    )
-    assert result.exit_code == 0 and result.output.strip() == "started"
-    assert time.monotonic() - started < 15 and not result.output_overflow
 
 
 def test_the_observation_says_when_output_passed_the_cap():
@@ -214,7 +118,8 @@ def test_the_finish_check_is_offered_exactly_and_is_not_an_allowed_prefix(greet,
             OBJECTIVE,
             "--state-dir",
             str(tmp_path / "s"),
-            "--unisolated-host-commands",
+            "--runner",
+            runner_double.SPEC,
             "--check",
             "python -m unittest -q",
         ],
@@ -244,7 +149,8 @@ def test_the_finish_check_is_offered_exactly_and_is_not_an_allowed_prefix(greet,
             OBJECTIVE,
             "--state-dir",
             str(tmp_path / "s2"),
-            "--unisolated-host-commands",
+            "--runner",
+            runner_double.SPEC,
             "--check",
             "python -m unittest -q",
             "--allow-command",

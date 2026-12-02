@@ -185,6 +185,8 @@ def test_the_wheel_inspection_accepts_a_complete_wheel(tmp_path):
         ({"drop": ("slimx_agent/engine.py",)}, "missing slimx_agent/engine.py"),
         ({"version": "1.2.2"}, "metadata version"),
         ({"add": {"tests/test_x.py": ""}}, "non-package path"),
+        ({"add": {"examples/local_runner.py": ""}}, "the example runner"),
+        ({"add": {"slimx_agent/local_runner.py": ""}}, "the example runner"),
         ({"drop": ("slimx_agent-1.2.3.dist-info/entry_points.txt",)}, "console script"),
     ],
 )

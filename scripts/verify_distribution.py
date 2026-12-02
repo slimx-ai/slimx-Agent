@@ -2,7 +2,8 @@
 
 1. Build both distributions with ``python -m build`` into a temporary directory.
 2. Inspect them: metadata version equals the source ``__version__``; ``py.typed``, the license
-   file, and every package module ship; nothing from ``tests/`` or ``scripts/`` does; the core
+   file, and every package module ship; nothing from ``tests/``, ``scripts/`` or ``examples/``
+   does (the example host runner, which runs processes, is never in the wheel); the core
    dependency is unconditional, the service dependencies sit behind the ``service`` extra and the
    model library behind the ``slimx`` extra; the ``slimx-agent`` console script is declared.
 3. Core-only install: a fresh virtual environment with the wheel and no extras. From a temporary
@@ -195,8 +196,11 @@ def wheel_problems(wheel: Path, version: str, modules: set[str]) -> list[str]:
     for module in sorted(modules - shipped):
         found.append(f"wheel is missing slimx_agent/{module}")
     for name in sorted(names):
-        if name.startswith(("tests/", "scripts/")) or "/tests/" in name:
+        if name.startswith(("tests/", "scripts/", "examples/")) or "/tests/" in name:
             found.append(f"wheel ships a non-package path: {name}")
+        if "local_runner" in name:
+            # The example host runner runs processes: it is never part of the package.
+            found.append(f"wheel ships the example runner: {name}")
     requirements = metadata.get_all("Requires-Dist") or []
     if not any(req.startswith("pydantic") and "extra ==" not in req for req in requirements):
         found.append("pydantic is not an unconditional requirement")

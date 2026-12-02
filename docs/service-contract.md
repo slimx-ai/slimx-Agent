@@ -421,17 +421,24 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   for an unusable reply, then falls back to the next weaker format and remembers it. It answers
   `update_notes`, `read_observation` and `describe_action` itself (L0, never dispatched), keeps a
   rolling progress log and working notes in its checkpoint, and refers to oversized observations
-  by reference instead of inlining them.
+  by reference instead of inlining them. Every request is assembled against one budget (the
+  model's context less its output reserve) that counts the messages and the declared tool
+  schemas: the mandatory parts (rules, reply format, the objective and mandate summary down to
+  fixed floors, the notes, one action) come first, and when they alone do not fit no request is
+  made and the decider raises `DeciderBudgetExhausted("context", ...)`; the rest is granted in
+  priority order. An action the model describes, or names in a call it gets wrong, is declared
+  as a tool on the following requests (a bounded, most-recent set).
 - **Capability packs** (`slimx_agent.capabilities`) are descriptors plus handlers a host can
   register: `workspace` (list, read, search, write, edit; every path confined to one directory
   by walking directory descriptors without following links, exact spelling only, regular
-  files only, writes renamed into place), `command` (`run_command` through a `CommandRunner` port; the
-  descriptor is the contract's own) and `notes` (`record_note`). A handler stores what it
-  observed, redacted, and names it under the `observation` output reference.
+  files only, writes renamed into place), `command` (`run_command` through a `CommandRunner` port
+  the host supplies; the descriptor is the contract's own) and `notes` (`record_note`). A handler
+  stores what it observed, redacted, and names it under the `observation` output reference.
 - **The reference host** (`slimx_agent.reference`: `run_objective`, the `slimx-agent` command
-  line) runs an objective on one directory without a host application. Its finish check is a
-  deferred verdict: it queues the check command as an ordinary `run_command` action and decides
-  the next finish on an unchanged workspace from that action's exit code.
+  line) runs an objective on one directory without a host application; commands run only
+  through a runner its caller supplies. Its finish check is a deferred verdict: it queues the
+  check command as its own `finish_check` action, run by that runner, and decides the next
+  finish on an unchanged workspace from that action's exit code.
 
 ## Command execution
 
@@ -445,14 +452,17 @@ mutable directory on a shared workspace mount, beside the service's token, and c
 a result to an exact snapshot; it was retired in 0.22.0. Starting the service while `SLIMX_AGENT_ENABLE_RUN_CHECK` is
 set to any value now fails with that explanation. Remove the variable and the workspace mount.
 
-`slimx_agent.capabilities.command.UnisolatedLocalRunner` is **not** an isolated runner and no
-host may attest it as one. It exists for a person running an objective on their own machine:
-it refuses to be constructed without `unisolated_host_commands=True` (the command line's
-`--unisolated-host-commands`), and its commands run as that user with no isolation. What it does
-bound: an explicit minimal environment that refuses credential and loader variables, a working
-directory inside a temporary copy of the workspace, a wall-clock limit that kills the process
-group, capped output, and a file delta copied back only with `apply` and only where
-`Mandate.write_verdict` allows.
+The package itself executes no command either: it ships the `CommandRunner` port
+(`slimx_agent.capabilities.command`), the `run_command` and `finish_check` actions and the
+mandate's command rules, and no runner. A test scans the package source for anything that could
+start a process (`subprocess`, `pty`, `os.exec*`, `os.spawn*`, `os.system`, `os.fork*`,
+`asyncio.create_subprocess_*`, process pools) and the distribution check refuses a wheel that
+ships the example runner. A host passes its runner to `run_objective(runner=...)`, and the
+command line loads one with `--runner MODULE_OR_PATH:CALLABLE`. A runner states what it
+attests: `isolated = True` for an attested isolated runner; anything else is labelled "(no
+isolation)", never replayed, and never admitted by a mandate's `*`. The repository's
+`examples/local_runner.py` (not in the wheel) runs commands on the machine, as the user, with
+no isolation; it is for disposable environments only and attests nothing.
 
 ## Streaming
 

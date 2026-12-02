@@ -976,7 +976,7 @@ def test_a_tight_context_shows_the_newest_log_lines_and_counts_the_rest():
     store, host, model, decider, registry, _ = _native(
         [_calls(("model_call", {"n": n, "pad": "x" * 150})) for n in range(12)]
         + [_calls(("finish", {"summary": "x"}))],
-        ModelCapabilities(native_actions=True, context_tokens=2048, max_output_tokens=512),
+        ModelCapabilities(native_actions=True, context_tokens=3072, max_output_tokens=512),
     )
     host.mandate_value = _mandate(budgets=Budgets(no_progress_limit=50))
     _drive(store, host, decider, registry)

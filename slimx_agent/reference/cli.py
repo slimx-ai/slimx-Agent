@@ -7,8 +7,11 @@ completed, 3 stopped and resumable (paused, or waiting for a member), 2 a usage 
 1 any other stop. ``slimx-agent guide`` posts guidance that a running or paused run takes at its
 next action boundary.
 
-Commands are off unless ``--unisolated-host-commands`` is given, and then they run on this
-machine as this user with no isolation.
+SlimX-Agent never runs a command. Commands are off unless ``--runner MODULE_OR_PATH:CALLABLE``
+names the host's runner: a callable that takes the workspace root and returns a
+:class:`~slimx_agent.capabilities.command.CommandRunner`, which runs them and states what it
+attests. ``examples/local_runner.py`` in the source repository is such a runner for disposable
+environments only: it runs commands on the machine, as the user, with no isolation.
 """
 
 from __future__ import annotations
@@ -16,6 +19,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import importlib
+import importlib.util
 import json
 import os
 import re
@@ -26,7 +31,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from slimx_agent.capabilities.command import UnisolatedLocalRunner, make_process_undumpable
+from slimx_agent.capabilities.command import (
+    CommandRunner,
+    make_process_undumpable,
+    runs_isolated,
+)
 from slimx_agent.mandate import Budgets, Mandate
 from slimx_agent.model import ModelPort
 from slimx_agent.objective import LeaseLost
@@ -45,12 +54,13 @@ EXIT_STOPPED = 1
 EXIT_USAGE = 2
 EXIT_RESUMABLE = 3
 
-COMMANDS_HELP = (
-    "let the run execute commands. They then run ON THIS MACHINE, AS THIS USER, WITH NO "
-    "ISOLATION: a command can read, change or delete anything you can, and reach the network. "
-    "Each command runs in a temporary copy of the workspace and only the changes the mandate "
-    "allows are copied back, but that copy is not a sandbox, and the runner is not a security "
-    "boundary (a command that starts its own session outlives the kill). Off by default."
+RUNNER_HELP = (
+    "the host's command runner, MODULE:CALLABLE or PATH.py:CALLABLE: a callable that takes the "
+    "workspace root and returns a CommandRunner. SlimX-Agent never runs a command itself: the "
+    "runner does, and states whether it attests isolation. Without it no command runs. "
+    "examples/local_runner.py:make_runner (source repository) runs commands ON THIS MACHINE, AS "
+    "THIS USER, WITH NO ISOLATION and is not a security boundary: use it only in a disposable "
+    "environment such as a throwaway container"
 )
 
 type ModelFactory = Callable[[argparse.Namespace], ModelPort]
@@ -94,20 +104,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="paths whose changes are always asked, which stops the run (repeatable; "
         f"{', '.join(DEFAULT_PROTECTED)} is always protected)",
     )
-    run.add_argument("--unisolated-host-commands", action="store_true", help=COMMANDS_HELP)
+    run.add_argument("--runner", metavar="MODULE_OR_PATH:CALLABLE", help=RUNNER_HELP)
     run.add_argument(
         "--allow-command",
         action="append",
         metavar="PREFIX",
         help="a command prefix that runs without asking, with any arguments after it (repeatable; "
-        "'=' before it allows that exact command line only); needs --unisolated-host-commands. "
-        "'*' (any command) is refused here: it needs an attested isolated runner",
+        "'=' before it allows that exact invocation only); needs --runner. '*' (any command) is "
+        "refused unless the runner attests isolation",
     )
     run.add_argument(
         "--check",
         metavar="COMMAND",
-        help="verify a finish by running this one command (no pipes or &&) on the workspace; "
-        "needs --unisolated-host-commands",
+        help="verify a finish by having the runner run this one command (no pipes or &&) on the "
+        "workspace; needs --runner",
     )
     run.add_argument("--max-actions", type=int, help="actions the run may execute (default 60)")
     run.add_argument("--max-decisions", type=int, help="decisions the run may take")
@@ -217,7 +227,7 @@ def _mandate(args: argparse.Namespace, objective: str) -> Mandate:
         objective,
         scope=args.scope or ("**",),
         protected=(*DEFAULT_PROTECTED, *(args.protect or ())),
-        run_commands=bool(args.unisolated_host_commands),
+        run_commands=bool(args.runner),
         allowed_commands=args.allow_command or (),
         check=shlex.split(args.check) if args.check else None,
         budgets=_budgets(args, Budgets(max_decisions=40)),
@@ -250,10 +260,10 @@ def _refuse_mandate_flags(args: argparse.Namespace, stored: dict[str, Any]) -> N
     if args.check and list(shlex.split(args.check)) != list(stored.get("check") or []):
         raise UsageError("--check differs from this run's finish check, which is set at its start")
     grants = (stored.get("mandate") or {}).get("grants") or []
-    if args.unisolated_host_commands and COMMAND_GRANT not in grants:
+    if args.runner and COMMAND_GRANT not in grants:
         raise UsageError(
             "this run was started without commands, so its mandate grants none; "
-            "--unisolated-host-commands cannot add them to it (start a new run)"
+            "--runner cannot add them to it (start a new run)"
         )
 
 
@@ -332,26 +342,57 @@ def printable(text: str) -> str:
     )
 
 
+def load_runner(spec: str, workspace: str | os.PathLike[str]) -> CommandRunner:
+    """The host's runner named by ``--runner``: ``MODULE:CALLABLE`` (imported by name) or
+    ``PATH.py:CALLABLE`` (loaded from that file). The callable takes the workspace root and
+    returns a :class:`~slimx_agent.capabilities.command.CommandRunner`. Loading it runs the
+    host's code; the package itself runs no command."""
+    target, colon, name = spec.rpartition(":")
+    if not colon or not target or not name:
+        raise UsageError("--runner takes MODULE_OR_PATH:CALLABLE")
+    try:
+        if target.endswith(".py") or os.sep in target or "/" in target:
+            path = Path(target).resolve()
+            if not path.is_file():
+                raise UsageError(f"--runner: no file {target}")
+            key = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
+            module_spec = importlib.util.spec_from_file_location(f"slimx_agent_runner_{key}", path)
+            if module_spec is None or module_spec.loader is None:
+                raise UsageError(f"--runner: cannot load {target}")
+            module = importlib.util.module_from_spec(module_spec)
+            sys.modules[module_spec.name] = module
+            module_spec.loader.exec_module(module)
+        else:
+            module = importlib.import_module(target)
+        factory = getattr(module, name, None)
+        if not callable(factory):
+            raise UsageError(f"--runner: {target} has no callable {name!r}")
+        runner = factory(Path(workspace).resolve())
+    except UsageError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a runner that cannot be set up is a setup error
+        raise UsageError(f"--runner: cannot set up {spec}: {exc}") from None
+    if not callable(getattr(runner, "run", None)):
+        raise UsageError(f"--runner: {spec} did not return a command runner (no run method)")
+    return runner  # type: ignore[no-any-return]
+
+
 def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err: TextIO) -> int:
-    commands = bool(args.unisolated_host_commands)
+    commands = bool(args.runner)
     if (args.allow_command or args.check) and not commands:
         raise UsageError(
-            "--allow-command and --check run commands: they need --unisolated-host-commands"
+            "--allow-command and --check need a runner: SlimX-Agent never runs a command "
+            "itself; name the host's runner with --runner"
         )
     if commands and not args.resume and not (args.allow_command or args.check):
-        raise UsageError(
-            "--unisolated-host-commands needs at least one --allow-command or a --check"
-        )
+        raise UsageError("--runner needs at least one --allow-command or a --check")
     state_dir = Path(args.state_dir) if args.state_dir else default_state_dir(args.workspace)
     stored: dict[str, Any] | None = None
     mandate: Mandate | None = None
     if args.resume:
         stored = load_config(state_dir)
         if stored.get("check") and not commands:
-            raise UsageError(
-                "this run verifies its finish with a command: resume it with "
-                "--unisolated-host-commands"
-            )
+            raise UsageError("this run verifies its finish with a command: resume it with --runner")
         _refuse_mandate_flags(args, stored)
         objective = _objective(args, stored)
     else:
@@ -360,17 +401,22 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
     model = model_factory(args)
     runner = None
     if commands:
-        # Before any command can run: a command must not read this process's environment
-        # (the provider key) through /proc/$PPID/environ.
+        # Before a host runner can start anything: a command must not read this process's
+        # environment (the provider key) through /proc/$PPID/environ.
         make_process_undumpable()
-        runner = UnisolatedLocalRunner(unisolated_host_commands=True)
+        runner = load_runner(args.runner, args.workspace)
 
     def announce(summary: str) -> None:
         # The mandate as the run applies it, one line per action it can propose (the same text
         # the decider is given).
         err.write("Mandate:\n" + printable(summary) + "\n")
-        if commands:
-            err.write("Commands run on this machine, as this user, with no isolation.\n")
+        if runner is not None:
+            attests = (
+                "it attests isolation"
+                if runs_isolated(runner)
+                else "it attests NO isolation: a command can reach whatever that runner can"
+            )
+            err.write(f"Commands run through the host runner {args.runner}; {attests}.\n")
 
     try:
         outcome = run_objective(

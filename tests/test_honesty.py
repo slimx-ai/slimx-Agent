@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import runner_double
 from test_reference import MODES, OBJECTIVE, ScriptedModel, _system, finish, say
 
 from slimx_agent import contracts
@@ -18,7 +19,6 @@ from slimx_agent.capabilities import workspace as workspace_pack
 from slimx_agent.capabilities.command import (
     RUN_COMMAND,
     UNISOLATED_RUN_COMMAND,
-    UnisolatedLocalRunner,
 )
 from slimx_agent.mandate import (
     ASK,
@@ -161,7 +161,7 @@ def test_a_command_on_an_unisolated_runner_is_never_replayed(greet, tmp_path):
 def test_any_command_needs_an_isolated_runner(greet, tmp_path):
     mandate = reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("*",))
     model = ScriptedModel([], MODES["actions"])
-    runner = UnisolatedLocalRunner(unisolated_host_commands=True)
+    runner = runner_double.ScriptedRunner()
     with pytest.raises(ValueError, match="only in an attested isolated runner"):
         run_objective(OBJECTIVE, workspace=greet, model=model, mandate=mandate, runner=runner)
     out, err = io.StringIO(), io.StringIO()
@@ -174,7 +174,8 @@ def test_any_command_needs_an_isolated_runner(greet, tmp_path):
             OBJECTIVE,
             "--state-dir",
             str(tmp_path / "s"),
-            "--unisolated-host-commands",
+            "--runner",
+            runner_double.SPEC,
             "--allow-command",
             "*",
         ],
@@ -188,7 +189,7 @@ def test_any_command_needs_an_isolated_runner(greet, tmp_path):
 def test_the_model_is_told_commands_run_without_isolation(greet):
     model = ScriptedModel([finish("actions")], MODES["actions"])
     mandate = reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("make",))
-    runner = UnisolatedLocalRunner(unisolated_host_commands=True)
+    runner = runner_double.ScriptedRunner()
     run_objective(OBJECTIVE, workspace=greet, model=model, mandate=mandate, runner=runner)
     system = _system(model.requests[0])
     assert "run_command (Run command (no isolation))" in system

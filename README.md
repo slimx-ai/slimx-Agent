@@ -70,14 +70,27 @@ ceiling to match the other.
 ## Run an objective without a host application
 
 The reference host drives an objective on one directory with the native strategy, the
-workspace and notes packs, and (only when you say so) commands:
+workspace and notes packs, and (only when you supply a runner) commands:
 
 ```bash
 pip install -e '.[slimx]'            # the model adapter; slimx reads the provider's own key
 export OPENAI_API_KEY=...            # or the variable your provider uses
 slimx-agent run --workspace ./demo --provider openai --model <model> \
+    --objective "Fix the greeting in greet.py."
+```
+
+**SlimX-Agent decides, governs and records commands; a host runs them.** The package executes
+no command (a test scans its source for anything that could start a process). Standalone use
+with commands needs a runner you supply: `--runner MODULE_OR_PATH:CALLABLE` names a callable
+that takes the workspace root and returns a `CommandRunner`. The repository's
+`examples/local_runner.py` is such a runner for **disposable environments only** (a throwaway
+container): it runs commands on that machine, as that user, with no isolation, and it is not
+part of the installed package. Inside such a container:
+
+```bash
+slimx-agent run --workspace ./demo --provider openai --model <model> \
     --objective "Make the unit tests pass without changing them." \
-    --unisolated-host-commands --check "python -m unittest -q"
+    --runner examples/local_runner.py:make_runner --check "python -m unittest -q"
 ```
 
 - **The mandate.** It prints the mandate it works under, generated from the mandate itself.
@@ -90,29 +103,27 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   `--max-model-calls`, `--max-tokens`). A write outside the scope or to a protected path is
   asked of a member: the run stops (`awaiting_approval`) with the action parked and nothing
   written.
-- **Commands are off by default.** `--unisolated-host-commands` turns them on, and then they run
-  **on this machine, as this user, with no isolation**: a command can read, change or delete
-  anything you can and reach the network. **The runner is not a security boundary.** Each
-  command runs in a temporary copy of the workspace with a minimal environment (never yours;
-  credential and loader variables are refused), a wall-clock limit that kills its process
-  group, and output read as it streams (the process group is killed past a hard cap); only the
-  changes the mandate allows are copied back, and only with `apply: true`. The command line
-  makes itself non-dumpable first, so a command cannot read its environment (your provider key)
-  through `/proc`. Commands also need `--allow-command PREFIX` (`=` before it allows that exact
-  invocation only: those words, no added environment, from the workspace root; `'*'`, any
-  command, is refused: it needs an attested isolated runner) or
-  a `--check`. Ctrl-C while a command runs ends the command's process group, settles its step
-  as failed and stops the run (exit 3, resumable).
-- **The finish check.** With `--check`, a finish is verified by running exactly that one
-  command on the workspace as it is: the host queues its own `finish_check` action, the first
-  finish on a new workspace state is deferred until it has run, and the run completes only when
-  it passed. The agent may run the same check itself first: the mandate allows exactly that
-  invocation (nothing appended, no added environment, from the workspace root). The check runs
-  through the same unisolated runner as every
-  command, so `--check` needs `--unisolated-host-commands`, and it executes the workspace's
-  tests, which the agent may have written: protect them when that matters. Without `--check` a
-  finish is accepted on the model's word, and the outcome says so; the model's own summary is
-  always labelled as its claim, apart from what the run's records show.
+- **Commands are off by default.** Without `--runner` no command runs, `--allow-command` and
+  `--check` are refused, and `run_command` is not offered. With a runner, the mandate governs
+  every command: it needs `--allow-command PREFIX` (`=` before it allows that exact invocation
+  only: those words, no added environment, from the workspace root) or a `--check`; the files a
+  command changes are kept only with `apply: true` and only where the mandate's file rule allows
+  (the runner asks it); `'*'` (any command) is refused unless the runner attests isolation. The
+  runner states what it attests: one that attests no isolation (the example) is labelled "(no
+  isolation)" in the mandate summary and the action menu, and its commands are never replayed.
+  The command line makes itself non-dumpable before it loads a runner, so a command the runner
+  starts cannot read the CLI's environment (your provider key) through `/proc`. Ctrl-C ends the
+  run resumably (exit 3); the example runner also ends a running command's process group and
+  settles its step as failed.
+- **The finish check.** With `--check`, a finish is verified by having the runner run exactly
+  that one command on the workspace as it is: the host queues its own `finish_check` action,
+  the first finish on a new workspace state is deferred until it has run, and the run completes
+  only when it passed. The agent may run the same check itself first: the mandate allows exactly
+  that invocation (nothing appended, no added environment, from the workspace root). The check
+  executes the workspace's tests, which the agent may have written: protect them when that
+  matters. Without `--check` a finish is accepted on the model's word, and the outcome says so;
+  the model's own summary is always labelled as its claim, apart from what the run's records
+  show.
 - **Stops are resumable.** The run is kept in a state directory (default under
   `$XDG_STATE_HOME/slimx-agent/`). It exits 0 when completed, 3 when paused or waiting for a
   member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` continues
@@ -158,12 +169,21 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   (`agent.mandate.revised`, with the old and new digests), so the journal alone explains the
   run. An allowed command prefix also matches an argv whose arguments needed quoting
   (`python -m inventory.report --currency 'kr '`); a command line with real shell syntax still
-  needs `'*'`, which this runner refuses.
+  needs `'*'`, which only a runner that attests isolation can be given.
 - **The working set.** Files the agent read stay in its context unless the run knows they may
   have changed. They are dropped when a command's changes are not fully listed, after any
   command on a runner without isolation, and at the start of every drive (files may change
   between drives). A change made outside the run while a drive is going on is not seen, so the
   working set can then be stale until the file is read again.
+- **Requests that fit the model.** Every request the native strategy sends is assembled
+  against one budget (the model's context less its output reserve), counting its system and
+  user text and, with native action calls, its tool schemas. The rules, the reply format, the
+  objective and mandate summary down to fixed floors, the notes and one action are mandatory;
+  when they alone do not fit, no request is made and the run pauses (`budget_exhausted`,
+  `context`). The rest is granted in priority order (guidance, new observations, the working
+  set, more actions, the index of the others, notes, the log, then the rest of the objective
+  and summary). An action the model describes, or names in a call it gets wrong, is declared as
+  a tool on the following requests, so a provider that accepts only declared tools can call it.
 - **Stall detection.** A read repeated after something really changed counts as progress; an
   action repeated with the same outcome never does. Only a write, an edit or a command with an
   outcome the run has not seen before (or a pause, an ask, a new drive) opens a new "epoch" in
@@ -184,20 +204,21 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   the environment of whatever launched the CLI (`sh -c`, `uv run`, `env KEY=...`), and
   `/proc/<parent>/cmdline` shows the state directory: being non-dumpable covers the CLI process
   only. The state directory is protected only by file permissions: a process running as you
-  (with `--unisolated-host-commands`, any command the run executes) can rewrite `run.json`
-  and the journal together, and so forge its way to a wider mandate; the recorded digest only
-  makes an edit of `run.json` alone evident. Only an isolation backend that keeps commands away
-  from the state directory closes that. An allowed command prefix admits any options and
-  settings after it (`python -m pytest -p ...` loads a plugin; an added environment variable
-  such as `PYTEST_ADDOPTS`, another working directory); use `=` for an exact invocation, which
-  admits only those words with no added environment from the workspace root; it still leaves
-  the wall time and `apply` to the model (what an applied command changes is judged by the
-  file scope), and the command itself reads whatever it reads (configuration files in the
-  workspace included). `resolve --happened` records the member's word, not a verification.
-  Mount points inside the workspace are crossed by listing, search and the command copy. A
+  (with a runner that attests no isolation, any command the run executes) can rewrite
+  `run.json` and the journal together, and so forge its way to a wider mandate; the recorded
+  digest only makes an edit of `run.json` alone evident. Only a runner whose isolation keeps
+  commands away from the state directory closes that. An allowed command prefix admits any
+  options and settings after it (`python -m pytest -p ...` loads a plugin; an added environment
+  variable such as `PYTEST_ADDOPTS`, another working directory); use `=` for an exact
+  invocation, which admits only those words with no added environment from the workspace root;
+  it still leaves the wall time and `apply` to the model (what an applied command changes is
+  judged by the file scope), and the command itself reads whatever it reads (configuration
+  files in the workspace included). `resolve --happened` records the member's word, not a
+  verification. Mount points inside the workspace are crossed by listing and search. A
   directory above the one being walked that is renamed during a walk carries the operation
-  along with it. A command that starts its own session (`setsid`) outlives the kill. A command
-  reads any file you can.
+  along with it. What the runner does is the runner's: the example runner's commands can
+  start their own session (`setsid`) and outlive its kill, read any file you can, and cross
+  mount points in its copy.
 - **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
   arguments, so a `write_file` step holds the content it writes) and the engine's events; the
   strategy's checkpoint keeps its notes and a one-line log per action; `observations/` keeps

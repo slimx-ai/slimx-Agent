@@ -6,9 +6,8 @@ importing this package costs nothing:
 
 - :mod:`slimx_agent.capabilities.workspace`: list, read, search, write and edit files inside one
   workspace directory, every path confined to it.
-- :mod:`slimx_agent.capabilities.command`: ``run_command`` through a :class:`CommandRunner` port,
-  and :class:`UnisolatedLocalRunner`, which runs commands on this machine without isolation and
-  only when told so explicitly.
+- :mod:`slimx_agent.capabilities.command`: ``run_command`` through a :class:`CommandRunner` port
+  that the host supplies. The package itself never runs a command.
 - :mod:`slimx_agent.capabilities.notes`: ``record_note``, findings kept inside the run.
 
 Packs use the standard library and the kernel only.

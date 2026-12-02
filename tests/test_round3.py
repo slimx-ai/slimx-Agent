@@ -15,13 +15,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import runner_double
+from runner_double import ScriptedRunner, unittest_check
 from test_capabilities import _call
 from test_objective_engine import ALL_GRANTS, Host, Run, Store, _registry
-from test_reference import CHECK, MODES, OBJECTIVE, ScriptedModel, _runner, _user, finish, say
+from test_reference import CHECK, MODES, OBJECTIVE, ScriptedModel, _user, finish, say
 
 from slimx_agent import contracts, engine
 from slimx_agent.capabilities import workspace as workspace_module
-from slimx_agent.capabilities.command import UnisolatedLocalRunner
 from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.mandate import Budgets
 from slimx_agent.model import ModelRefused, ModelReply, ModelUsage
@@ -83,7 +84,7 @@ def test_a_finish_check_works_beside_an_undecodable_name(ws, tmp_path):
         workspace=ws,
         model=ScriptedModel([finish("actions")], MODES["actions"]),
         mandate=reference_mandate(OBJECTIVE, run_commands=True, check=CHECK),
-        runner=_runner(),
+        runner=ScriptedRunner({"python -m unittest -q": unittest_check}),
         check=CHECK,
     )
     assert (outcome.status, outcome.verified) == ("completed", True)
@@ -134,10 +135,8 @@ def test_host_text_with_a_lone_surrogate_never_breaks_the_engine(tmp_path, journ
 # --------------------------------------------------------------------------- B2
 
 
-class IsolatedRunner(UnisolatedLocalRunner):
-    """A runner that declares isolation (what an attested runner reports)."""
-
-    isolated = True
+# ``python many.py`` changes sixty files: more than an observation lists.
+MANY = {"python many.py": {"files": {f"f{n:02}.txt": "two" for n in range(60)}}}
 
 
 def _read(path: str) -> tuple[str, dict[str, Any]]:
@@ -176,7 +175,7 @@ def test_a_change_list_that_was_cut_drops_the_whole_working_set(ws, tmp_path):
         workspace=ws,
         model=model,
         mandate=reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("python",)),
-        runner=IsolatedRunner(unisolated_host_commands=True),
+        runner=ScriptedRunner(MANY, isolated=True),
     )
     assert outcome.status == "completed" and (ws / "f59.txt").read_text() == "two"
     assert "one" not in seen["files"]  # f59 was changed but not listed: nothing stale shown
@@ -202,7 +201,7 @@ def test_any_command_on_a_runner_without_isolation_drops_the_working_set(ws):
         workspace=ws,
         model=model,
         mandate=reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("python",)),
-        runner=UnisolatedLocalRunner(unisolated_host_commands=True),
+        runner=ScriptedRunner(),
     )
     assert "version one" not in seen["files"]
 
@@ -249,7 +248,7 @@ def test_re_reads_after_a_command_are_progress_not_a_stall(ws):
         workspace=ws,
         model=model,
         mandate=reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("python",)),
-        runner=UnisolatedLocalRunner(unisolated_host_commands=True),
+        runner=ScriptedRunner(),
     )
     assert outcome.status == "completed", outcome.reason_code
 
@@ -515,43 +514,16 @@ def test_a_read_left_running_is_repeated_on_resume_instead_of_asking(ws, tmp_pat
     assert JsonlRunStore(state / "journal.jsonl").get_step(read.id).status == "completed"
 
 
-def test_sigint_ends_the_command_s_process_group_and_settles_the_step(tmp_path, monkeypatch):
-    from slimx_agent.capabilities import command
-
-    pid_file = tmp_path / "pid"
-    real = command.selectors.DefaultSelector
-
-    class Interrupted(real):  # type: ignore[misc, valid-type]
-        def select(self, timeout: float | None = None) -> Any:
-            for _ in range(500):  # until the command has started
-                if pid_file.exists() and pid_file.read_text():
-                    break
-                time.sleep(0.01)
-            raise KeyboardInterrupt
-
-    monkeypatch.setattr(command.selectors, "DefaultSelector", Interrupted)
-    root = tmp_path / "w"
-    root.mkdir()
-    runner = UnisolatedLocalRunner(unisolated_host_commands=True)
-    script = (
-        f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
-    )
-    request = command.CommandRequest(argv=("python", "-c", script), shown="python -c ...")
-    with pytest.raises(command.CommandInterrupted, match="process group was ended"):
-        runner.run(Workspace(root), request, writes_allowed=lambda paths: None)
-    assert runner.interrupted
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid_file.read_text()), 0)
-
-
 def test_an_interrupted_command_settles_failed_and_the_drive_stops(ws, tmp_path):
-    from slimx_agent.capabilities.command import CommandInterrupted
     from slimx_agent.objective import LeaseLost
+    from slimx_agent.tools import StepExecutionError
 
-    class Interrupting(UnisolatedLocalRunner):
+    class Interrupting(ScriptedRunner):
+        # What a host runner does when the person interrupts its command: it ends the
+        # command, says so, and settles the step as failed.
         def run(self, workspace: Any, request: Any, *, writes_allowed: Any) -> Any:
             self.interrupted = True
-            raise CommandInterrupted("interrupted (SIGINT): the command's process group ...")
+            raise StepExecutionError("interrupted (SIGINT): the command was ended")
 
     state = tmp_path / "state"
     model = ScriptedModel([say("actions", ("run_command", {"argv": ["make"]}))], MODES["actions"])
@@ -561,7 +533,7 @@ def test_an_interrupted_command_settles_failed_and_the_drive_stops(ws, tmp_path)
             workspace=ws,
             model=model,
             mandate=reference_mandate(OBJECTIVE, run_commands=True, allowed_commands=("make",)),
-            runner=Interrupting(unisolated_host_commands=True),
+            runner=Interrupting(),
             state_dir=state,
         )
     store = JsonlRunStore(state / "journal.jsonl")
@@ -580,7 +552,8 @@ def _started_with_commands(ws: Path, state: Path) -> list[str]:
             *base,
             "--objective",
             OBJECTIVE,
-            "--unisolated-host-commands",
+            "--runner",
+            runner_double.SPEC,
             "--allow-command",
             "python -V",
         ],
@@ -610,13 +583,13 @@ def test_a_resume_never_narrows_or_widens_the_mandate(ws, tmp_path, flags):
     assert member.revise(state, allow_commands=["python -m inventory.report"])
     before = (state / "run.json").read_text()
     events = len(JsonlRunStore(state / "journal.jsonl").events(member_run(state)))
-    code, _, err = _cli([*base, "--resume", "--unisolated-host-commands", *flags], [])
+    code, _, err = _cli([*base, "--resume", "--runner", runner_double.SPEC, *flags], [])
     assert code == cli.EXIT_USAGE
     assert "slimx-agent revise" in err or "set at its start" in err
     assert (state / "run.json").read_text() == before
     assert len(JsonlRunStore(state / "journal.jsonl").events(member_run(state))) == events
     # A plain resume keeps the revised mandate exactly: nothing dropped, nothing recorded.
-    code, _, err = _cli([*base, "--resume", "--unisolated-host-commands"], [ModelRefused("p")])
+    code, _, err = _cli([*base, "--resume", "--runner", runner_double.SPEC], [ModelRefused("p")])
     assert code == cli.EXIT_RESUMABLE, err
     allowed = json.loads((state / "run.json").read_text())["mandate"]["scope"]
     assert allowed["allowed_commands"] == ["python -V", "python -m inventory.report"]
@@ -632,7 +605,7 @@ def test_a_resume_cannot_grant_commands_to_a_run_started_without_them(ws, tmp_pa
     base = ["run", "--workspace", str(ws), "--state-dir", str(state)]
     code, _, _ = _cli([*base, "--objective", OBJECTIVE], [ModelRefused("pause")])
     assert code == cli.EXIT_RESUMABLE
-    code, _, err = _cli([*base, "--resume", "--unisolated-host-commands"], [])
+    code, _, err = _cli([*base, "--resume", "--runner", runner_double.SPEC], [])
     assert code == cli.EXIT_USAGE and "started without commands" in err
 
 
@@ -737,7 +710,7 @@ def test_a_member_allows_a_parked_command_always_in_one_move(ws, tmp_path):
     base = ["run", "--workspace", str(ws), "--state-dir", str(state)]
     line = ["python", "-c", "print(42)"]
     code, out, _ = _cli(
-        [*base, "--objective", OBJECTIVE, "--unisolated-host-commands", "--allow-command", "git"],
+        [*base, "--objective", OBJECTIVE, "--runner", runner_double.SPEC, "--allow-command", "git"],
         [say("actions", ("run_command", {"argv": line}))],
     )
     assert code == cli.EXIT_RESUMABLE and "awaiting_approval" in out
@@ -754,7 +727,7 @@ def test_a_member_allows_a_parked_command_always_in_one_move(ws, tmp_path):
     # The approved step runs; the same command proposed again runs without parking; a longer
     # one still parks.
     code, out, err = _cli(
-        [*base, "--resume", "--unisolated-host-commands", "--json"],
+        [*base, "--resume", "--runner", runner_double.SPEC, "--json"],
         [
             say("actions", ("run_command", {"argv": line})),
             say("actions", ("run_command", {"argv": [*line, "extra"]})),
@@ -791,8 +764,9 @@ def test_the_help_says_what_the_cli_does_with_any_command(capsys):
     with pytest.raises(SystemExit):
         cli.main(["run", "--help"])
     shown = " ".join(capsys.readouterr().out.split())
-    assert "'*' (any command) is refused here: it needs an attested isolated runner" in shown
+    assert "'*' (any command) is refused unless the runner attests isolation" in shown
     assert "'*' allows any command" not in shown
+    assert "SlimX-Agent never runs a command itself" in shown
 
 
 # --------------------------------------------------------------------------- D7 token budget

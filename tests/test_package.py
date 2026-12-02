@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import importlib
 import inspect
+import re
 import sys
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -260,6 +262,69 @@ def test_module_level_imports_stay_within_their_dependency_tier(module_name, thi
     imported = _module_level_imports(module_name)
     assert imported <= allowed, (module_name, imported - allowed)
     assert third_party <= imported, (module_name, third_party - imported)
+
+
+# Modules that start processes or terminals, and the functions of os that do: none may appear
+# anywhere in the package (AGENTS.md: "This package executes no command"). Nothing is allowed.
+EXECUTING_MODULES = frozenset({"subprocess", "pty", "pexpect", "multiprocessing", "concurrent"})
+EXECUTING_OS = re.compile(r"^(system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*|startfile)$")
+
+
+def _execution_in(path: Path) -> list[str]:
+    """Every place in one source file that could start a process."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module]
+            if node.module == "os":
+                names += [f"os.{alias.name}" for alias in node.names]
+            if node.module == "asyncio":
+                names += [f"asyncio.{alias.name}" for alias in node.names]
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            names = [f"{node.value.id}.{node.attr}"]
+        for name in names:
+            root, _, attribute = name.partition(".")
+            if (
+                root in EXECUTING_MODULES
+                or root == "os"
+                and EXECUTING_OS.match(attribute)
+                or root == "asyncio"
+                and attribute.startswith("create_subprocess")
+            ):
+                found.append(f"{path.name}:{node.lineno}: {name}")
+    return found
+
+
+def test_the_package_executes_no_command():
+    package = Path(slimx_agent.__file__).resolve().parent
+    sources = sorted(package.rglob("*.py"))
+    assert len(sources) > 30
+    found = [place for path in sources for place in _execution_in(path)]
+    assert found == [], found
+
+
+def test_the_execution_scan_sees_what_it_must(tmp_path):
+    sample = Path(__file__).resolve().parents[1] / "examples" / "local_runner.py"
+    assert any("subprocess" in place for place in _execution_in(sample))
+    for number, source in enumerate(
+        (
+            "import pty\n",
+            "from os import execv\n",
+            "import os\nos.system('x')\n",
+            "import os\nos.posix_spawn('x', [], {})\n",
+            "import asyncio\nasyncio.create_subprocess_exec('x')\n",
+            "from concurrent.futures import ProcessPoolExecutor\n",
+        )
+    ):
+        probe = tmp_path / f"probe_{number}.py"
+        probe.write_text(source, encoding="utf-8")
+        assert _execution_in(probe), source
+    clean = tmp_path / "clean.py"
+    clean.write_text("import os\nos.replace('a', 'b')\n", encoding="utf-8")
+    assert _execution_in(clean) == []
 
 
 def test_no_agent_frameworks_anywhere():
