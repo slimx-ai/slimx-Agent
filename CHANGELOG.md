@@ -15,6 +15,16 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 
 ### Fixed
 
+- Native context assembly now tries complete retained material, preserves full objectives and
+  accepted guidance, and deduplicates guidance by ID across retries. An optional host request-fit
+  callback reuses exact serializer/tokenizer accounting; unknown model windows use an explicit
+  administrative input bound rather than synthetic capacity. Reply reservations grow with coherent
+  source material (including multibyte/JSON cost) and yield to required input when necessary.
+  Fixed observation/file excerpts and unused first-turn reserves no longer discard fitting content.
+  Migration: existing ModelPort implementations and checkpoints remain readable; previously lost
+  guidance cannot be recovered. Hosts retain final admission, output ceilings and provider defaults.
+  These corrections remain within the untagged 0.22.0 candidate; no policy or wire migration.
+
 - An objective finish whose queued work already settled no longer needs unused model-decision,
   token or cost allowance merely to obtain the host's verdict. Deterministic settlement can also
   proceed after the drive's time/decision ceiling; any newly queued action retains its own

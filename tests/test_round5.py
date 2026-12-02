@@ -311,9 +311,10 @@ def test_every_request_fits_the_budget_tool_schemas_included(seed):
         # The mandatory parts alone did not fit: no request was made at all.
         assert refused.limit == "context" and model.requests == []
         return
+    budget = decider._budget()
     assert model.requests, "a request was made"
     first, *later = model.requests
-    assert _request_size(first) <= budget - budget // 8, (seed, _request_size(first), budget)
+    assert _request_size(first) <= budget, (seed, _request_size(first), budget)
     for request in later:
         assert _request_size(request) <= budget, (seed, _request_size(request), budget)
     assert first.purpose == ("reflect" if reflection else "decide")
@@ -338,8 +339,8 @@ def test_later_turns_are_trimmed_oldest_first_and_parts_never_overflow():
     assert [m.text[0] for m in fitted] == ["s", "u", "b", "("]  # the older read turn dropped
     assert "dropped to fit" in fitted[-1].text
     assert sum(len(m.text) for m in fitted) <= 400
-    cut = _fit(messages[:2], 150)
-    assert sum(len(m.text) for m in cut) <= 150 and cut[-1].text.endswith("…")
+    with pytest.raises(DeciderBudgetExhausted, match="assembled request"):
+        _fit(messages[:2], 150)
     assert _within(lambda limit: "x" * (limit + 500), 100) is None  # never shrinks enough
 
 

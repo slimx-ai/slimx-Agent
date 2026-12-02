@@ -364,10 +364,10 @@ def test_notes_reads_and_descriptions_are_answered_by_the_strategy():
     assert "(characters 0–10 of" in model.requests[3].messages[-1].text
     assert "no observation with reference 'missing'" in model.requests[4].messages[-1].text
     assert checkpoints.load("r")["notes"] == "plan: fix greeting"
-    # The long output was shown as an excerpt with its reference and a way to read more.
+    # The complete output fits; its reference still supports subsequent targeted reads.
     shown = _user(model.requests[1])
-    assert "characters omitted" in shown and f"ref={long_ref}" in shown
-    assert "use read_observation for more" in shown
+    assert "characters omitted" not in shown and f"ref={long_ref}" in shown
+    assert "AssertionError: expected 'hello'" in shown
 
 
 def test_reads_without_an_observation_store_say_so():

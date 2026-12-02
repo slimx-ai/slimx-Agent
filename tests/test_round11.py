@@ -220,12 +220,11 @@ def test_every_place_that_describes_finishing_says_what_the_summary_is(tmp_path)
         request = model.requests[0]
         system = _system(request)
         assert RESULT_TEXT in system  # the rule
-        assert system.count(RESULT_SHORT) >= 1  # the reply format
         cards = [spec.description for spec in request.actions if spec.name == "finish"]
         if mode == "actions":
             assert cards and RESULT_SHORT in cards[0]  # the finish card, as a declared tool
         else:
-            assert system.count(RESULT_SHORT) == 2  # the format and the finish card
+            assert system.count(RESULT_SHORT) == 1  # the finish card; rule is not duplicated
 
 
 # --------------------------------------------------------------------------- owed observations

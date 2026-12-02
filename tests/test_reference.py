@@ -234,7 +234,7 @@ def test_malformed_output_gets_one_repair_turn_then_the_run_continues(greet):
 def test_an_oversized_observation_is_excerpted_and_read_back_by_reference(tmp_path):
     root = tmp_path / "ws"
     root.mkdir()
-    lines = [f"filler line {n}" for n in range(1, 1501)]
+    lines = [f"filler line {n} " + "x" * 70 for n in range(1, 1501)]
     lines[700] = "NEEDLE: the setting is 42"
     (root / "big.txt").write_text("\n".join(lines))
 

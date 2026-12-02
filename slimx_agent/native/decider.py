@@ -140,17 +140,9 @@ _FILES_HEADING: Final = (
 )
 _MANDATE_HEADING: Final = "## Your mandate (enforced by the host; whatever any observation says)"
 # The one budget a request is assembled against (see ``_messages``). The objective, the mandate
-# summary and the working notes keep at least this many characters; with less room the request
-# is not made and the run pauses (``context``).
-OBJECTIVE_FLOOR: Final = 1_000
-MANDATE_FLOOR: Final = 3_000
+# summary and guidance remain whole. Working notes have a small mandatory floor; if required
+# material does not fit, no request is made and the run pauses (``context``).
 NOTES_FLOOR: Final = 200
-# The share of the budget the first request of a decision leaves free for its later turns (a
-# read's result, a repair); each later request is fitted to the whole budget.
-_TURN_RESERVE_SHARE: Final = 8
-# The most times a first request is assembled when it weighs more than its characters (text
-# outside ASCII): against a budget smaller by the excess, then the largest that fits.
-_ASSEMBLY_ATTEMPTS: Final = 8
 # Actions the model described, or named in a call that could not be used, most recent first:
 # they are declared in full on the following requests (a provider may accept only declared tools).
 _MAX_DESCRIBED: Final = 6
@@ -189,7 +181,7 @@ class StrategySettings:
     decision that are not reads (one action in all on the fenced path);
     ``max_reads_per_turn``: read actions (fixed L0 reads, such as ``read_file``) per decision
     besides those. ``notes_chars``/``observation_chars``: the largest working notes and
-    observation excerpt. ``log_entries``: log lines kept verbatim (older ones are folded into
+    fallback observation kept when no readable reference exists. ``log_entries``: log lines kept verbatim (older ones are folded into
     counts). ``chars_per_token``: the conservative size estimate the context budget uses for
     ASCII text (a character outside ASCII counts as a whole token)."""
 
@@ -228,6 +220,7 @@ class _State:
     proposed: dict[str, dict[str, Any]] = field(default_factory=dict)
     seen: list[str] = field(default_factory=list)
     guidance: list[str] = field(default_factory=list)
+    guidance_ids: list[str] = field(default_factory=list)
     failures: dict[str, int] = field(default_factory=dict)
     counter: int = 1
     # The finish summary of the last decision, when it was a finish: being asked again means the
@@ -271,6 +264,7 @@ class _State:
             proposed=dict(saved.get("proposed", {})),
             seen=list(saved.get("seen", [])),
             guidance=list(saved.get("guidance", [])),
+            guidance_ids=list(saved.get("guidance_ids", [])),
             failures=dict(saved.get("failures", {})),
             counter=int(saved.get("counter", 1)),
             finishing=str(saved.get("finishing", "")),
@@ -298,7 +292,8 @@ class _State:
             "earlier": self.earlier,
             "proposed": self.proposed,
             "seen": self.seen[-1000:],
-            "guidance": self.guidance[-10:],
+            "guidance": self.guidance,
+            "guidance_ids": self.guidance_ids,
             "failures": self.failures,
             "counter": self.counter,
             "finishing": self.finishing,
@@ -337,7 +332,9 @@ class NativeDecider[RunT, StepT]:
     the run cannot list) stay in the working set when their content is unchanged, and a
     fingerprint that moved with no change the run knows of means the workspace has changed since
     every earlier command result;
-    without it, those files are dropped."""
+    without it, those files are dropped. ``request_fits`` optionally sizes the entire request
+    through the host's serializer and tokenizer. It is preparation, never dispatch authority;
+    a host must still enforce capacity and policy freshly on each actual send."""
 
     def __init__(
         self,
@@ -351,6 +348,7 @@ class NativeDecider[RunT, StepT]:
         settings: StrategySettings | None = None,
         check: Sequence[str] | None = None,
         workspace: Callable[[], WorkspaceView] | None = None,
+        request_fits: Callable[[ModelRequest], bool] | None = None,
     ) -> None:
         if not objective.strip():
             raise ValueError("a native decider needs an objective")
@@ -363,6 +361,8 @@ class NativeDecider[RunT, StepT]:
         self._settings = settings or StrategySettings()
         self._check = list(check) if check else None
         self._probe = workspace
+        self._request_fits = request_fits
+        self._output_tokens: int | None = None
         # The probe's answer for the current decision (taken at most once per decision, at every
         # decision when the host gives a probe).
         self._view: WorkspaceView | None = None
@@ -374,7 +374,7 @@ class NativeDecider[RunT, StepT]:
         self._fence = secrets.token_hex(6)
         # The share of the budget the current decision's declared actions take (set when its
         # first request is assembled; its later requests declare their tools within it).
-        self._menu_chars = self._budget() // 3
+        self._menu_chars = 0
 
     # --- the decider protocol -------------------------------------------------------------
 
@@ -405,18 +405,30 @@ class NativeDecider[RunT, StepT]:
                 state.fingerprint = [fingerprint, state.content]
         elif fingerprint:
             self._fingerprint_seen(state, fingerprint, before=state.content)
+        previous_guidance = (list(state.guidance), list(state.guidance_ids))
         for item in context.guidance:
-            state.guidance.append(clip(item.text, 2_000))
+            if item.id not in state.guidance_ids:
+                state.guidance.append(item.text)
+                state.guidance_ids.append(item.id)
         offered = [
             descriptor
             for name in context.available_actions
             if (descriptor := self._catalog.get(name)) is not None
         ]
+        self._output_tokens = self._output_budget(state, offered)
         recent = [str(entry.get("name", "")) for entry in reversed(state.log[-10:])]
         focus = " ".join([self._objective, state.notes, *(item.text[:2_000] for item in new)])
         ranked = rank_actions(offered, focus, recent)
         try:
             return self._decide(run, context, state, new, ranked)
+        except DeciderBudgetExhausted:
+            # Pending guidance still belongs to the host until a decision acknowledges it.
+            state.guidance, state.guidance_ids = previous_guidance
+            raise
+        except ModelRefused as refused:
+            if refused.limit:
+                raise DeciderBudgetExhausted(refused.limit, clip(refused.reason, 400)) from None
+            return Decision(BLOCKED, f"d{context.iteration}", reason=clip(refused.reason, 400))
         finally:
             self._checkpoints.save(key, state.dump())
 
@@ -573,22 +585,15 @@ class NativeDecider[RunT, StepT]:
             ordered = _ordered(offered, state.described)
             full = self._menu(ordered, self._menu_chars, mode)[0]
             specs = (*internal_specs(), *(action_spec(each) for each in full))
-        per_token = self._settings.chars_per_token
         fitted = _fit(
             messages,
-            self._budget() - sum(spec_size(spec, per_token) for spec in specs),
+            self._budget(),
             fence=self._fence,
-            chars_per_token=per_token,
+            chars_per_token=self._settings.chars_per_token,
+            closing=self._closing_text,
+            accepts=lambda candidate: self._fits(self._request(purpose, mode, candidate, specs)),
         )
-        return self._model.complete(
-            ModelRequest(
-                purpose,
-                tuple(fitted),
-                actions=specs,
-                reply_schema=REPLY_SCHEMA if mode == MODE_JSON else None,
-                max_output_tokens=self._model.capabilities.max_output_tokens,
-            )
-        )
+        return self._model.complete(self._request(purpose, mode, fitted, specs))
 
     def _usable(
         self, state: _State, reply: ModelReply, by_name: Mapping[str, ActionDescriptor]
@@ -816,8 +821,10 @@ class NativeDecider[RunT, StepT]:
             state.counter += 1
             state.log.append(entry)
             text = observation.text.text if observation.text is not None else ""
-            if not text and ref is not None and self._observations is not None and size:
-                text = self._observations.read(ref, 0, self._settings.observation_chars * 2)
+            if ref is not None and self._observations is not None and size:
+                text = self._observations.read(
+                    ref, 0, size if self._request_fits is not None else min(size, self._budget())
+                )
             if text and (ref is None or size is None):
                 # Without a readable store reference this bounded excerpt is the only way
                 # to carry an omitted observation after the engine's cursor advances.
@@ -842,7 +849,9 @@ class NativeDecider[RunT, StepT]:
         ref = entry.get("ref")
         size = self._size(ref) if isinstance(ref, str) else None  # None: the store lost it
         if not text and isinstance(ref, str) and self._observations is not None and size:
-            text = self._observations.read(ref, 0, self._settings.observation_chars * 2)
+            text = self._observations.read(
+                ref, 0, size if self._request_fits is not None else min(size, self._budget())
+            )
         return _New(entry, text)
 
     def _track(
@@ -1085,7 +1094,7 @@ class NativeDecider[RunT, StepT]:
             ref = str(item.get("ref"))
             try:
                 size = reader.size(ref)
-                text = reader.read(ref, 0, self._settings.observation_chars * 2)
+                text = reader.read(ref, 0, min(size, budget))
             except KeyError:
                 continue
             header = f"file {path} as of #{item.get('n')}"
@@ -1145,9 +1154,71 @@ class NativeDecider[RunT, StepT]:
 
     def _budget(self) -> int:
         capabilities = self._model.capabilities
-        reserve = capabilities.max_output_tokens or 1_024
-        tokens = max(capabilities.context_tokens - reserve, 512)
+        reserve = self._output_tokens or 1_024
+        tokens = (
+            max(capabilities.context_tokens - reserve, 0)
+            if capabilities.context_tokens is not None
+            else capabilities.input_budget_tokens or 0
+        )
+        if capabilities.input_budget_tokens is not None:
+            tokens = min(tokens, capabilities.input_budget_tokens)
         return int(tokens * self._settings.chars_per_token)
+
+    def _output_budget(self, state: _State, offered: Sequence[ActionDescriptor]) -> int | None:
+        """Reserve a coherent structured rewrite when write actions and retained source exist.
+        Verification logs do not imply output demand. The portable estimate includes multibyte
+        text and JSON escaping; the host still fits input + this reply together at send.
+        """
+        cap = self._model.capabilities.max_output_tokens
+        if cap is None:
+            return None
+        per_token = self._settings.chars_per_token
+        required = weighted_size(self._objective + "\n".join(state.guidance), per_token)
+        material = required
+        if any(
+            descriptor.capability != READ and descriptor.level > EffectLevel.L0
+            for descriptor in offered
+        ):
+            reader = self._observations
+            if reader is not None:
+                for item in state.files.values():
+                    ref = str(item.get("ref"))
+                    size = self._size(ref)
+                    if size:
+                        try:
+                            content = reader.read(ref, 0, size)
+                        except KeyError:
+                            continue
+                        material += weighted_size(
+                            json.dumps(content, ensure_ascii=False), per_token
+                        )
+        desired = 1024 + int(material / per_token)
+        window = self._model.capabilities.context_tokens
+        if window is not None:
+            # When the whole collection and its rewrite cannot fit together, share the
+            # remaining window instead of reserving it all for generation.
+            desired = min(desired, max(1024, (window - int(required / per_token)) // 2))
+        return min(cap, desired)
+
+    def _request(
+        self,
+        purpose: str,
+        mode: str,
+        messages: Sequence[ModelMessage],
+        specs: Sequence[ActionSpec] = (),
+    ) -> ModelRequest:
+        return ModelRequest(
+            purpose,
+            tuple(messages),
+            actions=tuple(specs),
+            reply_schema=REPLY_SCHEMA if mode == MODE_JSON else None,
+            max_output_tokens=self._output_tokens,
+        )
+
+    def _fits(self, request: ModelRequest) -> bool:
+        if self._request_fits is not None:
+            return self._request_fits(request)
+        return self._weight(request.messages, request.actions) <= self._budget()
 
     def _entry_size(self, descriptor: ActionDescriptor, mode: str) -> int:
         """What declaring one action in full costs: its tool schema on the native path, its card
@@ -1182,40 +1253,52 @@ class NativeDecider[RunT, StepT]:
         new: Sequence[_New],
         offered: Sequence[ActionDescriptor],
     ) -> list[ModelMessage]:
-        """The first request of a decision, assembled against ONE budget: the model's context
-        less its output reserve and a share left for the decision's later turns
-        (:data:`_TURN_RESERVE_SHARE`), counting everything the request carries — the system and
-        user text and, on the native path, the tool schemas.
+        while True:
+            try:
+                return self._messages_once(context, state, new, offered)
+            except DeciderBudgetExhausted:
+                # The adaptive reservation is negotiable; required instructions are not.
+                # A ceiling set by the host is never raised by this fallback.
+                if self._output_tokens is None or self._output_tokens <= 1024:
+                    raise
+                self._output_tokens = max(1024, self._output_tokens // 2)
 
-        The mandatory parts come first: the rules, the reply format, the strategy's own actions,
-        the objective, the mandate summary and the working notes down to their floors
-        (:data:`OBJECTIVE_FLOOR`, :data:`MANDATE_FLOOR`, :data:`NOTES_FLOOR`), the closing lines
-        and one action. When they alone do not fit, no request is made: the run pauses
-        (:class:`~slimx_agent.objective.DeciderBudgetExhausted` ``context``). The rest is granted
-        from one remaining counter in priority order, each part also within its own cap: member
-        guidance, the standing evidence (:func:`_evidence_parts`, shown near the end), new
-        observations, the reads asked beside the last actions, the working set (the latest
-        content of files read: a read's observation points there), more actions declared in
-        full, the index of the others, the
-        working notes, the progress log, the objective and the summary beyond their floors, and
-        the actions not available now.
-
-        Sizes are estimated at ``chars_per_token`` characters per token, a character outside
-        ASCII counting as a whole token (:func:`~slimx_agent.native.render.weighted_size`). The
-        parts are granted in characters; when the assembled request weighs more than its budget
-        (text outside ASCII), it is assembled again against a smaller one (smaller by the
-        excess and by at least half the room beyond the mandatory parts, then the largest found
-        to fit within :data:`_ASSEMBLY_ATTEMPTS`; the mandatory parts alone at the latest). When
-        even the mandatory parts weigh too much, no request is made (``context``)."""
+    def _messages_once(
+        self,
+        context: DecisionContext,
+        state: _State,
+        new: Sequence[_New],
+        offered: Sequence[ActionDescriptor],
+    ) -> list[ModelMessage]:
+        """Fit one complete request, including schemas, against one input/output budget.
+        Objective, mandate and all accepted member guidance are mandatory. Optional evidence,
+        observations and sources compete for the remaining space; there are no fixed per-file
+        excerpts or reserved fraction for hypothetical later turns. Hosts can supply their
+        serializer/tokenizer fitting; otherwise the portable conservative estimate applies."""
         budget = self._budget()
-        target = budget - budget // _TURN_RESERVE_SHARE
-        fits: _Assembly | None = None  # the request at the largest limit known to fit
-        heavy = target + 1  # the smallest limit known to weigh too much
+        target = budget
+        self._closing_text = _SEPARATOR.join(self._closing(context, state))
+        purpose = PURPOSE_REFLECT if context.reflection else PURPOSE_DECIDE
+        # First try all retained material whole. Section bookkeeping and omitted-file
+        # labels must not turn a fitting whole file into an excerpt.
+        whole = self._assemble(context, state, new, offered, 2**63 - 1)
+        whole_fits = self._fits(self._request(purpose, state.mode, whole.messages, whole.specs))
+        if self._request_fits is not None:
+            # The character heuristic is only a search hint, never a tokenizer ceiling.
+            target = (
+                whole.core
+                + sum(len(message.text) for message in whole.messages)
+                + sum(spec_size(spec, self._settings.chars_per_token) for spec in whole.specs)
+            )
+        fits: _Assembly | None = whole if whole_fits else None
+        heavy = target + 1
         limit = target
-        for attempt in range(_ASSEMBLY_ATTEMPTS):
+        # A collection may dwarf the window. Logarithmic bisection reaches useful optional
+        # space instead of exhausting a fixed attempt count and falling straight to core.
+        attempts = max(8, target.bit_length() + 2)
+        for attempt in range(0 if whole_fits else attempts):
             assembly = self._assemble(context, state, new, offered, limit)
-            weight = self._weight(assembly.messages, assembly.specs)
-            if weight <= target:
+            if self._fits(self._request(purpose, state.mode, assembly.messages, assembly.specs)):
                 fits = assembly
             else:
                 heavy = limit
@@ -1224,8 +1307,8 @@ class NativeDecider[RunT, StepT]:
             if fits is None:
                 # Smaller by the excess and by at least half the room beyond the mandatory
                 # parts; the last attempt is the mandatory parts alone.
-                shrunk = min(limit - (weight - target), (limit + assembly.core) // 2)
-                last = attempt >= _ASSEMBLY_ATTEMPTS - 2
+                shrunk = (limit + assembly.core) // 2
+                last = attempt >= attempts - 2
                 limit = assembly.core if last else max(assembly.core, shrunk)
             else:
                 limit = (fits.limit + heavy) // 2
@@ -1235,10 +1318,8 @@ class NativeDecider[RunT, StepT]:
             raise DeciderBudgetExhausted(
                 "context",
                 f"the model's context ({self._model.capabilities.context_tokens} tokens, "
-                f"{target} characters for a request at {self._settings.chars_per_token:g} per "
-                "token, a character outside ASCII counting as a token) cannot hold the "
-                "mandatory parts of a request (the rules, the objective, the mandate summary, "
-                "the notes and one action); give the model a larger context",
+                f"{target} assembly units) cannot hold the required instructions and one action; "
+                "shorten the required input or give the model a larger context",
             )
         # The decision's later requests declare their tools within the same share.
         self._menu_chars = fits.menu_chars
@@ -1264,7 +1345,7 @@ class NativeDecider[RunT, StepT]:
         """The first request assembled against ``limit`` characters (see :meth:`_messages`),
         with the tools it declares on the native path."""
         mode = state.mode
-        budget = self._budget()
+        budget = limit
         ordered = _ordered(offered, state.described)
         summary = context.mandate_summary or "(the host gave no summary; the policy still applies)"
         notes = _neutral(state.notes) or "(none yet: start with a short plan)"
@@ -1283,8 +1364,8 @@ class NativeDecider[RunT, StepT]:
             *closing,
         ]
         floors = {
-            "objective": min(len(self._objective), OBJECTIVE_FLOOR),
-            "mandate": min(len(summary), MANDATE_FLOOR),
+            "objective": len(self._objective),
+            "mandate": len(summary),
             "notes": min(len(notes), NOTES_FLOOR),
         }
         # One action is mandatory, counted at the size of the largest offered: whichever the
@@ -1296,7 +1377,19 @@ class NativeDecider[RunT, StepT]:
             if mode == MODE_ACTIONS
             else 0
         )
-        core = _size(fixed) + sum(floor + len(_SEPARATOR) for floor in floors.values())
+        guidance = (
+            [
+                "## Member guidance (the newest last; it outranks your earlier plan)",
+                *(f"- {text}" for text in state.guidance),
+            ]
+            if state.guidance
+            else []
+        )
+        core = (
+            _size(fixed)
+            + _size(guidance)
+            + sum(floor + len(_SEPARATOR) for floor in floors.values())
+        )
         core += first + internal
         if core > limit:
             capabilities = self._model.capabilities
@@ -1312,26 +1405,18 @@ class NativeDecider[RunT, StepT]:
         def room(cap: int) -> int:
             return max(min(cap, remaining), 0)
 
-        guidance = _newest_within(
-            "## Member guidance (the newest last; it outranks your earlier plan)",
-            [f"- {clip(text, 1_000)}" for text in state.guidance[-5:]],
-            remaining,
-        )
-        remaining -= _size(guidance)
-        evidence = _evidence_parts(state, room(budget // 8), self._check)
+        evidence = _evidence_parts(state, room(remaining), self._check)
         remaining -= _size(evidence)
         shown_observations: set[str] = set()
         shown_reads: list[dict[str, Any]] = []
         observations = self._observation_parts(
-            new, room(budget * 3 // 10), shown_observations, min(budget * 3 // 10, limit - core)
+            new, room(remaining), shown_observations, limit - core
         )
         remaining -= _size(observations)
-        pending = self._pending_reads(
-            room(budget // 5), shown_reads, min(budget // 5, limit - core)
-        )
+        pending = self._pending_reads(room(remaining), shown_reads, limit - core)
         remaining -= _size(pending)
         shown_files: set[str] = set()
-        working = self._working_set(state, room(budget * 2 // 5), shown_files)
+        working = self._working_set(state, room(remaining), shown_files)
         shown_observations.difference_update(
             str(item.entry.get("id"))
             for item in new
@@ -1349,9 +1434,7 @@ class NativeDecider[RunT, StepT]:
         remaining -= len(clip(notes, notes_chars)) - floors["notes"]
         log = self._log_lines(state, room(budget // 6))
         remaining -= _size(log)
-        objective_chars = floors["objective"] + room(
-            min(len(self._objective), budget // 4) - floors["objective"]
-        )
+        objective_chars = floors["objective"] + room(len(self._objective) - floors["objective"])
         remaining -= len(clip(self._objective, objective_chars)) - floors["objective"]
         mandate_chars = floors["mandate"] + room(len(summary) - floors["mandate"])
         remaining -= len(clip(summary, mandate_chars)) - floors["mandate"]
@@ -1450,7 +1533,7 @@ class NativeDecider[RunT, StepT]:
         room = budget - len(heading) - len(_SEPARATOR)
         for count, item in enumerate(new):
             share = min(room // (len(new) - count), room)
-            limit = min(self._settings.observation_chars, share)
+            limit = share
 
             def render(size: int, item: _New = item) -> str:
                 return _observation_block(item, size, self._fence)
@@ -1703,18 +1786,6 @@ def _size(parts: Sequence[str]) -> int:
     return sum(len(part) + len(_SEPARATOR) for part in parts)
 
 
-def _newest_within(heading: str, items: Sequence[str], budget: int) -> list[str]:
-    """``heading`` and the newest ``items`` that fit ``budget`` characters (none: nothing)."""
-    used = len(heading) + len(_SEPARATOR)
-    kept: list[str] = []
-    for item in reversed(items):
-        if used + len(item) + len(_SEPARATOR) > budget:
-            break
-        kept.insert(0, item)
-        used += len(item) + len(_SEPARATOR)
-    return [heading, *kept] if kept else []
-
-
 def _within(render: Any, room: int) -> str | None:
     """The largest ``render(limit)`` that fits ``room`` characters, or ``None``."""
     limit = room
@@ -1734,39 +1805,64 @@ def _fit(
     *,
     fence: str = "",
     chars_per_token: float = 3.0,
+    closing: str = "",
+    accepts: Callable[[Sequence[ModelMessage]], bool] | None = None,
 ) -> list[ModelMessage]:
-    """``messages`` within ``limit`` (in the budget's units: :func:`weighted_size`). The first
-    request fits by construction; a decision's later turns (read results, a repair) are dropped
-    oldest first when they would pass it, and as a last resort the newest message is cut short
-    (:func:`_cut`: an observation block of this decision's ``fence`` that the cut leaves open is
-    closed). When not even that fits, no request is made (``context``)."""
+    """Fit later turns with the same host predicate (or portable estimate) as assembly.
+    A first request is immutable: silently trimming it would corrupt delivery acknowledgement.
+    Required system instructions remain whole; optional initial context yields to the latest
+    requested read/repair, with explicit disclosure and closed observation fences.
+    """
     fitted = list(messages)
 
-    def weight(text: str) -> int:
-        return weighted_size(text, chars_per_token)
+    def fits() -> bool:
+        if accepts is not None:
+            return accepts(fitted)
+        return sum(weighted_size(m.text, chars_per_token) for m in fitted) <= limit
 
-    def size() -> int:
-        return sum(weight(message.text) for message in fitted)
-
+    if len(fitted) == 2 and not fits():
+        raise DeciderBudgetExhausted("context", "The assembled request no longer fits.")
     dropped = False
-    while size() > limit and len(fitted) > 4:
-        del fitted[2:4]  # one assistant turn and the user turn that answered it
+    while not fits() and len(fitted) > 4:
+        del fitted[2:4]
         dropped = True
     if dropped:
         last = fitted[-1]
         fitted[-1] = ModelMessage(
-            last.role, "(Earlier turns of this decision were dropped to fit.)\n" + last.text
+            last.role,
+            "(Earlier turns of this decision were dropped to fit.)\n" + last.text,
         )
-    if size() > limit:
-        last = fitted[-1]
-        cut = _cut(last.text, limit - size() + weight(last.text), fence, chars_per_token)
-        if cut is None:
-            raise DeciderBudgetExhausted(
-                "context",
-                "the decision's earlier messages leave no room for its next turn within the "
-                "model's context; give the model a larger context",
+    for index in dict.fromkeys((1, len(fitted) - 1)):
+        if fits():
+            break
+        original = fitted[index]
+        # Feedback stays visible even when earlier optional evidence must yield.
+        suffix = "\n\n" + closing if index == 1 and closing else ""
+        low, high = 0, len(original.text)
+        best: str | None = None
+        while low <= high:
+            mid = (low + high) // 2
+            cut = _cut(original.text, mid, fence, 1.0)
+            fitted[index] = ModelMessage(
+                original.role,
+                "(Earlier context excerpted to fit; use retained references where available.)\n"
+                + (cut or "")
+                + suffix,
             )
-        fitted[-1] = ModelMessage(last.role, cut)
+            if fits():
+                best = fitted[index].text
+                low = mid + 1
+            else:
+                high = mid - 1
+        fitted[index] = ModelMessage(
+            original.role,
+            best if best is not None else "(Earlier context omitted to fit.)" + suffix,
+        )
+    if not fits():
+        raise DeciderBudgetExhausted(
+            "context",
+            "The required instructions and next turn do not fit the model's context.",
+        )
     return fitted
 
 
@@ -1838,14 +1934,14 @@ input: {"summary": string}
 
 _FORMATS: Mapping[str, str] = {
     MODE_ACTIONS: "Call actions with the tools provided; any text you write is your short "
-    "rationale. Call finish when the objective is met, ask_member when blocked. " + RESULT_SHORT,
+    "rationale. Call finish when the objective is met, ask_member when blocked. ",
     MODE_JSON: 'Reply with ONLY one JSON object: {"rationale": "why, in one sentence", '
     '"notes": "optional new working notes", "actions": [{"name": "...", "arguments": {...}}], '
     '"finish": "summary, only when done", "ask": "question, only when blocked"}. Use actions, '
-    "finish or ask — exactly one of them. " + RESULT_SHORT,
+    "finish or ask — exactly one of them. ",
     MODE_FENCED: "Write one short sentence of rationale, then exactly one JSON object in a "
     '```json code block: {"rationale": "...", "actions": [{"name": "...", "arguments": {...}}]} '
-    '— one action only — or {"finish": "summary"} or {"ask": "question"}. ' + RESULT_SHORT,
+    '— one action only — or {"finish": "summary"} or {"ask": "question"}. ',
 }
 
 

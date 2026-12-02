@@ -557,7 +557,7 @@ def test_text_outside_ascii_counts_as_a_token_per_character():
     decider = _decider(model, [_probe(0, "Reads.")], observations=observations)
     decider.decide("run", _context(["probe_0"], observations=new, mandate_summary="漢" * 300))
     budget = decider._budget()
-    assert _request_size(model.requests[0]) <= budget - budget // 8
+    assert _request_size(model.requests[0]) <= budget
 
 
 def test_a_cut_never_leaves_an_observation_fence_open():
@@ -580,10 +580,11 @@ def test_a_cut_never_leaves_an_observation_fence_open():
             assert sum(_weight(m.text) for m in _fit(messages, limit, fence=fence)) <= limit
     # A cut before the block opens leaves nothing to close.
     last = _fit(messages, 300, fence=fence)[-1].text
-    assert last.startswith("Results of your") and _OPEN not in last and _CLOSE_PREFIX not in last
+    assert "excerpted to fit" in last
+    assert f"{_OPEN} {fence} " not in last and _CLOSE_PREFIX not in last
     # No room even for the marks: no request is made.
-    with pytest.raises(DeciderBudgetExhausted, match="no room for its next turn"):
-        _fit(messages, 260, fence=fence)
+    with pytest.raises(DeciderBudgetExhausted, match="next turn"):
+        _fit(messages, 180, fence=fence)
 
 
 def test_mandatory_parts_that_weigh_too_much_make_no_request():
@@ -592,8 +593,8 @@ def test_mandatory_parts_that_weigh_too_much_make_no_request():
     decider = _decider(model, [_probe(0, "Reads.")])
     budget = decider._budget()
     summary = "漢" * 3_000
-    assert len(summary) < budget - budget // 8
-    with pytest.raises(DeciderBudgetExhausted, match="outside ASCII counting as a token"):
+    assert len(summary) < budget
+    with pytest.raises(DeciderBudgetExhausted, match="required instructions"):
         decider.decide("run", _context(["probe_0"], mandate_summary=summary))
     assert model.requests == []
 
