@@ -213,7 +213,14 @@ effective mandate (`Mandate.effective(policy).digest()`).
   them.
 - `mandate_summary`: the effective mandate in plain language, generated from the mandate by one
   function (`slimx_agent.mandate.describe_mandate`); it never comes from model output or
-  observations.
+  observations. It says only what `evaluate` enforces: one line per available action with its
+  rule (`mandate.action_rule`, checked against `evaluate` by property tests), and a token or
+  cost budget only when the host's usage report lets the engine enforce it.
+
+A decider whose own budget runs out (model calls, tokens, cost) raises
+`objective.DeciderBudgetExhausted(limit, reason)`; the engine pauses exactly as for its own
+budgets (`agent.run.budget_exhausted`, `budget_exhausted` with `limit`). A model port signals it
+with `ModelRefused(reason, limit=...)`.
 
 **Guidance** is taken before the next action that has not started — `pending`, parked on an ask
 (`awaiting_approval`) or `approved` — and supersedes every such action: each is skipped with

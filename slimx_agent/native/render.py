@@ -6,6 +6,7 @@ data; descriptions come from the :class:`~slimx_agent.actions.ActionDescriptor`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -178,5 +179,21 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: max(limit - 1, 0)] + "…"
 
 
+# Arguments that carry content an action writes: shown by size and digest only.
+CONTENT_ARGUMENTS: Final = frozenset({"content", "old_text", "new_text"})
+_LONG_ARGUMENT: Final = 80
+
+
+def _summarized(key: str, value: Any) -> Any:
+    if isinstance(value, str) and (key in CONTENT_ARGUMENTS or len(value) > _LONG_ARGUMENT):
+        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+        return f"<{len(value)} chars sha256:{digest}>"
+    return value
+
+
 def arguments_text(arguments: Mapping[str, Any], limit: int = 160) -> str:
-    return clip(json.dumps(arguments, sort_keys=True, default=str), limit)
+    """The arguments for the log, a title or the transcript: written content (``content``,
+    ``old_text``, ``new_text``) and any long string appear by size and digest, never verbatim,
+    so a checkpoint or a step title never holds what an action writes."""
+    shown = {str(key): _summarized(str(key), value) for key, value in arguments.items()}
+    return clip(json.dumps(shown, sort_keys=True, default=str), limit)

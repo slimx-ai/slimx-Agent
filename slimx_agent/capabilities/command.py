@@ -29,11 +29,16 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-from slimx_agent.actions import ActionDescriptor
+from slimx_agent.actions import (
+    ActionDescriptor,
+    ActionProfile,
+    Idempotency,
+    run_command_profile,
+)
 from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observe
 from slimx_agent.capabilities.workspace import Workspace
 from slimx_agent.contracts import BUILTIN_ACTIONS
@@ -49,6 +54,25 @@ def _run_command() -> ActionDescriptor:
 
 RUN_COMMAND: Final = _run_command()
 DESCRIPTORS: Final = (RUN_COMMAND,)
+
+
+def _unisolated_profile(arguments: Mapping[str, Any] | None) -> ActionProfile:
+    """``run_command``'s profile on a runner without isolation: the same level and claims, but
+    never replay-safe, since the command may have changed anything on the machine."""
+    return replace(run_command_profile(arguments), idempotency=Idempotency.MANUAL)
+
+
+# ``run_command`` as the pack describes it when its runner is not isolated (the reference host's
+# UnisolatedLocalRunner): the label and description say so, and no outcome is ever replayed.
+UNISOLATED_RUN_COMMAND: Final = replace(
+    RUN_COMMAND,
+    label="Run command (no isolation)",
+    derive=_unisolated_profile,
+    description="Run one command on this machine, as this user, with no isolation, from the "
+    "workspace root or cwd (inside a temporary copy of the workspace). Give argv (preferred) or "
+    "a command line. Without apply: true the command's file changes are discarded; with it they "
+    "are kept when the mandate allows those files.",
+)
 
 DEFAULT_WALL_SECONDS: Final = 120
 # Output kept per command (head and tail when longer).
@@ -132,7 +156,9 @@ class CommandResult:
 
 
 class CommandRunner(Protocol):
-    """Executes commands for the ``run_command`` handler."""
+    """Executes commands for the ``run_command`` handler. A runner that is an attested isolated
+    runner says so with a class attribute ``isolated = True``; without it the pack treats it as
+    unisolated (:data:`UNISOLATED_RUN_COMMAND`)."""
 
     def run(
         self,
@@ -238,6 +264,10 @@ class UnisolatedLocalRunner:
 
     ``path`` is the ``PATH`` commands see (default: this interpreter's directory and the system
     directories); ``max_wall_seconds`` caps every command's wall time."""
+
+    # Not an isolated runner: the command pack never treats its commands as replay-safe, and a
+    # mandate's "*" (any command in an attested isolated runner) never applies to it.
+    isolated = False
 
     def __init__(
         self,
@@ -470,6 +500,13 @@ def pack(
 ) -> Pack:
     """The command pack: ``run_command`` through ``runner``. ``mandate_for(run)`` returns the
     run's effective mandate, whose file rule decides which of a command's changes are kept."""
+    descriptor = RUN_COMMAND if runs_isolated(runner) else UNISOLATED_RUN_COMMAND
     return Pack(
-        DESCRIPTORS, {"run_command": _handler(workspace, runner, mandate_for, observations)}
+        (descriptor,), {"run_command": _handler(workspace, runner, mandate_for, observations)}
     )
+
+
+def runs_isolated(runner: object) -> bool:
+    """Whether a runner declares itself an isolated runner (``isolated = True``). Anything else
+    is treated as unisolated: its commands are never replay-safe and never admitted by ``*``."""
+    return getattr(runner, "isolated", False) is True

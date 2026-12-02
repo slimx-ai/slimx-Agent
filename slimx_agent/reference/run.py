@@ -42,8 +42,10 @@ from slimx_agent.reference.state import (
     FileObservations,
     GuidanceInbox,
     JsonlNotebook,
+    MeteredModel,
     RecordingModel,
     StateLock,
+    UsageMeter,
     private_directory,
     write_atomically,
 )
@@ -315,6 +317,15 @@ def _run(
             objective, run_commands=runner is not None, check=check_argv
         )
         run = state.store.create_run()
+    if (
+        runner is not None
+        and not command_pack.runs_isolated(runner)
+        and "*" in mandate.scope.allowed_commands
+    ):
+        raise ValueError(
+            "'*' allows any command only in an attested isolated runner, and this runner is not "
+            "isolated: allow the command prefixes you mean instead"
+        )
     if state.directory is not None:
         write_atomically(
             state.directory / "run.json",
@@ -351,6 +362,13 @@ def _run(
     if record_prompts:
         assert state.directory is not None
         port = RecordingModel(model, state.directory / "prompts.jsonl")
+    meter = UsageMeter(state.directory / "usage.json" if state.directory is not None else None)
+    port = MeteredModel(
+        port,
+        meter,
+        max_tokens=mandate.budgets.max_tokens,
+        max_cost=mandate.budgets.max_cost,
+    )
     decider = NativeDecider(
         objective=objective,
         model=port,
@@ -367,6 +385,7 @@ def _run(
         workspace=root,
         check=check_argv,
         guidance=guidance or state.guidance,
+        usage=meter,
     )
     final = engine.execute_run(
         state.store, registry, run, profile=None, decider=decider, host=host, catalog=catalog

@@ -84,6 +84,17 @@ class DecisionOutcomeUnknown(Exception):
     gates them like every other action."""
 
 
+class DeciderBudgetExhausted(Exception):
+    """A budget the decider itself consumes ran out or cannot be enforced (model calls, tokens,
+    cost). The engine pauses exactly like its own budgets: ``agent.run.budget_exhausted`` and
+    ``budget_exhausted`` with ``limit`` naming the budget; raising it changes nothing else."""
+
+    def __init__(self, limit: str, reason: str) -> None:
+        super().__init__(reason)
+        self.limit = limit
+        self.reason = reason
+
+
 class AdmissionRefused(Exception):
     """The host refused to admit an action automatically. The engine parks it for a member."""
 

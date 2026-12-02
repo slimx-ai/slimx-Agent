@@ -31,7 +31,13 @@ from pathlib import Path
 from typing import Any
 
 from slimx_agent.capabilities.notes import Note
-from slimx_agent.model import ModelCapabilities, ModelPort, ModelReply, ModelRequest
+from slimx_agent.model import (
+    ModelCapabilities,
+    ModelPort,
+    ModelRefused,
+    ModelReply,
+    ModelRequest,
+)
 from slimx_agent.objective import Guidance
 
 _REF = re.compile(r"^obs-[0-9]{1,9}$")
@@ -250,9 +256,88 @@ class RecordingModel:
                         {"name": c.name, "arguments": c.arguments} for c in reply.action_calls
                     ],
                     "stop": reply.stop,
-                    "input_tokens": reply.usage.input_tokens,
-                    "output_tokens": reply.usage.output_tokens,
+                    # None: the provider did not report it (never the same as zero).
+                    "usage": {
+                        "input_tokens": reply.usage.input_tokens,
+                        "output_tokens": reply.usage.output_tokens,
+                        "cost": reply.usage.cost,
+                    },
                 },
             },
         )
+        return reply
+
+
+class UsageMeter:
+    """A run's cumulative model usage, kept in ``usage.json`` (or in memory) so a resumed run
+    continues the count. ``tokens`` is ``None`` until a reply reports tokens; ``cost`` likewise."""
+
+    def __init__(self, path: str | os.PathLike[str] | None = None) -> None:
+        self.path = Path(path) if path is not None else None
+        saved: dict[str, Any] = {}
+        if self.path is not None and self.path.exists():
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            saved = loaded if isinstance(loaded, dict) else {}
+        self.calls = int(saved.get("calls", 0))
+        tokens, cost = saved.get("tokens"), saved.get("cost")
+        self.tokens: int | None = int(tokens) if isinstance(tokens, int) else None
+        self.cost: float | None = float(cost) if isinstance(cost, int | float) else None
+
+    def add(self, reply: ModelReply) -> None:
+        usage = reply.usage
+        self.calls += 1
+        if usage.input_tokens is not None or usage.output_tokens is not None:
+            reported = (usage.input_tokens or 0) + (usage.output_tokens or 0)
+            self.tokens = (self.tokens or 0) + reported
+        if usage.cost is not None:
+            self.cost = (self.cost or 0.0) + usage.cost
+        if self.path is not None:
+            write_atomically(
+                self.path,
+                json.dumps({"calls": self.calls, "tokens": self.tokens, "cost": self.cost}),
+            )
+
+
+class MeteredModel:
+    """A model port that adds every reply's usage to a :class:`UsageMeter`, and stops the run as
+    a budget pause when a token or cost budget is set but the model does not report that
+    usage (the budget could not hold; the reply is not used)."""
+
+    def __init__(
+        self,
+        model: ModelPort,
+        meter: UsageMeter,
+        *,
+        max_tokens: int | None = None,
+        max_cost: float | None = None,
+    ) -> None:
+        self._model = model
+        self.meter = meter
+        self._max_tokens = max_tokens
+        self._max_cost = max_cost
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return self._model.capabilities
+
+    def complete(self, request: ModelRequest) -> ModelReply:
+        reply = self._model.complete(request)
+        self.meter.add(reply)
+        usage = reply.usage
+        if (
+            self._max_tokens is not None
+            and usage.input_tokens is None
+            and (usage.output_tokens is None)
+        ):
+            raise ModelRefused(
+                f"the model reported no token usage, so the token budget of {self._max_tokens} "
+                "cannot be enforced; the run stops here",
+                limit="tokens",
+            )
+        if self._max_cost is not None and usage.cost is None:
+            raise ModelRefused(
+                f"the model reported no cost, so the cost budget of {self._max_cost:g} cannot be "
+                "enforced; the run stops here",
+                limit="cost",
+            )
         return reply

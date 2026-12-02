@@ -31,8 +31,9 @@ from slimx_agent.objective import (
     FinishVerdict,
     Guidance,
     Proposal,
+    Usage,
 )
-from slimx_agent.reference.state import GuidanceInbox
+from slimx_agent.reference.state import GuidanceInbox, UsageMeter
 from slimx_agent.reference.store import InMemoryRunStore, RunRecord, StepRecord
 
 ORIGIN_CHECK: Final = "check"
@@ -105,6 +106,7 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         check: Sequence[str] | None = None,
         check_seconds: int = DEFAULT_WALL_SECONDS,
         guidance: GuidanceInbox | None = None,
+        usage: UsageMeter | None = None,
     ) -> None:
         self._store = store
         self._mandate = mandate
@@ -113,11 +115,24 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         self._check = tuple(check) if check else None
         self._check_seconds = check_seconds
         self._guidance = guidance or GuidanceInbox()
+        self._meter = usage
         self.summary = ""
         self.verified = False
 
     def mandate(self, run: RunRecord, /) -> Mandate:
         return self._mandate
+
+    def usage(self, run: RunRecord, /) -> Usage | None:
+        """The run's cumulative model usage as metered (zero before the first call; unknown when
+        replies did not report it)."""
+        meter = self._meter
+        if meter is None:
+            return None
+        fresh = meter.calls == 0
+        return Usage(
+            tokens=meter.tokens if meter.tokens is not None else (0 if fresh else None),
+            cost=meter.cost if meter.cost is not None else (0.0 if fresh else None),
+        )
 
     def pending_guidance(self, run: RunRecord, /) -> Sequence[Guidance]:
         return self._guidance.pending()

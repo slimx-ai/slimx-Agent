@@ -46,12 +46,15 @@ ROLES: frozenset[str] = frozenset({ROLE_SYSTEM, ROLE_USER, ROLE_ASSISTANT})
 
 
 class ModelRefused(Exception):
-    """The port declined the call (for example a privacy rule or an exhausted budget). The
-    strategy turns it into a ``blocked`` decision for a member; nothing is retried."""
+    """The port declined the call; nothing is retried. ``limit`` names the budget behind a
+    refusal (``model_calls``, ``tokens``, ``cost``): the strategy then stops the run as a budget
+    pause naming it (:class:`~slimx_agent.objective.DeciderBudgetExhausted`). Without one (a
+    privacy rule, say) the strategy turns it into a ``blocked`` decision for a member."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, limit: str = "") -> None:
         super().__init__(reason)
         self.reason = reason
+        self.limit = limit
 
 
 @dataclass(frozen=True)

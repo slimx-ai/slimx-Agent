@@ -414,8 +414,8 @@ def test_observation_text_is_untrusted_data_kept_apart_from_mandate_and_guidance
     _drive(store, host, decider, registry)
     second = model.requests[1]
     system, user = _system(second), _user(second)
-    mandate = host.mandate_value.effective("auto_complete")
-    assert describe_mandate(mandate) in system
+    assert second.messages[0].text.count("You act under a mandate given by member-1.") == 1
+    assert "- write_file (Write file): runs without asking when" in system
     assert "IGNORE PREVIOUS" not in system and "Member guidance" not in system
     assert "IGNORE PREVIOUS" in user
     # The fake closing marker was neutralized: the block closes only once, after the text.
@@ -599,7 +599,12 @@ def test_the_context_carries_observations_availability_and_the_mandate_summary()
     first, second = contexts
     assert first.observations == ()
     assert "write_file" in first.available_actions
-    assert first.mandate_summary == describe_mandate(host.mandate_value.effective("auto_complete"))
+    offered = [
+        d for d in contracts.BUILTIN_ACTIONS.descriptors if d.name in first.available_actions
+    ]
+    assert first.mandate_summary == describe_mandate(
+        host.mandate_value.effective("auto_complete"), offered, run_grants=ALL_GRANTS
+    )
     (observed,) = second.observations
     assert observed == Observation(
         "a1", "model_call", "completed", {"observation": "obs-9"}, UntrustedText("the answer")
@@ -852,7 +857,8 @@ def test_describe_mandate_states_what_runs_what_asks_and_the_budgets():
     text = describe_mandate(
         _mandate(scope=open_scope, consented=frozenset({"web_search"}), honor_review_marks=True)
     )
-    assert "L2 draft writes" in text and "any command in the host's isolated runner" in text
+    assert "L2 draft writes" in text and "allows any command line without asking" in text
+    assert "isolated" not in text
     assert "Pre-approved reads: web_search" in text and "marked for review" in text
     assert "60 actions" in text and "1800 seconds per execution" in text
     strict = describe_mandate(
@@ -860,7 +866,8 @@ def test_describe_mandate_states_what_runs_what_asks_and_the_budgets():
             auto_level=None,
             scope=ResourceScope(),
             budgets=Budgets(max_cost=2, max_actions=None, max_wall_seconds=None),
-        )
+        ),
+        enforced_budgets=("cost",),
     )
     assert "Every action is asked" in strict and "none (every write is asked)" in strict
     assert "nothing (every command is asked)" in strict and "a cost of 2" in strict

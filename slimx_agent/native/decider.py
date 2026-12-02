@@ -78,6 +78,7 @@ from slimx_agent.objective import (
     BLOCKED,
     FINISH,
     MAX_RATIONALE_CHARS,
+    DeciderBudgetExhausted,
     Decision,
     DecisionContext,
     DecisionFailed,
@@ -240,6 +241,8 @@ class NativeDecider[RunT, StepT]:
             try:
                 reply = self._complete(purpose, state.mode, messages, offered)
             except ModelRefused as refused:
+                if refused.limit:
+                    raise DeciderBudgetExhausted(refused.limit, clip(refused.reason, 400)) from None
                 return Decision(
                     BLOCKED,
                     decision_id,

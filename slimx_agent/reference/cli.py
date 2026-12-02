@@ -18,6 +18,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 from collections.abc import Callable, Sequence
@@ -112,6 +113,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--max-model-calls", type=int, help="model calls this execution may make")
     run.add_argument(
+        "--max-tokens",
+        type=int,
+        help="model tokens the run may use (the run stops if the model reports no usage)",
+    )
+    run.add_argument(
         "--context-tokens", type=int, default=8192, help="the model's context window in tokens"
     )
     run.add_argument(
@@ -152,6 +158,7 @@ def _budgets(args: argparse.Namespace, base: Budgets) -> Budgets:
             ("max_actions", args.max_actions),
             ("max_decisions", args.max_decisions),
             ("max_wall_seconds", args.max_seconds),
+            ("max_tokens", args.max_tokens),
         )
         if value is not None
     }
@@ -236,7 +243,17 @@ def _report(outcome: RunOutcome, args: argparse.Namespace, out: TextIO) -> None:
             f"{shlex.quote(args.workspace)} --state-dir {shlex.quote(outcome.state_dir)} "
             "--resume ...)"
         )
-    out.write("\n".join(lines) + "\n")
+    # Summaries, questions, notes and arguments come from the model or from observations:
+    # no control character (an escape sequence, a bell) reaches the terminal.
+    out.write("\n".join(printable(line) for line in lines) + "\n")
+
+
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f  ]")
+
+
+def printable(text: str) -> str:
+    """``text`` without control characters other than newline and tab."""
+    return _CONTROL.sub("", text)
 
 
 def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err: TextIO) -> int:
@@ -263,7 +280,9 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
     mandate = _mandate(args, objective, stored)
     model = model_factory(args)
     runner = UnisolatedLocalRunner(unisolated_host_commands=True) if commands else None
-    err.write("Mandate:\n" + describe_mandate(mandate) + "\n")
+    # The reference host meters usage and stops a run whose model does not report what a usage
+    # budget needs, so both usage budgets hold here.
+    err.write("Mandate:\n" + describe_mandate(mandate, enforced_budgets=("tokens", "cost")) + "\n")
     if commands:
         err.write("Commands run on this machine, as this user, with no isolation.\n")
     try:

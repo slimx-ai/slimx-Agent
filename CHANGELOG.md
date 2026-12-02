@@ -255,7 +255,23 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   runs; usage maps "not reported" to `None`; `max_calls` caps the calls and then refuses
   cleanly. The adapter module imports `slimx` only when used.
 - **Native strategy feedback**: being asked again after a finish tells the model its finish was
-  not accepted yet, and the checkpoint keeps only the bounded summary of a proposal's arguments.
+  not accepted yet. The checkpoint, step titles and the transcript show a proposal's arguments
+  as a bounded summary in which written content (`content`, `old_text`, `new_text`) and any
+  long string appear by size and digest only.
+- **Honest budgets and summary.** `describe_mandate(mandate, actions, run_grants=,
+  enforced_budgets=)` states one rule per action (`action_rule`, property-tested against
+  `evaluate`), never claims isolation, and lists a token or cost budget only when it can be
+  enforced; the engine passes the available actions and the budgets the host's usage report
+  supports. `ModelRefused(reason, limit=)` and `DeciderBudgetExhausted(limit, reason)` let a
+  decider's own budget stop the run as a budget pause. The reference host meters every reply
+  (`usage.json`, so a resumed run continues the count) and reports it through `usage()`; when a
+  token or cost budget is set and the model does not report that usage, the run stops as a
+  budget pause instead of running unbounded. `slimx-agent run --max-tokens`. Recorded prompts
+  carry a reply's usage under `usage`.
+- **Commands on an unisolated runner** are described as such (`Run command (no isolation)`),
+  are never replay-safe (an unknown outcome pauses, it is never retried), and a mandate's `*`
+  (any command in an attested isolated runner) is refused with such a runner. The CLI strips
+  control characters from everything model- or observation-derived it prints.
 
 ### Changed
 

@@ -106,6 +106,7 @@ from slimx_agent.objective import (
     PAUSE_UNPERSISTED_ACTIONS,
     AdmissionRefused,
     Decider,
+    DeciderBudgetExhausted,
     DecisionContext,
     DecisionFailed,
     DecisionOutcomeUnknown,
@@ -646,6 +647,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.deferred_finishes = 0
         # Digest of each settled action's observation text, for the derived progress signature.
         self.content_digests: dict[str, str] = {}
+        # The host's last usage report (read only when a token or cost budget is set).
+        self.last_usage: Usage | None = None
         self.ran: set[str] = set()
         self.proposed: dict[str, tuple[str, str]] = {}
         self.retried: set[str] = set()
@@ -962,13 +965,22 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             observations=self._observations(run, steps),
             available_actions=available,
             unavailable_actions=unavailable,
-            mandate_summary=describe_mandate(mandate),
+            mandate_summary=describe_mandate(
+                mandate,
+                [d for d in self.catalog.descriptors if d.name in available],
+                run_grants=policies.granted_tools(run),
+                enforced_budgets=self._enforced_budgets(),
+            ),
         )
         self.host.check_lease()
         try:
             decision = self.decider.decide(run, context)
         except LeaseLost:
             raise
+        except DeciderBudgetExhausted as exhausted:
+            return self._budget_pause(
+                run, PAUSE_BUDGET, str(exhausted.limit), str(exhausted.reason)[:500]
+            )
         except DecisionFailed:
             return self._pause(
                 run, PAUSE_DECIDER_FAILED, "The decider could not decide; the run is paused."
@@ -1112,6 +1124,17 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             extra,
         )
 
+    def _enforced_budgets(self) -> tuple[str, ...]:
+        """The usage budgets the host's last report lets the engine enforce."""
+        usage = self.last_usage
+        if usage is None:
+            return ()
+        return tuple(
+            name
+            for name, value in (("tokens", usage.tokens), ("cost", usage.cost))
+            if value is not None
+        )
+
     def _decision_limit(
         self, run: RunT, budgets: Budgets, drive_started: float
     ) -> tuple[str, str, str] | None:
@@ -1133,6 +1156,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         if budgets.max_tokens is None and budgets.max_cost is None:
             return None
         usage = self._call("usage", lambda: _checked_usage(self.host.usage(run)))
+        self.last_usage = usage
         if usage is None:
             return None
         if (
