@@ -239,6 +239,15 @@ class ScriptedClient:
         self.guidance_arrived = asyncio.Event()
         self.interrupted = asyncio.Event()
         self.disconnected = False
+        # What the session's own directory held when the CLI would have started (it is removed
+        # when the session ends).
+        self.launcher_text = ""
+        self.modes: dict[str, int] = {}
+        if os.path.isfile(str(options.cli_path)):
+            with open(options.cli_path) as handle:
+                self.launcher_text = handle.read()
+            for path in (options.cli_path, options.env.get("HOME"), options.env.get("TMPDIR")):
+                self.modes[path] = stat.S_IMODE(os.stat(path).st_mode)
 
     async def connect(self, prompt=None):
         while self.gate is not None and not self.gate.is_set():
@@ -387,10 +396,17 @@ def fake_cli(tmp_path):
     return str(path)
 
 
+@pytest.fixture(autouse=True)
+def _bubblewrap_present(monkeypatch):
+    """No session here starts a CLI, so whether bubblewrap is installed does not matter; the check
+    itself is tested on its own (``test_review_c_scrubbing_needs_bubblewrap_on_linux``)."""
+    monkeypatch.setattr(claude_code, "bubblewrap_problem", lambda *a, **k: None, raising=False)
+
+
 class Harness:
     """An agent whose clients are scripted doubles; records each client it made."""
 
-    def __init__(self, fake_cli, script, *, state_dir=None, **client_kwargs):
+    def __init__(self, fake_cli, script, *, state_dir=None, agent_kwargs=None, **client_kwargs):
         self.clients: list[ScriptedClient] = []
 
         def factory(options):
@@ -398,7 +414,9 @@ class Harness:
             self.clients.append(client)
             return client
 
-        self.agent = ClaudeCodeAgent(cli_path=fake_cli, state_dir=state_dir, client_factory=factory)
+        self.agent = ClaudeCodeAgent(
+            cli_path=fake_cli, state_dir=state_dir, client_factory=factory, **(agent_kwargs or {})
+        )
 
     @property
     def client(self) -> ScriptedClient:
@@ -649,8 +667,9 @@ def test_the_options_confine_the_harness(workspace, fake_cli, tmp_path, monkeypa
     assert set(options.mcp_servers) == {HOST_SERVER}
     assert options.mcp_servers[HOST_SERVER]["type"] == "sdk"
     env = options.env
-    assert env["HOME"] == os.path.join(root, "home") and env["HOME"] != "/home/owner"
-    assert env["TMPDIR"] == os.path.join(root, "tmp")
+    run = os.path.dirname(env["HOME"])  # this session's own directory under the state root
+    assert os.path.dirname(run) == os.path.join(root, "runs") and env["HOME"] != "/home/owner"
+    assert env["TMPDIR"] == os.path.join(run, "tmp")
     assert env["CLAUDE_CONFIG_DIR"] == os.path.join(root, "config")
     assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
@@ -661,11 +680,12 @@ def test_the_options_confine_the_harness(workspace, fake_cli, tmp_path, monkeypa
     assert "ANTHROPIC_API_KEY" not in env and "AWS_SECRET_ACCESS_KEY" not in env
     for path in (env["HOME"], env["TMPDIR"], env["CLAUDE_CONFIG_DIR"]):
         assert not path.startswith(workspace)
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(env["CLAUDE_CONFIG_DIR"]).st_mode) == 0o700
     launcher = options.cli_path
-    assert os.path.dirname(launcher) == root
-    assert stat.S_IMODE(os.stat(launcher).st_mode) == 0o700
-    text = open(launcher).read()  # noqa: SIM115
+    assert os.path.dirname(launcher) == run
+    modes = harness.client.modes
+    assert modes == {launcher: 0o700, env["HOME"]: 0o700, env["TMPDIR"]: 0o700}
+    text = harness.client.launcher_text
     assert " -i " in text and os.path.realpath(fake_cli) in text
     for name in (
         *DEFAULT_CREDENTIAL_VARIABLES,
@@ -1031,6 +1051,12 @@ def test_an_interrupt_that_cannot_be_delivered_is_reported(workspace, fake_cli):
 
 
 def test_resume_passes_the_session_reference(workspace, fake_cli, tmp_path):
+    earlier = Harness(
+        fake_cli,
+        [lambda client: init_message(workspace, session="sess-earlier"), result_message],
+        state_dir=tmp_path / "s",
+    )
+    run_delegation(earlier.agent, request_for(workspace), make_mandate())
     harness = Harness(fake_cli, [lambda client: result_message(client)], state_dir=tmp_path / "s")
     outcome = run_delegation(
         harness.agent, request_for(workspace, resume="sess-earlier"), make_mandate()
@@ -1597,3 +1623,255 @@ def test_review_b_the_reaper_kills_marked_processes_and_their_session(tmp_path):
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+# --------------------------------------------------------------------------- review fixes: C
+
+
+def _refused(agent, workspace, mandate, **request) -> str:
+    """Run a delegation the adapter refuses to start: a failed start, and the reason."""
+    result = run_delegation(agent, request_for(workspace, **request), mandate).result
+    assert result.status == FAILED and result.error.code == ERROR_START
+    return result.error.message
+
+
+def _plant(path: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
+        handle.write("planted")
+
+
+def test_review_c_each_session_gets_a_fresh_home_and_tmp(workspace, fake_cli, tmp_path):
+    state = tmp_path / "state"
+
+    def planting(client):
+        _plant(os.path.join(client.options.env["HOME"], ".bashrc"))
+        _plant(os.path.join(client.options.env["TMPDIR"], "x"))
+        return init_message(workspace)
+
+    seen: list[list[str]] = []
+
+    def looking(client):
+        env = client.options.env
+        seen.append(sorted(os.listdir(env["HOME"]) + os.listdir(env["TMPDIR"])))
+        return result_message(client)
+
+    first = Harness(fake_cli, [planting, result_message], state_dir=state)
+    run_delegation(first.agent, request_for(workspace), make_mandate())
+    second = Harness(fake_cli, [looking], state_dir=state)
+    run_delegation(second.agent, request_for(workspace), make_mandate())
+    assert seen == [[]]  # nothing the first session left in its home or tmp
+    env1, env2 = first.client.options.env, second.client.options.env
+    assert env1["HOME"] != env2["HOME"] and env1["TMPDIR"] != env2["TMPDIR"]
+    for env in (env1, env2):  # each session's own directory is removed when it ends
+        assert not os.path.exists(env["HOME"]) and not os.path.exists(env["TMPDIR"])
+    assert env1["CLAUDE_CONFIG_DIR"] == env2["CLAUDE_CONFIG_DIR"]  # transcripts, for resume
+    assert first.client.options.cli_path != second.client.options.cli_path
+
+
+def test_review_c_the_launcher_is_created_exclusively_never_through_a_link(workspace, tmp_path):
+    state = prepare_state(tmp_path / "state", workspace)
+    try:
+        target = tmp_path / "target"
+        target.write_text("keep")
+        os.symlink(target, state.launcher)
+        with pytest.raises(OSError):
+            claude_code.write_launcher(state, "/usr/bin/env", "/bin/true", ["PATH"])
+        assert target.read_text() == "keep"
+        os.unlink(state.launcher)
+        path = claude_code.write_launcher(state, "/usr/bin/env", "/bin/true", ["PATH"])
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o700
+        with pytest.raises(FileExistsError):
+            claude_code.write_launcher(state, "/usr/bin/env", "/bin/true", ["PATH"])
+        assert len(os.path.basename(path)) > len("launch-.sh") + 16  # a random name
+    finally:
+        claude_code.release_state(state)
+
+
+def test_review_c_one_session_at_a_time_per_state_directory(workspace, fake_cli, tmp_path):
+    state = tmp_path / "state"
+    held = prepare_state(state, workspace)
+    try:
+        with pytest.raises(DelegationError, match="in use"):
+            prepare_state(state, workspace)
+    finally:
+        claude_code.release_state(held)
+    claude_code.release_state(prepare_state(state, workspace))  # free again
+    gate = threading.Event()
+    first = Harness(fake_cli, [result_message], state_dir=state, gate=gate)
+    run = start_delegation(first.agent, request_for(workspace), make_mandate())
+    try:
+        second = Harness(fake_cli, [result_message], state_dir=state)
+        assert "in use" in _refused(second.agent, workspace, make_mandate())
+        assert second.clients == []
+    finally:
+        gate.set()
+    assert run.wait().result.status == COMPLETED
+
+
+def test_review_c_a_state_directory_through_a_link_or_of_another_user_is_refused(
+    workspace, tmp_path, monkeypatch
+):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(DelegationError, match="symbolic link"):
+        prepare_state(link, workspace)
+    root = tmp_path / "state"
+    claude_code.release_state(prepare_state(root, workspace))
+    shutil.rmtree(root / "config")
+    (root / "config").symlink_to(real)
+    with pytest.raises(DelegationError, match="symbolic link"):
+        prepare_state(root, workspace)
+    (root / "config").unlink()
+    state = prepare_state(root, workspace)
+    claude_code.release_state(state)
+    claude_code.release_state(state)  # twice is harmless
+    shutil.rmtree(root / "runs")
+    (root / "runs").write_text("not a directory")
+    with pytest.raises(DelegationError, match="not a directory"):
+        prepare_state(root, workspace)
+    (root / "runs").unlink()
+    (root / "lock").unlink()
+    (root / "lock").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(DelegationError, match="cannot be locked"):
+        prepare_state(root, workspace)
+    (root / "lock").unlink()
+    claude_code.release_state(prepare_state(root, workspace))
+    monkeypatch.setattr(claude_code.os, "getuid", lambda: os.geteuid() + 1)
+    with pytest.raises(DelegationError, match="another user"):
+        prepare_state(root, workspace)
+
+
+def test_review_c_a_temporary_state_directory_is_removed_when_it_cannot_be_used(
+    workspace, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(claude_code.tempfile, "tempdir", workspace)  # lands in the workspace
+    with pytest.raises(DelegationError, match="outside the workspace"):
+        prepare_state(None, workspace)
+    assert not [name for name in os.listdir(workspace) if name.startswith("slimx-claude-")]
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(claude_code.tempfile, "tempdir", str(temporary))
+    original = claude_code._private_directory
+
+    def failing(path):
+        if path.endswith("runs"):
+            raise OSError("disk full")
+        original(path)
+
+    monkeypatch.setattr(claude_code, "_private_directory", failing)
+    with pytest.raises(OSError, match="disk full"):
+        prepare_state(None, workspace)
+    assert os.listdir(temporary) == []
+
+
+def test_review_c_resume_is_bound_to_the_workspace_and_the_mandate(workspace, fake_cli, tmp_path):
+    state = tmp_path / "state"
+    first = Harness(fake_cli, [lambda c: init_message(workspace), result_message], state_dir=state)
+    assert run_delegation(first.agent, request_for(workspace), make_mandate()).result.session
+    again = Harness(fake_cli, [result_message], state_dir=state)
+    outcome = run_delegation(again.agent, request_for(workspace, resume="sess-1"), make_mandate())
+    assert outcome.result.status == COMPLETED and again.client.options.resume == "sess-1"
+    refused = Harness(fake_cli, [result_message], state_dir=state)
+    agent = refused.agent
+    assert "no record" in _refused(agent, workspace, make_mandate(), resume="sess-2")
+    other_mandate = make_mandate(allowed_commands=("make",))
+    assert "another mandate" in _refused(agent, workspace, other_mandate, resume="sess-1")
+    other = tmp_path / "other"
+    other.mkdir()
+    elsewhere = str(other.resolve())
+    assert "another workspace" in _refused(agent, elsewhere, make_mandate(), resume="sess-1")
+    os.rename(workspace, workspace + ".old")
+    os.mkdir(workspace)  # the same path, another directory
+    assert "another workspace" in _refused(agent, workspace, make_mandate(), resume="sess-1")
+    assert refused.clients == []  # nothing started
+    for record in (state / "sessions").iterdir():
+        record.write_text("{not json")
+    os.rmdir(workspace)
+    os.rename(workspace + ".old", workspace)
+    assert "cannot be read" in _refused(agent, workspace, make_mandate(), resume="sess-1")
+    with pytest.raises(DelegationError, match="no record"):  # the adapter's own refusal
+        agent.start(
+            request_for(workspace, resume="sess-2"),
+            lambda a: ActionDecision.allow(),
+            lambda e: None,
+            environment={},
+            invoke=lambda n, a: CapabilityResult(""),
+        )
+
+
+def test_review_c_the_adapter_owns_its_variables_and_credential_names(workspace, tmp_path):
+    for name in ("ANTHROPIC_BASE_URL", "HTTPS_PROXY", "NODE_OPTIONS", "ANTHROPIC_API_KEY_2"):
+        with pytest.raises(DelegationError, match=name):
+            ClaudeCodeAgent(credential_variables=(name,))
+    assert ClaudeCodeAgent(credential_variables=("ANTHROPIC_AUTH_TOKEN",)).name == AGENT_NAME
+    state = prepare_state(tmp_path / "s", workspace)
+    try:
+        for name in (
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CONFIG_DIR",
+            claude_code.SESSION_MARKER,
+        ):
+            with pytest.raises(DelegationError, match=name):
+                harness_environment({name: "x"}, state, scrub_tool_credentials=True)
+    finally:
+        claude_code.release_state(state)
+
+
+def test_review_c_a_gateway_is_a_destination_the_mandate_must_authorize(workspace, fake_cli):
+    gateway = "https://gateway.example/anthropic"
+    harness = Harness(fake_cli, [result_message], agent_kwargs={"base_url": gateway})
+    assert harness.agent.capabilities.model_endpoints == (gateway,)
+    with pytest.raises(DelegationError, match=r"gateway\.example"):
+        run_delegation(harness.agent, request_for(workspace), make_mandate())
+    assert harness.clients == []
+    mandate = make_mandate(destinations=("docs.python.org", "gateway.example"))
+    outcome = run_delegation(harness.agent, request_for(workspace), mandate)
+    assert outcome.result.status == COMPLETED
+    assert harness.client.options.env["ANTHROPIC_BASE_URL"] == gateway
+    assert '"ANTHROPIC_BASE_URL=$ANTHROPIC_BASE_URL"' in harness.client.launcher_text
+    for bad in ("https://user@gateway.example/", "gateway.example", "http://gateway.example\\x/"):
+        with pytest.raises(DelegationError, match="base_url"):
+            ClaudeCodeAgent(base_url=bad)
+    assert ClaudeCodeAgent().capabilities.model_endpoints == ()
+
+
+def test_review_c_scrubbing_needs_bubblewrap_on_linux(workspace, fake_cli, tmp_path, monkeypatch):
+    monkeypatch.undo()  # the module's stand-in for an installed bubblewrap
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    problem = claude_code.bubblewrap_problem(str(empty), platform="linux")
+    assert problem is not None and "bubblewrap" in problem
+    assert "scrub_tool_credentials=False" in problem
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    bwrap = tools / "bwrap"
+    bwrap.write_text("#!/bin/sh\n")
+    bwrap.chmod(0o755)
+    assert claude_code.bubblewrap_problem(f"{empty}:{tools}", platform="linux") is None
+    assert claude_code.bubblewrap_problem(str(empty), platform="darwin") is None
+    monkeypatch.setattr(claude_code.sys, "platform", "linux")
+    scrubbing = Harness(fake_cli, [result_message])
+    with pytest.raises(DelegationUnsupported, match="bubblewrap"):
+        scrubbing.agent.start(
+            request_for(workspace),
+            lambda a: ActionDecision.allow(),
+            lambda e: None,
+            environment={"PATH": str(empty)},
+            invoke=lambda n, a: CapabilityResult(""),
+        )
+    assert scrubbing.clients == []
+    plain = Harness(fake_cli, [result_message], agent_kwargs={"scrub_tool_credentials": False})
+    session = plain.agent.start(
+        request_for(workspace),
+        lambda a: ActionDecision.allow(),
+        lambda e: None,
+        environment={"PATH": str(empty)},
+        invoke=lambda n, a: CapabilityResult(""),
+    )
+    assert session.wait(10).status == COMPLETED
+    assert plain.client.options.env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "0"

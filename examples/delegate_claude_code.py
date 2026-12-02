@@ -14,10 +14,12 @@ Output: the event log as JSON lines on stdout, then ``{"delta": ...}`` and ``{"r
 Exit status: 0 completed; 1 failed or interrupted; 2 a change outside the mandate (a violation);
 3 the delegation could not be set up.
 
-Needs ``pip install 'slimx-agent[claude]'`` and a credential the Claude Code CLI reads from the
-environment (``ANTHROPIC_API_KEY``, or ``CLAUDE_CODE_OAUTH_TOKEN`` for an operator's own use).
-Run it inside an isolated container with a copy of the source: the delegate's commands are not
-sandboxed by this script.
+Needs ``pip install 'slimx-agent[claude]'``, on Linux bubblewrap (``bwrap``: Claude Code needs
+it for the credential scrub the adapter turns on), and a credential the Claude Code CLI reads
+from the environment (``ANTHROPIC_API_KEY``, or ``CLAUDE_CODE_OAUTH_TOKEN`` for an operator's own
+use). Run it inside an isolated container with a copy of the source, started with no secret but
+that credential: this script sandboxes nothing, and a command run as the same user can read the
+environment this process was started with (``/proc/<pid>/environ``).
 """
 
 from __future__ import annotations

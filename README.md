@@ -430,15 +430,19 @@ it, and the result says which level applied. What a host can claim depends on th
 
 | Adapter | `control` at best | `observation` at best | What it cannot see or stop |
 | --- | --- | --- | --- |
-| `adapters.claude_code` (extra `claude`, Claude Agent SDK) | `per_action`: every tool call passes a `PreToolUse` hook that asks the host (fails closed) | `per_action` (`PostToolUse` / `PostToolUseFailure`) | what a `Bash` command does beyond its command line (its file writes are judged by the delta afterwards); server-side tools the API runs for the model (reported, and they withdraw `per_action`); no Bash sandbox: built-in file tools and MCP servers run in the harness process |
+| `adapters.claude_code` (extra `claude`, Claude Agent SDK) | `per_action`: every tool call passes a `PreToolUse` hook that asks the host (fails closed) | `per_action` (`PostToolUse` / `PostToolUseFailure`) | what a `Bash` command does beyond its command line (its file writes are judged by the delta afterwards); server-side tools the API runs for the model (reported, and they withdraw `per_action`); the adapter confines no command itself: the CLI's own bubblewrap sandbox (with the credential scrub) does what it does, and built-in file tools run in the CLI process outside it |
 | Codex (not built yet; app-server) | `escalations_only`: only what its sandbox escalates can be answered | `per_action` (command and file-change items) | everything its sandbox allows without asking |
 | Any adapter without approvals | `environment_only` | as its events allow | everything inside the session; only the delta and the environment bound it |
 
 The Claude Code adapter starts the CLI bundled in the SDK wheel through a private launcher that
-clears the environment (`env -i`) except for named variables, with `setting_sources=[]`, a private
-`HOME`, `TMPDIR` and `CLAUDE_CONFIG_DIR` outside the workspace, and the CLI's own credential scrub
-for the tools it spawns. It reads no credential itself. See
-[`examples/delegate_claude_code.py`](examples/delegate_claude_code.py) and
+clears the environment (`env -i`) except for named variables, with `setting_sources=[]`, a fresh
+private `HOME` and `TMPDIR` per session and a `CLAUDE_CONFIG_DIR` outside the workspace, and asks
+for the CLI's credential scrub, which on Linux runs the commands it spawns under bubblewrap (the
+adapter refuses to start without `bwrap` unless the scrub is turned off). It reads no credential
+itself. `env -i` does not keep secrets from commands: a process of the same user can read
+`/proc/<pid>/environ` of the host process that called `run_delegation`, so that process must
+hold no secret beyond the harness credential (or the CLI must run as another user or in its own
+PID namespace). See [`examples/delegate_claude_code.py`](examples/delegate_claude_code.py) and
 [`docs/delegation.md`](docs/delegation.md).
 
 ## Static contracts

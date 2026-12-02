@@ -10,7 +10,8 @@ turns), and checks what the host can claim afterwards. Run it where that spend i
         tests/test_claude_code_live.py
 
 Optional: ``SLIMX_LIVE_CLAUDE_MODEL`` (a model name), ``SLIMX_LIVE_CLAUDE_SCRUB=0`` (turn off the
-CLI's credential scrub for its tools, if this machine cannot run it).
+CLI's credential scrub for its tools, if this machine cannot run it: on Linux it needs bubblewrap).
+A live run is what shows what that scrub's sandbox covers (see ``docs/delegation.md``).
 """
 
 from __future__ import annotations

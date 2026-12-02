@@ -22,8 +22,10 @@ the CLI routes a call there, with the same decision. ``PostToolUse`` and ``PostT
 report each executed call as an action.
 
 **What it cannot see.** A file a ``Bash`` command writes is seen only as that command line; the
-runner's delta check judges it afterwards. Built-in file tools and MCP servers run in the
-harness process, outside any Bash sandbox; nothing here sandboxes Bash. Server-side tools the
+runner's delta check judges it afterwards. This module confines no command itself: with the
+credential scrub on, Claude Code runs the commands it spawns under bubblewrap, and what that
+sandbox allows is the CLI's (only a live run shows it); built-in file tools run in the CLI
+process and the host capability server in the host process, outside it. Server-side tools the
 API runs for the model (``ServerToolUseBlock``) never reach a hook: they are reported as actions
 the host did not decide, which withdraws the ``per_action`` control label. A tool call the stream
 shows that never reached a hook is reported the same way, except one cut off by an interrupt or a
@@ -37,24 +39,39 @@ expanded into a file read that no hook sees.
 cannot keep the parent's variables away. The adapter therefore starts the CLI through a private
 launcher (``cli_path``) that ``exec``\\ s it under ``env -i`` with an explicit list of variable
 *names*: the host's allowlisted environment, the adapter's own variables, the SDK's own control
-variables and the credential names (values never touch disk). The adapter sets ``HOME``,
-``TMPDIR`` and ``CLAUDE_CONFIG_DIR`` to a private directory outside the workspace (transcripts and
-session state never land in the delegated source), ``CLAUDE_CODE_DISABLE_AUTO_MEMORY=1``,
+variables and the credential names (values never touch disk). The adapter sets ``HOME`` and
+``TMPDIR`` to a fresh directory of the session's own and ``CLAUDE_CONFIG_DIR`` to the state
+directory's ``config``, all outside the workspace (transcripts and session state never land in
+the delegated source), ``CLAUDE_CODE_DISABLE_AUTO_MEMORY=1``,
 ``CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1``, ``DISABLE_AUTOUPDATER=1``, and by default
-``CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1``, which asks the CLI to strip its credentials from the
-environment of the tools it spawns (Bash, hooks, MCP stdio servers). The CLI needs its credential
-in its own environment, so only that scrub keeps it from the tools; a host that turns it off
-(``scrub_tool_credentials=False``) lets every command read the credential. The real boundary is
-the surrounding container (see ``docs/delegation.md``).
+``CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1``. With it, Claude Code 2.1.332 (read from its own text) runs
+the commands it spawns inside bubblewrap on Linux, without its credentials and with stand-ins
+over home and repository files, and refuses to run them without bubblewrap, so the adapter
+refuses to start there when ``bwrap`` is not on the harness's ``PATH``
+(:func:`bubblewrap_problem`). A host that turns the scrub off (``scrub_tool_credentials=False``)
+lets every command read the credential. ``env -i`` keeps variables out of the CLI's environment,
+not out of reach: a process of the same user can read ``/proc/<pid>/environ`` of the host process
+that called ``run_delegation``, so that process must hold no secret beyond the harness credential
+(or the CLI must run as another user or in its own PID namespace). The real boundary is the
+surrounding container (see ``docs/delegation.md``). Host variables that configure Claude Code
+itself (``ANTHROPIC_*``, ``CLAUDE*``) are refused; a gateway is ``base_url``, a destination the
+mandate must authorize.
 
-**Resume.** Transcripts live in the private ``CLAUDE_CONFIG_DIR``. With the default temporary
-directory they are deleted when the session ends and the agent does not offer resume. Give
-``state_dir`` (a private directory outside every workspace) to keep them: a later request with
-``resume=<session id>`` and the same workspace path continues that conversation (not its files).
+**State and resume.** One session at a time uses a state directory (a lock); each gets a fresh
+``home``, ``tmp`` and launcher (random name, created with ``O_EXCL | O_NOFOLLOW``) in a directory
+of its own that is removed when it ends. Transcripts live in the shared ``config``. With the
+default temporary directory they are deleted when the session ends and the agent does not offer
+resume. Give ``state_dir`` (this user's own directory outside every workspace) to keep them: each
+session is recorded with its workspace (path, device and inode) and mandate digest, and a later
+request with ``resume=<session id>`` continues that conversation (not its files) only in the same
+workspace under the same mandate (:func:`resume_problem`). The delegate runs as the same user, so
+no directory of that user is out of its reach; these rules stop reuse, not a delegate that
+rewrites the state directory.
 
 **Authentication** stays with the SDK and the CLI: this module reads no credential. The CLI reads
-``ANTHROPIC_API_KEY`` or ``CLAUDE_CODE_OAUTH_TOKEN`` (from ``claude setup-token``) from the
-process environment; stored logins are not used (``HOME`` and the config directory are private).
+``ANTHROPIC_API_KEY`` or ``CLAUDE_CODE_OAUTH_TOKEN`` (from ``claude setup-token``), or
+``ANTHROPIC_AUTH_TOKEN`` for a gateway when named in ``credential_variables``, from the process
+environment; stored logins are not used (``HOME`` and the config directory are private).
 Anthropic's rule for the Agent SDK (agent-sdk overview, read 2026-12-02): "Unless previously
 approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits
 for their products, including agents built on the Claude Agent SDK. Use the API key
@@ -65,6 +82,8 @@ uses API keys; a subscription token is for an operator's own use on their own ma
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import queue
 import re
@@ -72,6 +91,7 @@ import shlex
 import shutil
 import signal
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -199,9 +219,14 @@ SESSION_MARKER: Final = "SLIMX_DELEGATION_SESSION"
 SDK_VERSION: Final = claude_agent_sdk.__version__
 
 # The credential variables the CLI may read from the process environment (names only: this module
-# never reads their values). A host behind a gateway adds e.g. ANTHROPIC_BASE_URL and
-# ANTHROPIC_AUTH_TOKEN through ``credential_variables``.
+# never reads their values). ``credential_variables`` may name only these; a gateway's address is
+# ``base_url``, a destination the mandate must authorize.
 DEFAULT_CREDENTIAL_VARIABLES: tuple[str, ...] = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+CREDENTIAL_VARIABLES: frozenset[str] = frozenset(
+    {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"}
+)
+# Claude Code's own configuration, which the adapter owns: never taken from the host's environment.
+_HARNESS_VARIABLE = re.compile(r"^(?:ANTHROPIC_|CLAUDE)", re.IGNORECASE)
 
 # The variables the SDK's transport sets for the CLI itself (claude-agent-sdk 0.2.189,
 # ``SubprocessCLITransport.connect``); the launcher keeps them.
@@ -510,9 +535,11 @@ def cli_version_problem(version: object) -> str | None:
 # --------------------------------------------------------------------------- confinement
 
 
-@dataclass(frozen=True)
+@dataclass
 class HarnessState:
-    """The private directories one session uses, outside the workspace."""
+    """The private directories one session uses, outside the workspace: the state ``root``
+    (locked for the session), the shared ``config`` (transcripts, kept for resume), and the
+    session's own ``run`` directory holding a fresh ``home``, ``tmp`` and the ``launcher``."""
 
     root: str
     home: str
@@ -520,29 +547,172 @@ class HarnessState:
     config: str
     launcher: str
     temporary: bool
+    run: str
+    lock: int
+
+
+_EXCLUSIVE: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _private_directory(path: str) -> None:
+    """Make ``path`` a directory of this user, mode 0700 (created when missing); a symbolic link,
+    something else, or another user's directory there is refused."""
+    with suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        raise DelegationError(f"the harness state path {path} is a symbolic link")
+    if not stat.S_ISDIR(info.st_mode):
+        raise DelegationError(f"the harness state path {path} is not a directory")
+    if info.st_uid != os.getuid():
+        raise DelegationError(f"the harness state path {path} belongs to another user")
+    os.chmod(path, 0o700)
+
+
+def _lock_state(root: str) -> int:
+    """Hold the state directory's lock for one session; another session holding it is refused."""
+    import fcntl  # POSIX only, like the adapter (it refuses to start elsewhere)
+
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(os.path.join(root, "lock"), flags, 0o600)
+    except OSError as error:
+        raise DelegationError(f"the harness state directory cannot be locked: {error}") from None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        os.close(descriptor)
+        raise DelegationError(
+            "the harness state directory is in use by another session (one at a time)"
+            if isinstance(error, BlockingIOError)
+            else f"the harness state directory cannot be locked: {error}"
+        ) from None
+    return descriptor
 
 
 def prepare_state(state_dir: str | os.PathLike[str] | None, workspace: str) -> HarnessState:
-    """Create (or reuse) the private state directory: ``home``, ``tmp`` and ``config`` inside it,
-    mode 0700, never inside the workspace."""
+    """Lock the private state directory (a temporary one by default) for one session and give the
+    session a fresh directory of its own: ``home``, ``tmp`` and a launcher name nobody chose
+    before, so nothing an earlier session left there is used again. ``config`` (transcripts) is
+    shared by the sessions of one state directory, for resume. Every directory is this user's,
+    mode 0700, never a symbolic link, never inside the workspace.
+
+    The delegate runs as the same user, so it can write here too: no directory of this user is
+    out of its reach. What this prevents is reuse: a later session never starts from a home, a
+    temporary directory or a launcher an earlier one could have changed."""
     temporary = state_dir is None
-    root = tempfile.mkdtemp(prefix="slimx-claude-") if state_dir is None else os.fspath(state_dir)
-    root = os.path.realpath(root)
+    given = tempfile.mkdtemp(prefix="slimx-claude-") if state_dir is None else os.fspath(state_dir)
+    given = os.path.abspath(given)
+    root = os.path.realpath(given)
     if path_inside(workspace, root) or path_inside(root, workspace):
         if temporary:
             shutil.rmtree(root, ignore_errors=True)
         raise DelegationError("the harness state directory must lie outside the workspace")
-    paths = {name: os.path.join(root, name) for name in ("home", "tmp", "config")}
-    for path in (root, *paths.values()):
-        os.makedirs(path, mode=0o700, exist_ok=True)
-        os.chmod(path, 0o700)
+    os.makedirs(os.path.dirname(given), exist_ok=True)
+    _private_directory(given)
+    lock = _lock_state(root)
+    try:
+        for name in ("config", "sessions", "runs"):
+            _private_directory(os.path.join(root, name))
+        run = tempfile.mkdtemp(prefix="run-", dir=os.path.join(root, "runs"))
+        home, tmp = os.path.join(run, "home"), os.path.join(run, "tmp")
+        os.mkdir(home, 0o700)
+        os.mkdir(tmp, 0o700)
+    except BaseException:
+        os.close(lock)
+        if temporary:
+            shutil.rmtree(root, ignore_errors=True)
+        raise
     return HarnessState(
         root,
-        paths["home"],
-        paths["tmp"],
-        paths["config"],
-        os.path.join(root, "launch.sh"),
+        home,
+        tmp,
+        os.path.join(root, "config"),
+        os.path.join(run, f"launch-{uuid.uuid4().hex}.sh"),
         temporary,
+        run,
+        lock,
+    )
+
+
+def release_state(state: HarnessState) -> None:
+    """End a session's use of its state: remove its own directory (the whole state directory
+    when it was temporary) and release the lock. Safe to call twice."""
+    shutil.rmtree(state.root if state.temporary else state.run, ignore_errors=True)
+    if state.lock >= 0:
+        with suppress(OSError):
+            os.close(state.lock)
+        state.lock = -1
+
+
+def _session_record(state: HarnessState, session: str) -> str:
+    name = hashlib.sha256(session.encode("utf-8", "surrogatepass")).hexdigest()
+    return os.path.join(state.root, "sessions", f"{name}.json")
+
+
+def _workspace_identity(workspace: str) -> dict[str, object]:
+    info = os.stat(workspace)
+    return {"workspace": os.path.realpath(workspace), "device": info.st_dev, "inode": info.st_ino}
+
+
+def record_session(state: HarnessState, session: str, request: DelegationRequest) -> None:
+    """Record the workspace (path and identity) and the mandate digest ``session`` ran under, so
+    that resuming it can be checked against them (:func:`resume_problem`)."""
+    record = {
+        "session": session,
+        **_workspace_identity(request.workspace),
+        "mandate_digest": request.mandate_digest,
+    }
+    final = _session_record(state, session)
+    partial = f"{final}.{uuid.uuid4().hex}.partial"
+    with os.fdopen(os.open(partial, _EXCLUSIVE, 0o600), "w", encoding="utf-8") as handle:
+        json.dump(record, handle)
+    os.replace(partial, final)
+
+
+def resume_problem(state: HarnessState, request: DelegationRequest) -> str | None:
+    """Why ``request.resume`` may not continue here, or ``None``: the session must have been
+    recorded in this state directory for the same workspace (path, device and inode, so a
+    directory recreated at the same path is another workspace) under the same mandate."""
+    session = request.resume
+    if session is None:
+        return None
+    shown = redact(session, 80)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        with os.fdopen(os.open(_session_record(state, session), flags), encoding="utf-8") as handle:
+            record: object = json.loads(handle.read(65536))
+    except FileNotFoundError:
+        return (
+            f"there is no record of session {shown} in this state directory; only a session "
+            "started with it can be resumed"
+        )
+    except (OSError, ValueError):
+        record = None
+    if not isinstance(record, dict) or record.get("session") != session:
+        return f"the record of session {shown} cannot be read"
+    identity = _workspace_identity(request.workspace)
+    if {key: record.get(key) for key in identity} != identity:
+        return f"session {shown} was started for another workspace; it continues only there"
+    if record.get("mandate_digest") != request.mandate_digest:
+        return f"session {shown} was started under another mandate; it continues only under it"
+    return None
+
+
+def bubblewrap_problem(path: str, *, platform: str | None = None) -> str | None:
+    """Why Claude Code cannot scrub its credentials from the tools it spawns, or ``None``. On Linux
+    the scrub (``CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1``) runs those tools inside bubblewrap, and the
+    CLI refuses to run them without it ("bubblewrap is required for subprocess env scrubbing and
+    isolation", Claude Code 2.1.332); ``path`` is the harness's ``PATH``."""
+    if not (platform or sys.platform).startswith("linux"):
+        return None
+    if shutil.which("bwrap", path=path) is not None:
+        return None
+    return (
+        "the credential scrub (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB) needs bubblewrap (bwrap) on the "
+        "harness's PATH on Linux: Claude Code runs the tools it spawns inside it and refuses to "
+        "run them without it. Install bubblewrap, or pass scrub_tool_credentials=False knowing "
+        "that every command can then read the harness's credential"
     )
 
 
@@ -552,10 +722,19 @@ def harness_environment(
     *,
     scrub_tool_credentials: bool,
     marker: str = "",
+    base_url: str | None = None,
 ) -> dict[str, str]:
     """The environment given to the CLI as ``options.env``: the host's allowlisted variables and
-    the adapter's own, with the session's ``marker`` (:data:`SESSION_MARKER`) when given. Never a
-    credential (those stay in the process environment, by name)."""
+    the adapter's own, with the session's ``marker`` (:data:`SESSION_MARKER`) when given and
+    ``ANTHROPIC_BASE_URL`` when a ``base_url`` is. Never a credential (those stay in the process
+    environment, by name). A host variable that configures Claude Code itself (``ANTHROPIC_*``,
+    ``CLAUDE*``) or carries the marker is refused: the adapter owns those."""
+    for name in environment:
+        if _HARNESS_VARIABLE.match(name) or name == SESSION_MARKER:
+            raise DelegationError(
+                f"{name} configures Claude Code itself, which the adapter owns "
+                "(a gateway is base_url=, which the mandate must authorize)"
+            )
     owned = {
         "HOME": state.home,
         "TMPDIR": state.tmp,
@@ -568,6 +747,8 @@ def harness_environment(
     }
     if marker:
         owned[SESSION_MARKER] = marker
+    if base_url is not None:
+        owned["ANTHROPIC_BASE_URL"] = base_url
     env = {name: value for name, value in environment.items() if name not in owned}
     env.setdefault("PATH", os.defpath)
     env.update(owned)
@@ -599,9 +780,13 @@ def write_launcher(
     *,
     setsid: str | None = None,
 ) -> str:
-    with open(state.launcher, "w", encoding="utf-8") as handle:
-        handle.write(launcher_script(env_binary, cli, keep, setsid=setsid))
-    os.chmod(state.launcher, stat.S_IRWXU)
+    """Write the launcher at ``state.launcher`` (a random name in the session's own directory),
+    mode 0700. It is created exclusively: a file or a symbolic link already there is an error,
+    never written through."""
+    text = launcher_script(env_binary, cli, keep, setsid=setsid)
+    with os.fdopen(os.open(state.launcher, _EXCLUSIVE, stat.S_IRWXU), "w", encoding="utf-8") as out:
+        os.fchmod(out.fileno(), stat.S_IRWXU)
+        out.write(text)
     return state.launcher
 
 
@@ -791,11 +976,14 @@ class ClaudeCodeAgent:
 
     ``state_dir``: a private directory outside every workspace that keeps transcripts so a later
     request can resume (default: a temporary directory removed after each session, and no
-    resume). ``cli_path``: the Claude Code executable (default: the one bundled in the SDK wheel;
-    the adapter never falls back to one found on ``PATH``). ``credential_variables``: the names
-    of the variables the CLI may read its credential from. ``decision_timeout``: seconds the CLI
-    waits for the host's decision before the hook fails, which blocks the call. ``client_factory``
-    replaces ``ClaudeSDKClient`` (tests).
+    resume); one session at a time may use it. ``cli_path``: the Claude Code executable (default:
+    the one bundled in the SDK wheel; the adapter never falls back to one found on ``PATH``).
+    ``credential_variables``: which of :data:`CREDENTIAL_VARIABLES` the CLI may read its
+    credential from. ``scrub_tool_credentials``: ask the CLI to keep its credential from the tools
+    it spawns (on Linux it needs bubblewrap). ``base_url``: a gateway the CLI sends its model
+    traffic to instead of Anthropic's API, a destination the mandate must authorize.
+    ``decision_timeout``: seconds the CLI waits for the host's decision before the hook fails,
+    which blocks the call. ``client_factory`` replaces ``ClaudeSDKClient`` (tests).
     """
 
     name: Final = AGENT_NAME
@@ -807,16 +995,27 @@ class ClaudeCodeAgent:
         cli_path: str | os.PathLike[str] | None = None,
         credential_variables: Sequence[str] = DEFAULT_CREDENTIAL_VARIABLES,
         scrub_tool_credentials: bool = True,
+        base_url: str | None = None,
         decision_timeout: float = 600.0,
         client_factory: ClientFactory | None = None,
     ) -> None:
         for name in credential_variables:
-            if not isinstance(name, str) or not _ENV_NAME.match(name):
-                raise DelegationError(f"{name!r} is not an environment variable name")
+            if name not in CREDENTIAL_VARIABLES:
+                raise DelegationError(
+                    f"{name!r} is not one of Claude Code's credential variables "
+                    f"({', '.join(sorted(CREDENTIAL_VARIABLES))}); a gateway is base_url=, "
+                    "which the mandate must authorize"
+                )
+        if base_url is not None and url_destination(base_url) is None:
+            raise DelegationError(
+                "base_url must be an http(s) URL every parser reads the same way "
+                "(no userinfo, percent-encoding or backslash)"
+            )
         self._state_dir = None if state_dir is None else os.fspath(state_dir)
         self._cli_path = None if cli_path is None else os.fspath(cli_path)
         self._credentials = tuple(credential_variables)
         self._scrub = scrub_tool_credentials
+        self._base_url = base_url
         self._decision_timeout = decision_timeout
         self._factory: ClientFactory = client_factory or ClaudeSDKClient
 
@@ -831,6 +1030,7 @@ class ClaudeCodeAgent:
             action_events=True,
             host_tools=True,
             structured_output=True,
+            model_endpoints=() if self._base_url is None else (self._base_url,),
         )
 
     def _cli(self) -> str:
@@ -870,10 +1070,21 @@ class ClaudeCodeAgent:
         if env_binary is None:
             raise DelegationError("the launcher needs /usr/bin/env")
         cli = self._cli()
+        if self._scrub:
+            problem = bubblewrap_problem(environment.get("PATH") or os.defpath)
+            if problem is not None:
+                raise DelegationUnsupported(problem)
         state = prepare_state(self._state_dir, request.workspace)
         try:
+            refusal = resume_problem(state, request)
+            if refusal is not None:
+                raise DelegationError(refusal)
             env = harness_environment(
-                environment, state, scrub_tool_credentials=self._scrub, marker=uuid.uuid4().hex
+                environment,
+                state,
+                scrub_tool_credentials=self._scrub,
+                marker=uuid.uuid4().hex,
+                base_url=self._base_url,
             )
             keep = [*env, *SDK_PROCESS_VARIABLES, *self._credentials]
             setsid = shutil.which("setsid", path="/usr/bin:/bin")
@@ -890,8 +1101,7 @@ class ClaudeCodeAgent:
                 decision_timeout=self._decision_timeout,
             )
         except BaseException:
-            if state.temporary:
-                shutil.rmtree(state.root, ignore_errors=True)
+            release_state(state)
             raise
         session.begin()
         return session
@@ -935,6 +1145,7 @@ class ClaudeCodeSession:
         self._tool_errors: dict[str, bool] = {}  # tool-use id -> whether its result was an error
         self._message_tokens: dict[str, int] = {}
         self._session_id = request.resume or ""
+        self._recorded: set[str] = set()
         self._model = ""
         self._assistant_error: str | None = None
         self._refusal: str | None = None  # set when the session must end at once (old CLI)
@@ -1178,8 +1389,8 @@ class ClaudeCodeSession:
             # left running is killed, so no late write lands after the delta is computed.
             with suppress(Exception):
                 reap_session_processes(self._marker)
-            if self._state.temporary:
-                shutil.rmtree(self._state.root, ignore_errors=True)
+            self._record()
+            release_state(self._state)
         with self._lock:
             self._accepting = False
             untaken = [
@@ -1195,6 +1406,16 @@ class ClaudeCodeSession:
             )
         self._result = result
         self._done.set()
+
+    def _record(self) -> None:
+        """Record the session (with a kept state directory) for a later resume to be checked
+        against: its workspace and mandate. A record that cannot be written only means no resume."""
+        session = self._session_id
+        if self._state.temporary or not session or session in self._recorded:
+            return
+        with suppress(OSError):
+            record_session(self._state, session, self.request)
+            self._recorded.add(session)
 
     def _labels(self) -> tuple[str, str]:
         if self._connected:
@@ -1328,6 +1549,7 @@ class ClaudeCodeSession:
         if isinstance(message, SystemMessage) and message.subtype == "init":
             data = message.data
             self._session_id = str(data.get("session_id") or self._session_id)
+            self._record()
             self._model = str(data.get("model") or "")
             version = str(data.get("claude_code_version") or "")
             self._emit(StartedEvent(self._session_id, AGENT_NAME, version, self._model))
@@ -1431,6 +1653,7 @@ class ClaudeCodeSession:
 
 __all__ = [
     "AGENT_NAME",
+    "CREDENTIAL_VARIABLES",
     "DEFAULT_CREDENTIAL_VARIABLES",
     "HOOK_FIELDS",
     "HOST_SERVER",
@@ -1439,12 +1662,16 @@ __all__ = [
     "ClaudeCodeAgent",
     "ClaudeCodeSession",
     "HarnessState",
+    "bubblewrap_problem",
     "classify",
     "error_for",
     "harness_environment",
     "launcher_script",
     "objective_prompt",
     "prepare_state",
+    "record_session",
+    "release_state",
+    "resume_problem",
     "system_instructions",
     "usage_from_result",
 ]

@@ -581,6 +581,24 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     result that names no message proves nothing), and before its result kills what it left
     running (the CLI runs in its own session with a per-session marker;
     `reap_session_processes`).
+  - The tools' environment takes exact names only; a variable that changes how programs load or
+    start, where traffic goes, which certificates are trusted or how a harness behaves is
+    refused unless the host also names it in `unsafe_env` (`unsafe_variable`); a proxy or
+    base-URL variable, and each of an agent's new `AgentCapabilities.model_endpoints`, must
+    point at a destination the mandate authorizes.
+  - Claude Code: `credential_variables` may name only `ANTHROPIC_API_KEY`,
+    `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_AUTH_TOKEN`; host variables named `ANTHROPIC_*` or
+    `CLAUDE*` are refused; a gateway is the new `base_url=` (a model endpoint the mandate must
+    authorize). With the credential scrub on (the default), the adapter refuses to start on
+    Linux without `bwrap`, which Claude Code needs for it.
+  - Claude Code state: one session at a time per state directory (a lock); a fresh `home` and
+    `tmp` per session; the launcher created exclusively (`O_EXCL | O_NOFOLLOW`) under a random
+    name; a symbolic-link or another user's state path refused; `resume` continues only a session
+    recorded for the same workspace (path, device, inode) and mandate digest.
+  - Documentation corrected: `env -i` does not keep secrets from commands (a same-user process
+    reads `/proc/<pid>/environ` of the calling host process), with the deployment rule that
+    follows; what the credential scrub really does (bubblewrap) and what only a live run shows;
+    and the limits that remain recorded in `docs/delegation.md`.
 
 ### Changed
 

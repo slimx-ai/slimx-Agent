@@ -27,7 +27,7 @@ is `None` and stays `None`: the runner never invents one.
 
 An adapter implements `ExternalAgent`: a `name`, static `AgentCapabilities` (guidance while
 running, interrupt, resume, `approvals`: `per_action` | `escalations_only` | `none`,
-changed input, per-action events, host tools, structured output), and
+changed input, per-action events, host tools, structured output, `model_endpoints`), and
 `start(request, decide, emit, *, environment, invoke) -> DelegateSession`. `decide(action)` is
 the host's answer for an action the harness is about to take (`ActionDecision.allow()`,
 `deny(reason)`, or `allow_with_input(...)` where the harness supports it); `emit` receives events;
@@ -74,8 +74,16 @@ environment bound the rest.
 
 1. resolves the workspace, sets the request's authority text and mandate digest from the mandate,
    and caps the budget by the mandate's budgets and by what the parent run has left (below);
-2. builds the tools' environment from an explicit allowlist (default `PATH`, `LANG`, `LC_ALL`,
-   `LC_CTYPE`, `TZ`, `TERM`) and refuses a credential-like name in it;
+2. builds the tools' environment from an allowlist of exact names (default `PATH`, `LANG`,
+   `LC_ALL`, `LC_CTYPE`, `TZ`, `TERM`) and refuses a credential-like name in it. A name that
+   changes how programs load or start (`LD_*`, `DYLD_*`, `NODE_*`, `PYTHON*`, `PERL*`, `RUBY*`,
+   `GIT_*`, `BASH_ENV`, `ENV`, `JAVA_TOOL_OPTIONS` ...), where traffic goes (`*_PROXY`,
+   `*_URL`, `*_ENDPOINT`, `DOCKER_HOST`), which certificates are trusted (`SSL_CERT_*`,
+   `*CA_BUNDLE*`) or how a harness behaves (`ANTHROPIC_*`, `CLAUDE*`, `OPENAI_*`, `CODEX_*`) is
+   refused unless the host names it again in `unsafe_env` (`unsafe_variable` says why; the list
+   is not exhaustive, the allowlist is the control). A proxy or base-URL variable that does pass,
+   and each of the agent's `model_endpoints` (a gateway its harness talks to instead of the
+   provider's API), must point at a destination the mandate's scope names, or nothing starts;
 3. inspects the workspace (path → content digest, executable bit, link target; `.git` included;
    nothing followed through a symbolic link), iteratively and under `SnapshotLimits` (depth,
    entries, bytes hashed); an inspection that cannot see everything, or that meets an entry it
@@ -180,32 +188,65 @@ once as `start_failed`. An older custom CLI may already have expanded an `@path`
 prompt by then; the prompt is the host's own text.
 
 **What it cannot see or stop.** A file a `Bash` command writes is seen only as that command line;
-the runner's delta check judges it afterwards, and only the container limits what a command does
-outside the workspace. Nothing here sandboxes Bash, and built-in file tools and MCP servers run in
-the harness process. Server-side tools the API runs for the model never reach a hook: they are
-reported as undecided actions, which withdraws `per_action`. A tool call the stream shows that
-never reached a hook is reported the same way (except one cut off by an interrupt or close before
-it produced a successful result). A managed policy file on the machine still applies. The labels
-are `per_action` / `per_action` only for a session that connected with the hooks registered;
-otherwise `environment_only` / `final_only`.
+the runner's delta check judges it afterwards. The adapter itself confines no command: with the
+credential scrub on (the default, below) Claude Code runs the commands it spawns inside
+bubblewrap, and what that sandbox allows is the CLI's, not the host's; otherwise only the
+container limits what a command does outside the workspace. Built-in file tools run in the CLI
+process and the host capability server in the host process, outside any such sandbox (their
+paths are decided by the hook). Server-side tools the API runs for the model never reach a hook:
+they are reported as undecided actions, which withdraws `per_action`. A tool call the stream
+shows that never reached a hook is reported the same way (except one cut off by an interrupt or
+close before it produced a successful result). A managed policy file on the machine still
+applies. The labels are `per_action` / `per_action` only for a session that connected with the
+hooks registered; otherwise `environment_only` / `final_only`.
 
 **Environment.** The SDK merges `options.env` over the whole parent environment
 (`SubprocessCLITransport.connect`: `{**os.environ, ..., **options.env}`), so `env` alone cannot
 keep the parent's variables from the harness. The adapter therefore points `cli_path` at a private
 launcher that `exec`s the CLI under `env -i` with an explicit list of variable names: the runner's
 allowlisted environment, the adapter's own variables, the SDK's control variables and the
-credential names. Values are never written to disk. The adapter sets:
+credential names (only `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_AUTH_TOKEN`
+may be named). Values are never written to disk. A host variable that configures Claude Code
+itself (`ANTHROPIC_*`, `CLAUDE*`) is refused even when the runner let it through: a gateway is
+`base_url=`, which sets `ANTHROPIC_BASE_URL` and is one of the agent's `model_endpoints`, so the
+mandate must authorize its destination. The adapter sets:
 
-- `HOME`, `TMPDIR` and `CLAUDE_CONFIG_DIR` to a private state directory (mode 0700) outside the
-  workspace, so transcripts, `~/.claude.json` and session state never land in the delegated
-  source and the operator's own Claude configuration and stored logins are never read;
+- `HOME` and `TMPDIR` to a fresh directory of the session's own and `CLAUDE_CONFIG_DIR` to the
+  state directory's `config` (below), all mode 0700 and outside the workspace, so transcripts,
+  `~/.claude.json` and session state never land in the delegated source and the operator's own
+  Claude configuration and stored logins are never read;
 - `setting_sources=[]` (no user, project or local settings, `CLAUDE.md` or skills),
   `strict_mcp_config`, `verbatim_prompts` (an `@path` in the objective is never expanded);
 - `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
   `DISABLE_AUTOUPDATER=1`;
-- `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` (default; `scrub_tool_credentials=False` turns it off):
-  the CLI strips its credentials from the environment of the tools it spawns. The CLI needs its
-  credential in its own environment, so this scrub is the only thing keeping it from `Bash`.
+- `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` (default; `scrub_tool_credentials=False` turns it off).
+  What the bundled Claude Code 2.1.332 does with it, read from its own text: on Linux it runs the
+  commands it spawns inside bubblewrap (its sandbox code passes `bwrap` `--unshare-pid`, a fresh
+  `--proc /proc`, `--new-session` and `--die-with-parent`, with read-only binds, and its scrub
+  mode puts stand-ins over home and repository files such as `.bashrc`, `.gitconfig`, `.npmrc`,
+  `.netrc`, `.git/hooks` and `.git/config`), keeps its credentials out of their environment, and
+  forces the default permission mode; it refuses to run them without bubblewrap ("bubblewrap is
+  required for subprocess env scrubbing and isolation"). So the adapter refuses to start
+  (`DelegationUnsupported`) on Linux when the scrub is on and `bwrap` is not on the harness's
+  `PATH` (a `sandbox.bwrapPath` in managed settings is not seen). Only a live run shows what that
+  sandbox really covers: which tools run inside it (background commands, hooks, MCP stdio
+  servers), what its binds let a command read or write, and whether its PID namespace keeps a
+  command from the `/proc` of the CLI and the host. With the scrub off, every command can read
+  the credential.
+
+**Secrets of the calling process.** `env -i` keeps the parent's variables out of the CLI's
+environment, not out of reach: on Linux any process can read `/proc/<pid>/environ` (the
+environment a process was started with) of every process of the same user, the host Python
+process that called `run_delegation`, the launcher and the CLI included, and where ptrace is
+allowed (Yama `ptrace_scope` 0) their memory as well. The deployment rule follows: the process
+that calls `run_delegation` holds no secret beyond the harness credential (run it in a container
+or as a user of its own, started with only what it needs), or the CLI runs as another user, or in
+a PID namespace of its own. The adapter does not offer the SDK's `user=` option: the SDK passes
+it to `subprocess` (`user=`, a `setreuid()` in the child), which needs a privileged caller
+(`CAP_SETUID`, in practice root), keeps the caller's group and supplementary groups (no `group=`
+is passed), and leaves the other user without access to the adapter's private (0700) state
+directory and launcher. The scrub's bubblewrap PID namespace, if a live run confirms it, hides
+other processes from the commands it wraps, not from the CLI or its file tools.
 
 What a surrounding container must still do: run the harness as an unprivileged user with an
 exact copy of the authorized source and nothing else of the host's filesystem, network limited
@@ -218,18 +259,34 @@ adapter hands back its result, and so before the runner's final inspection, it k
 process of this user that carries the marker or belongs to a session such a process belongs to
 (never the caller's own session), then waits for them to go (Linux: it reads `/proc`). What can
 remain: a process that both cleared its environment and left the session, a process of another
-user, and anything on a system without `/proc`. Guidance is tracked by message id: a turn's
-result must name the guidance (`user_message_uuids`) to count it as taken in; a result that names
-nothing proves nothing, and guidance still outstanding when the session ends is reported
-undelivered.
+user, and anything on a system without `/proc`. Commands the scrub's bubblewrap starts are in a
+session of their own; they are found by the marker unless the sandbox drops it, and
+`--die-with-parent` ends them with the CLI (a live run shows which). Guidance is tracked by
+message id: a turn's result must name the guidance (`user_message_uuids`) to count it as taken
+in; a result that names nothing proves nothing, and guidance still outstanding when the session
+ends is reported undelivered.
 
-**Resume.** With the default temporary state directory, transcripts are deleted when the session
-ends and the agent offers no resume. With `state_dir=` (private, outside every workspace) a later
-request with `resume=<session id>` and the same workspace path continues that conversation, not
-its files.
+**State and resume.** With the default temporary state directory, transcripts are deleted when
+the session ends and the agent offers no resume. With `state_dir=` (this user's own directory,
+never a symbolic link, outside every workspace) they are kept in its `config`, and:
+
+- one session at a time uses it (a lock; a second session fails to start with "in use");
+- each session gets a fresh `home` and `tmp` in a directory of its own, removed when it ends, and
+  a launcher written exclusively (`O_EXCL | O_NOFOLLOW`) under a random name there, so no session
+  starts from a home, a temporary directory or a launcher an earlier one could have changed;
+- each session is recorded with its workspace (path, device and inode) and the mandate's digest,
+  and `resume=<session id>` continues only a recorded session, in the same workspace (a directory
+  recreated at the same path is another one), under the same mandate; it continues that
+  conversation, not its files.
+
+The delegate runs as the same user as the adapter, so no directory of that user is out of its
+reach: a command can still change the shared `config`, the session records or the state
+directory while it runs. These rules stop reuse and mix-ups between sessions, not a delegate
+that rewrites the state directory; the container (or another user) is the boundary for that.
 
 **Authentication** stays with the SDK and the CLI, which read `ANTHROPIC_API_KEY` or
-`CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) from the process environment. Anthropic's
+`CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), or `ANTHROPIC_AUTH_TOKEN` for a gateway
+when the host names it in `credential_variables`, from the process environment. Anthropic's
 rule for the Agent SDK: "Unless previously approved, Anthropic does not allow third party
 developers to offer claude.ai login or rate limits for their products, including agents built on
 the Claude Agent SDK. Use the API key authentication methods described in the Quickstart
@@ -270,5 +327,20 @@ environment is confined with a dedicated `CODEX_HOME` and `shell_environment_pol
 - Paths are matched literally and case-sensitively, as in the engine.
 - It does not account for the parent run by itself: the parent passes its `RemainingBudget` and
   subtracts the result's `consumed`. Token and cost limits bind only as far as the harness
-  reports usage while it runs.
+  reports usage while it runs; a figure over its limit at the end fails the result after the
+  fact.
 - Redaction of logged text is a best effort for logs, never a boundary.
+- The delta compares two inspections, so it cannot see a file created and deleted during the
+  run, a file changed and changed back, a permission change other than the executable bit, or
+  writes made through a hard link to a file outside the workspace (the link is inspected as an
+  ordinary file; what it shares with is not). Writes after the final inspection by a process the
+  reaping missed (one that cleared its environment and left its session, or another user's) are
+  not seen either. Inspection is bounded by `SnapshotLimits` (entries, depth, bytes hashed), not
+  by a clock.
+- An allowed command is not a safe command (see the policy): the allowed-command list says which
+  programs may start, not what they read, write or run.
+- Claude Code: the SDK's message parser drops content-block types it does not know, so a
+  server-side tool of a newer kind could go unreported and leave `per_action` standing; a tool
+  call that an interrupt or a close cut off before any decision, and that shows no successful
+  result, is taken as never run (if the harness ran it anyway, only the delta sees its file
+  changes).

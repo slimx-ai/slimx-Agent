@@ -214,6 +214,42 @@ _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _CREDENTIAL_NAME = re.compile(
     r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH|COOKIE|SESSION", re.IGNORECASE
 )
+# Variables that change how programs are loaded or started, where network traffic goes, which
+# certificates are trusted, or how an agent harness itself behaves (matched without regard to
+# case). An allowlist naming one is refused unless the host names it again as unsafe, on purpose.
+# Not exhaustive: the allowlist is the control, and this catches the well-known ways a variable
+# turns a harmless command into another program or another destination.
+_UNSAFE_VARIABLES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"^(?:LD_|DYLD_)|^(?:GCONV_PATH|GLIBC_TUNABLES)$", re.IGNORECASE),
+        "changes how programs are loaded",
+    ),
+    (
+        re.compile(
+            r"^(?:NODE_|PYTHON|PERL|RUBY|GIT_|NPM_CONFIG_|PIP_|BASH_FUNC_)"
+            r"|^(?:JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|BASH_ENV|ENV|SHELLOPTS"
+            r"|BASHOPTS|PS4|PROMPT_COMMAND|IFS|CDPATH)$",
+            re.IGNORECASE,
+        ),
+        "changes how an interpreter, a shell or a tool starts",
+    ),
+    (re.compile(r"_PROXY$", re.IGNORECASE), "routes network traffic"),
+    (
+        re.compile(r"_URL$|_ENDPOINT$|^DOCKER_HOST$", re.IGNORECASE),
+        "names a network endpoint",
+    ),
+    (
+        re.compile(r"^SSL_CERT_(?:FILE|DIR)$|CA_BUNDLE|CA_CERTS", re.IGNORECASE),
+        "changes which certificates are trusted",
+    ),
+    (
+        re.compile(r"^(?:ANTHROPIC_|CLAUDE|OPENAI_|CODEX_)", re.IGNORECASE),
+        "configures an agent harness, which its adapter owns",
+    ),
+)
+# Variables whose value is where traffic goes: a proxy, or a base URL that replaces a provider's
+# (``NO_PROXY`` lists hosts instead).
+_TRAFFIC_VARIABLE = re.compile(r"^(?!NO_PROXY$).*(?:_PROXY|_BASE_URL)$", re.IGNORECASE)
 _POLL_SECONDS: Final = 0.05
 
 # A URL is named only when every parser reads it the same way: printable ASCII without a space or
@@ -896,7 +932,9 @@ class AgentCapabilities:
 
     ``approvals``: which actions the host can decide (``per_action``, ``escalations_only`` or
     ``none``); ``action_events``: whether individual actions are observed as they happen;
-    ``changed_input``: whether an allowed action may run with input the host changed."""
+    ``changed_input``: whether an allowed action may run with input the host changed;
+    ``model_endpoints``: URLs the harness sends its model traffic to in place of its provider's
+    default (a gateway), each a destination the mandate must authorize before a session starts."""
 
     guidance: bool = False
     interrupt: bool = False
@@ -906,10 +944,14 @@ class AgentCapabilities:
     action_events: bool = False
     host_tools: bool = False
     structured_output: bool = False
+    model_endpoints: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.approvals not in APPROVALS:
             raise ValueError("approvals must be per_action, escalations_only or none")
+        endpoints: object = self.model_endpoints
+        if not isinstance(endpoints, tuple) or not all(isinstance(u, str) for u in endpoints):
+            raise TypeError("model_endpoints must be a tuple of URLs")
 
     @property
     def control_ceiling(self) -> str:
@@ -1440,23 +1482,63 @@ def workspace_delta(
 # --------------------------------------------------------------------------- the runner
 
 
+def unsafe_variable(name: str) -> str | None:
+    """Why passing the variable ``name`` to a harness is unsafe (it changes how programs load or
+    start, where traffic goes, which certificates are trusted, or how the harness behaves), or
+    ``None``."""
+    for pattern, why in _UNSAFE_VARIABLES:
+        if pattern.search(name):
+            return why
+    return None
+
+
+def _names(names: Collection[str], what: str) -> tuple[str, ...]:
+    if isinstance(names, str) or not isinstance(names, Collection):
+        raise DelegationError(f"{what} is a collection of exact variable names, not one string")
+    for name in names:
+        if not isinstance(name, str) or not _ENV_NAME.match(name):
+            raise DelegationError(f"{name!r} is not an environment variable name")
+    return tuple(names)
+
+
 def delegation_environment(
     allowlist: Collection[str] = DEFAULT_ENV_ALLOWLIST,
     environ: Mapping[str, str] | None = None,
+    *,
+    unsafe: Collection[str] = (),
 ) -> dict[str, str]:
-    """The part of the parent environment an adapter may pass to its harness's tools: the names
-    in ``allowlist`` that are set, and nothing else. A credential-like name in the allowlist is
-    refused: the adapter owns its own authentication."""
+    """The part of the parent environment an adapter may pass to its harness's tools: the exact
+    names in ``allowlist`` that are set, and nothing else. A credential-like name is refused (the
+    adapter owns its own authentication), and so is a name :func:`unsafe_variable` describes
+    unless the host names it in ``unsafe`` as well, on purpose."""
     source = os.environ if environ is None else environ
-    for name in allowlist:
-        if not isinstance(name, str) or not _ENV_NAME.match(name):
-            raise DelegationError(f"{name!r} is not an environment variable name")
+    names = _names(allowlist, "the environment allowlist")
+    deliberate = frozenset(_names(unsafe, "the unsafe variable list"))
+    for name in names:
         if _CREDENTIAL_NAME.search(name):
             raise DelegationError(
                 f"{name} looks like a credential; credentials never reach a delegate's tools "
                 "(the adapter owns its own authentication)"
             )
-    return {name: source[name] for name in allowlist if name in source}
+        why = unsafe_variable(name)
+        if why is not None and name not in deliberate:
+            raise DelegationError(
+                f"{name} {why}; name it among the unsafe variables too to pass it on purpose"
+            )
+    return {name: source[name] for name in names if name in source}
+
+
+def _authorized_destination(what: str, url: str, mandate: Mandate) -> None:
+    """Refuse ``url`` (where ``what`` sends traffic) unless the mandate's scope names its
+    destination exactly."""
+    destination = url_destination(url)
+    if destination is None:
+        raise DelegationError(f"{what} does not hold a URL every parser reads the same way")
+    if destination not in mandate.scope.destinations:
+        raise DelegationError(
+            f"{what} sends traffic to {destination}, which the mandate does not authorize as a "
+            "destination"
+        )
 
 
 def _capped[N: (int, float)](own: N | None, parent: N | None) -> N | None:
@@ -1898,6 +1980,7 @@ def start_delegation(
     interrupt_grace: float = 30.0,
     remaining: RemainingBudget | None = None,
     snapshot_limits: SnapshotLimits | None = None,
+    unsafe_env: Collection[str] = (),
 ) -> DelegationRun:
     """Start one delegation and return its :class:`DelegationRun`.
 
@@ -1905,9 +1988,12 @@ def start_delegation(
     ``authority`` and ``mandate_digest`` are set from it, and its budget is capped by it and by
     ``remaining``, what the parent run has left (:func:`effective_budget`; the result's
     ``consumed`` is what to subtract, :func:`remaining_after`). Every offered capability needs a
-    host ``handler``. ``environ`` (default ``os.environ``) is read only through
-    ``env_allowlist``. The workspace is inspected before the agent starts, under
-    ``snapshot_limits``; an inspection that cannot see everything refuses to start."""
+    host ``handler``. ``environ`` (default ``os.environ``) is read only through the exact names
+    in ``env_allowlist``; a name :func:`unsafe_variable` describes must also be in
+    ``unsafe_env``, and a proxy or base-URL variable, like each of the agent's
+    ``model_endpoints``, must point at a destination the mandate's scope names. The workspace is
+    inspected before the agent starts, under ``snapshot_limits``; an inspection that cannot see
+    everything refuses to start."""
     root = os.path.realpath(request.workspace)
     if not os.path.isdir(root):
         raise DelegationError("the delegated workspace must be an existing directory")
@@ -1925,7 +2011,12 @@ def start_delegation(
         raise DelegationUnsupported(f"{agent.name} cannot return structured output")
     if request.capabilities and not capabilities.host_tools:
         raise DelegationUnsupported(f"{agent.name} cannot call host capabilities")
-    environment = delegation_environment(env_allowlist, environ)
+    environment = delegation_environment(env_allowlist, environ, unsafe=unsafe_env)
+    for name, value in environment.items():
+        if _TRAFFIC_VARIABLE.search(name):
+            _authorized_destination(name, value, mandate)
+    for endpoint in capabilities.model_endpoints:
+        _authorized_destination(f"{agent.name}'s model endpoint", endpoint, mandate)
     policy = DelegatePolicy(
         mandate,
         root,
@@ -1966,6 +2057,7 @@ def run_delegation(
     interrupt_grace: float = 30.0,
     remaining: RemainingBudget | None = None,
     snapshot_limits: SnapshotLimits | None = None,
+    unsafe_env: Collection[str] = (),
 ) -> DelegationOutcome:
     """Run one delegation to its end (:func:`start_delegation`, then
     :meth:`DelegationRun.wait`): the result (``failed`` when the delta holds a change the policy
@@ -1985,6 +2077,7 @@ def run_delegation(
         interrupt_grace=interrupt_grace,
         remaining=remaining,
         snapshot_limits=snapshot_limits,
+        unsafe_env=unsafe_env,
     ).wait()
 
 
