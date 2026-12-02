@@ -76,8 +76,10 @@ environment bound the rest.
    and caps the budget by the mandate's budgets and by what the parent run has left (below);
 2. builds the tools' environment from an explicit allowlist (default `PATH`, `LANG`, `LC_ALL`,
    `LC_CTYPE`, `TZ`, `TERM`) and refuses a credential-like name in it;
-3. snapshots the workspace (path → content digest, executable bit, link target; `.git` included;
-   nothing followed through a symbolic link);
+3. inspects the workspace (path → content digest, executable bit, link target; `.git` included;
+   nothing followed through a symbolic link), iteratively and under `SnapshotLimits` (depth,
+   entries, bytes hashed); an inspection that cannot see everything, or that meets an entry it
+   cannot inspect, refuses to start;
 4. starts the session with the policy as `decide`, records every decision, refusal and event
    (bounded and redacted), and routes capability calls to host handlers, checking each call
    against the capability's schema again;
@@ -88,17 +90,28 @@ environment bound the rest.
    observed (actions in flight may overshoot, and are reported);
 6. computes the delta from the directory (created, modified, deleted, with digests), never from
    the harness's report, and checks every change again: a non-canonical path, something that is
-   neither a file nor a symbolic link, a link pointing outside the workspace, or a change the
+   neither a file nor a symbolic link, an entry it could not inspect (a file that vanished while
+   it looked, an unlistable directory), a link pointing outside the workspace, or a change the
    file rule or the level gate would have asked about (unless a person approved that file) is a
    violation. A violation marks the result `failed` (`policy_violation`) and the delta stays in
-   the workspace for inspection;
-7. completes the result from its own records and lowers each label: `control` never above the
+   the workspace for inspection. The inspection never raises: past a cap it stops, the result is
+   `failed` (`inspection_incomplete`, "the workspace could not be fully inspected"), and the
+   delta and violations cover what was inspected (an incomplete inspection reports no deletions,
+   since a path it did not reach cannot be told from a deleted one);
+7. checks the final usage against `max_tokens` and `max_cost`: a figure over its limit is
+   recorded (`over_budget`, a `budget_exhausted` event naming whether it was reported or
+   estimated), and a session that otherwise completed is `failed` (`over_budget`). For a harness
+   that reports cost only at the end (Claude Code), the cost budget is checked after the fact
+   here; the harness's own `max_budget_usd` is the mid-run stop, and it is an estimate;
+8. completes the result from its own records and lowers each label: `control` never above the
    agent's static ceiling, and `per_action` only when every observed action matches a decision
    the runner made (an adapter's own claim is not proof); `observation` never above the agent's
    ceiling.
 
 Guidance is never silently dropped: when the agent cannot take guidance while it runs, or the
-session has ended, the runner records the refusal and raises `GuidanceRefused`.
+session has ended, the runner records the refusal and raises `GuidanceRefused`. A `guidance`
+event with `delivered: true` means the guidance was handed to the agent; an agent whose session
+ends without confirming it took the guidance in reports a second event with `delivered: false`.
 
 ## Budgets and the parent run
 
@@ -198,6 +211,17 @@ What a surrounding container must still do: run the harness as an unprivileged u
 exact copy of the authorized source and nothing else of the host's filesystem, network limited
 to the model endpoint (and the host's MCP endpoint, if any), CPU, memory and time limits, and no
 managed Claude Code policy it did not choose.
+
+**After the session.** The launcher starts the CLI in a new session (`setsid`) with a random
+`SLIMX_DELEGATION_SESSION` marker in its environment, which what it spawns inherits. Before the
+adapter hands back its result, and so before the runner's final inspection, it kills every
+process of this user that carries the marker or belongs to a session such a process belongs to
+(never the caller's own session), then waits for them to go (Linux: it reads `/proc`). What can
+remain: a process that both cleared its environment and left the session, a process of another
+user, and anything on a system without `/proc`. Guidance is tracked by message id: a turn's
+result must name the guidance (`user_message_uuids`) to count it as taken in; a result that names
+nothing proves nothing, and guidance still outstanding when the session ends is reported
+undelivered.
 
 **Resume.** With the default temporary state directory, transcripts are deleted when the session
 ends and the agent offers no resume. With `state_dir=` (private, outside every workspace) a later

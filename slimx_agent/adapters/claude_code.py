@@ -70,9 +70,11 @@ import queue
 import re
 import shlex
 import shutil
+import signal
 import stat
 import tempfile
 import threading
+import time
 import uuid
 from collections import deque
 from collections.abc import (
@@ -80,6 +82,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -176,6 +179,7 @@ from slimx_agent.delegation import (
     Emit,
     FailedEvent,
     FinishedEvent,
+    GuidanceEvent,
     GuidanceRefused,
     InterruptedEvent,
     Invoke,
@@ -189,6 +193,9 @@ from slimx_agent.delegation import (
 
 AGENT_NAME: Final = "claude-code"
 HOST_SERVER: Final = "slimx_host"
+# A random value per session, in the CLI's environment and so in what it spawns: how the adapter
+# finds what a session left running (:func:`reap_session_processes`).
+SESSION_MARKER: Final = "SLIMX_DELEGATION_SESSION"
 SDK_VERSION: Final = claude_agent_sdk.__version__
 
 # The credential variables the CLI may read from the process environment (names only: this module
@@ -540,10 +547,15 @@ def prepare_state(state_dir: str | os.PathLike[str] | None, workspace: str) -> H
 
 
 def harness_environment(
-    environment: Mapping[str, str], state: HarnessState, *, scrub_tool_credentials: bool
+    environment: Mapping[str, str],
+    state: HarnessState,
+    *,
+    scrub_tool_credentials: bool,
+    marker: str = "",
 ) -> dict[str, str]:
     """The environment given to the CLI as ``options.env``: the host's allowlisted variables and
-    the adapter's own. Never a credential (those stay in the process environment, by name)."""
+    the adapter's own, with the session's ``marker`` (:data:`SESSION_MARKER`) when given. Never a
+    credential (those stay in the process environment, by name)."""
     owned = {
         "HOME": state.home,
         "TMPDIR": state.tmp,
@@ -554,17 +566,23 @@ def harness_environment(
         "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1" if scrub_tool_credentials else "0",
         "SHELL": shutil.which("bash") or "/bin/sh",
     }
+    if marker:
+        owned[SESSION_MARKER] = marker
     env = {name: value for name, value in environment.items() if name not in owned}
     env.setdefault("PATH", os.defpath)
     env.update(owned)
     return env
 
 
-def launcher_script(env_binary: str, cli: str, keep: Sequence[str]) -> str:
+def launcher_script(
+    env_binary: str, cli: str, keep: Sequence[str], *, setsid: str | None = None
+) -> str:
     """A POSIX shell launcher that runs ``cli`` with only the variables named in ``keep`` (each
-    passed only when set). Names, never values, are written."""
+    passed only when set), in a new session when ``setsid`` names the program (so what the
+    harness leaves behind can be found by session). Names, never values, are written."""
     lines = ["#!/bin/sh", "# SlimX delegation: run Claude Code with only these variables.", ""]
-    lines.append(f"exec {shlex.quote(env_binary)} -i \\")
+    prefix = f"{shlex.quote(setsid)} " if setsid else ""
+    lines.append(f"exec {prefix}{shlex.quote(env_binary)} -i \\")
     for name in sorted(set(keep)):
         if not _ENV_NAME.match(name):
             raise DelegationError(f"{name!r} is not an environment variable name")
@@ -573,11 +591,68 @@ def launcher_script(env_binary: str, cli: str, keep: Sequence[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_launcher(state: HarnessState, env_binary: str, cli: str, keep: Sequence[str]) -> str:
+def write_launcher(
+    state: HarnessState,
+    env_binary: str,
+    cli: str,
+    keep: Sequence[str],
+    *,
+    setsid: str | None = None,
+) -> str:
     with open(state.launcher, "w", encoding="utf-8") as handle:
-        handle.write(launcher_script(env_binary, cli, keep))
+        handle.write(launcher_script(env_binary, cli, keep, setsid=setsid))
     os.chmod(state.launcher, stat.S_IRWXU)
     return state.launcher
+
+
+def _process_table(proc: str) -> Iterator[tuple[int, int, bytes]]:
+    """``(pid, session id, environment)`` for each process of this user ``/proc`` shows."""
+    for name in os.listdir(proc):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"{proc}/{name}/stat", encoding="utf-8", errors="replace") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+            with open(f"{proc}/{name}/environ", "rb") as handle:
+                environment = handle.read()
+        except (OSError, IndexError):
+            continue  # gone, a zombie, or another user's process
+        if fields and fields[0] != "Z":
+            yield int(name), int(fields[3]), environment
+
+
+def reap_session_processes(marker: str, *, proc: str = "/proc", grace: float = 2.0) -> int:
+    """Kill what a session left running: every process of this user whose environment carries
+    ``SESSION_MARKER=marker``, and every process in a session such a process belongs to (the
+    launcher starts the CLI in its own session), never the caller's own session. Returns how many
+    processes were signalled. Linux only (it reads ``/proc``); elsewhere it does nothing.
+
+    What can remain: a process that both cleared its environment and left the session (a
+    deliberate escape), or one running as another user."""
+    if not marker or not os.path.isdir(proc):
+        return 0
+    needle = f"{SESSION_MARKER}={marker}".encode()
+    own_session = os.getsid(0)
+    own_pid = os.getpid()
+
+    def targets() -> set[int]:
+        table = list(_process_table(proc))
+        sessions = {sid for _, sid, env in table if needle in env.split(b"\0")}
+        sessions.discard(own_session)
+        return {
+            pid
+            for pid, sid, env in table
+            if pid != own_pid and (sid in sessions or needle in env.split(b"\0"))
+        }
+
+    signalled = targets()
+    for pid in signalled:
+        with suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + grace
+    while targets() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return len(signalled)
 
 
 def bundled_cli() -> str | None:
@@ -797,9 +872,12 @@ class ClaudeCodeAgent:
         cli = self._cli()
         state = prepare_state(self._state_dir, request.workspace)
         try:
-            env = harness_environment(environment, state, scrub_tool_credentials=self._scrub)
+            env = harness_environment(
+                environment, state, scrub_tool_credentials=self._scrub, marker=uuid.uuid4().hex
+            )
             keep = [*env, *SDK_PROCESS_VARIABLES, *self._credentials]
-            launcher = write_launcher(state, env_binary, cli, keep)
+            setsid = shutil.which("setsid", path="/usr/bin:/bin")
+            launcher = write_launcher(state, env_binary, cli, keep, setsid=setsid)
             session = ClaudeCodeSession(
                 request,
                 decide,
@@ -845,6 +923,8 @@ class ClaudeCodeSession:
         self._lock = threading.Lock()
         self._commands: queue.SimpleQueue[tuple[str, str, str]] = queue.SimpleQueue()
         self._outstanding: set[str] = set()
+        self._guidance: dict[str, str] = {}  # message id -> guidance text
+        self._marker = environment.get(SESSION_MARKER, "")
         self._accepting = True
         self._interrupt_requested = False
         self._close_requested = False
@@ -1065,6 +1145,7 @@ class ClaudeCodeSession:
             if not self._accepting:
                 raise GuidanceRefused("the Claude Code session has ended")
             self._outstanding.add(ident)
+            self._guidance[ident] = text
         self._commands.put(("guidance", text, ident))
 
     def interrupt(self) -> None:
@@ -1093,10 +1174,25 @@ class ClaudeCodeSession:
         except BaseException as exc:  # noqa: BLE001 - the session must always end with a result
             result = self._failure(ERROR_INTERNAL, f"{type(exc).__name__}: {exc}")
         finally:
+            # Before the result (and so before the runner's final inspection): what the session
+            # left running is killed, so no late write lands after the delta is computed.
+            with suppress(Exception):
+                reap_session_processes(self._marker)
             if self._state.temporary:
                 shutil.rmtree(self._state.root, ignore_errors=True)
         with self._lock:
             self._accepting = False
+            untaken = [
+                self._guidance[ident] for ident in self._outstanding if ident in self._guidance
+            ]
+        for text in untaken:
+            self._emit(
+                GuidanceEvent(
+                    text,
+                    delivered=False,
+                    reason="the session ended without confirming Claude Code took it in",
+                )
+            )
         self._result = result
         self._done.set()
 
@@ -1297,13 +1393,12 @@ class ClaudeCodeSession:
             taken.add(message.user_message_uuid)
         ok = message.subtype == "success" and not message.is_error
         with self._lock:
-            if taken:
-                self._outstanding -= taken
-            else:
-                self._outstanding.clear()
+            self._outstanding -= taken
             interrupted = self._interrupt_requested or message.terminal_reason in _ABORTED
-            if ok and self._outstanding and not interrupted:
+            if ok and taken and self._outstanding and not interrupted:
                 return None  # guidance sent during this turn starts another one
+            # A result that names no message proves nothing: the session ends here, and any
+            # guidance still outstanding is reported as not taken in (at the session's end).
             self._accepting = False
         usage = usage_from_result(
             message, sum(self._message_tokens.values()) if self._message_tokens else None

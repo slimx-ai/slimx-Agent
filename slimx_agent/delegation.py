@@ -157,6 +157,8 @@ ERROR_STRUCTURED_OUTPUT: Final = "structured_output"
 ERROR_POLICY_VIOLATION: Final = "policy_violation"
 ERROR_DID_NOT_STOP: Final = "did_not_stop"
 ERROR_INTERNAL: Final = "internal"
+ERROR_INSPECTION: Final = "inspection_incomplete"
+ERROR_OVER_BUDGET: Final = "over_budget"
 
 # The delegate policy's own reason codes (the mandate's codes are reused for scope and level).
 REASON_ALLOWED: Final = "allowed"
@@ -172,6 +174,7 @@ REASON_SPECIAL_FILE: Final = "special_file"
 REASON_SYMLINK_ESCAPES: Final = "symlink_escapes"
 REASON_ACTION_BUDGET: Final = "action_budget_exhausted"
 REASON_RELATIVE_PATH: Final = "relative_path"
+REASON_UNINSPECTABLE: Final = "uninspectable"
 
 _POLICY_TEXT: dict[str, str] = {
     REASON_OUTSIDE_WORKSPACE: "It reaches outside the delegated workspace.",
@@ -184,6 +187,7 @@ _POLICY_TEXT: dict[str, str] = {
     REASON_ASKER_DENIED: "A person declined this action.",
     REASON_SPECIAL_FILE: "It left something that is neither a file nor a symbolic link.",
     REASON_SYMLINK_ESCAPES: "It left a symbolic link that points outside the workspace.",
+    REASON_UNINSPECTABLE: "It left something the host could not inspect.",
     REASON_ACTION_BUDGET: (
         "This delegation's action budget is used up: finish, and summarise what is left to do."
     ),
@@ -860,6 +864,7 @@ class DelegationResult:
     agent: str = ""
     model: str = ""
     consumed: Consumption = Consumption()
+    over_budget: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -1257,6 +1262,8 @@ class DelegatePolicy:
             code: str | None
             if path_problem(item.path) is not None:
                 code = REASON_NOT_CANONICAL
+            elif after is not None and after.kind == "error":
+                code = REASON_UNINSPECTABLE
             elif after is not None and after.kind == "other":
                 code = REASON_SPECIAL_FILE
             elif (
@@ -1303,41 +1310,115 @@ def _file_digest(path: str) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def _walk(root: str, prefix: str, states: dict[str, FileState]) -> None:
+@dataclass(frozen=True)
+class SnapshotLimits:
+    """Caps on one workspace inspection: directory depth, entries listed (files and directories)
+    and bytes hashed. Past a cap the inspection stops early and says so; it never raises."""
+
+    max_depth: int = 128
+    max_entries: int = 200_000
+    max_bytes: int = 4 << 30
+
+    def __post_init__(self) -> None:
+        for name in ("max_depth", "max_entries", "max_bytes"):
+            _limit(getattr(self, name), name, integer=True, zero=True)
+
+
+@dataclass(frozen=True)
+class WorkspaceSnapshot:
+    """One inspection: the state of every path it could see, and ``incomplete``, why it could
+    not see everything (empty when it did). Entries it could not inspect (a vanished file, an
+    unlistable directory) are states of kind ``error``."""
+
+    states: Mapping[str, FileState]
+    incomplete: str = ""
+
+    @property
+    def complete(self) -> bool:
+        return not self.incomplete
+
+    @property
+    def errors(self) -> tuple[str, ...]:
+        return tuple(path for path, state in self.states.items() if state.kind == "error")
+
+
+def _entry_stat(entry: os.DirEntry[str]) -> os.stat_result:
+    return entry.stat(follow_symlinks=False)
+
+
+def _state(entry: os.DirEntry[str], info: os.stat_result, budget: list[int]) -> FileState:
+    """The state of one non-directory entry; ``budget`` holds the bytes left to hash."""
+    if stat.S_ISLNK(info.st_mode):
+        target = os.readlink(entry.path)
+        text = target.encode("utf-8", "surrogateescape")
+        return FileState("symlink", "sha256:" + hashlib.sha256(text).hexdigest(), target=target)
+    if not stat.S_ISREG(info.st_mode):
+        return FileState("other", f"mode:{stat.S_IFMT(info.st_mode)}")
+    executable = bool(info.st_mode & 0o111)
+    if info.st_size > budget[0]:
+        return FileState("file", f"unhashed:{info.st_size}:{info.st_mtime_ns}", executable)
+    budget[0] -= info.st_size
     try:
-        with os.scandir(f"{root}/{prefix}" if prefix else root) as listing:
-            entries = sorted(listing, key=lambda entry: entry.name)
+        digest = _file_digest(entry.path)
     except OSError:
-        states[prefix] = FileState("other", "unlistable")
-        return
-    for entry in entries:
-        relative = f"{prefix}/{entry.name}" if prefix else entry.name
-        info = entry.stat(follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            _walk(root, relative, states)
-        elif stat.S_ISLNK(info.st_mode):
-            target = os.readlink(entry.path)
-            text = target.encode("utf-8", "surrogateescape")
-            states[relative] = FileState(
-                "symlink", "sha256:" + hashlib.sha256(text).hexdigest(), target=target
-            )
-        elif stat.S_ISREG(info.st_mode):
-            try:
-                digest = _file_digest(entry.path)
-            except OSError:
-                digest = f"unreadable:{info.st_size}:{info.st_mtime_ns}"
-            states[relative] = FileState("file", digest, bool(info.st_mode & 0o111))
-        else:
-            states[relative] = FileState("other", f"mode:{stat.S_IFMT(info.st_mode)}")
+        digest = f"unreadable:{info.st_size}:{info.st_mtime_ns}"
+    return FileState("file", digest, executable)
 
 
-def snapshot_workspace(workspace: str | os.PathLike[str]) -> dict[str, FileState]:
+def inspect_workspace(
+    workspace: str | os.PathLike[str], limits: SnapshotLimits | None = None
+) -> WorkspaceSnapshot:
     """Every path under ``workspace`` that is not a directory (relative, ``/``-separated), with
-    its state. Directories are walked without following symbolic links; ``.git`` and everything
-    else is included, so a change anywhere is seen. Empty directories are not tracked."""
+    its state, walked iteratively without following symbolic links; ``.git`` and everything else
+    is included. An entry that cannot be inspected is recorded as an ``error`` state, never
+    raised; past a cap (``limits``) the inspection stops early and says why in ``incomplete``.
+    Empty directories are not tracked."""
+    caps = limits or SnapshotLimits()
+    root = os.path.realpath(os.fspath(workspace))
     states: dict[str, FileState] = {}
-    _walk(os.path.realpath(os.fspath(workspace)), "", states)
-    return states
+    reasons: list[str] = []
+    budget = [caps.max_bytes]
+    entries_seen = 0
+    pending: list[tuple[str, int]] = [("", 0)]
+    while pending:
+        prefix, depth = pending.pop()
+        try:
+            with os.scandir(f"{root}/{prefix}" if prefix else root) as listing:
+                entries = sorted(listing, key=lambda entry: entry.name)
+        except OSError as exc:
+            states[prefix] = FileState("error", f"unlistable:{type(exc).__name__}")
+            continue
+        for entry in entries:
+            entries_seen += 1
+            if entries_seen > caps.max_entries:
+                reasons.append(f"it holds more than {caps.max_entries} entries")
+                pending.clear()
+                break
+            relative = f"{prefix}/{entry.name}" if prefix else entry.name
+            try:
+                info = _entry_stat(entry)
+                if stat.S_ISDIR(info.st_mode):
+                    if depth + 1 > caps.max_depth:
+                        states[relative] = FileState("error", "too_deep")
+                        message = f"a directory is nested more than {caps.max_depth} deep"
+                        if message not in reasons:
+                            reasons.append(message)
+                    else:
+                        pending.append((relative, depth + 1))
+                    continue
+                states[relative] = _state(entry, info, budget)
+            except OSError as exc:
+                states[relative] = FileState("error", f"uninspectable:{type(exc).__name__}")
+    if budget[0] < 0 or any(state.digest.startswith("unhashed:") for state in states.values()):
+        reasons.append(f"its files hold more than {caps.max_bytes} bytes")
+    return WorkspaceSnapshot(states, "; ".join(reasons))
+
+
+def snapshot_workspace(
+    workspace: str | os.PathLike[str], limits: SnapshotLimits | None = None
+) -> dict[str, FileState]:
+    """The states of :func:`inspect_workspace` (whether or not it was complete)."""
+    return dict(inspect_workspace(workspace, limits).states)
 
 
 def workspace_delta(
@@ -1463,11 +1544,20 @@ class DelegationRun:
         handlers: Mapping[str, CapabilityHandler],
         on_event: Callable[[EventRecord], None] | None,
         interrupt_grace: float,
+        snapshot_limits: SnapshotLimits | None = None,
     ) -> None:
         self.agent = agent
         self.request = request
         self.policy = policy
         self.capabilities = agent.capabilities
+        self._limits = snapshot_limits
+        before = inspect_workspace(policy.root, snapshot_limits)
+        if not before.complete or before.errors:
+            why = before.incomplete or f"{len(before.errors)} entries could not be inspected"
+            raise DelegationError(
+                f"the workspace could not be fully inspected before the run: {why}"
+            )
+        self._before = before
         self._handlers = dict(handlers)
         self._offered = {capability.name: capability for capability in request.capabilities}
         self._on_event = on_event
@@ -1483,7 +1573,6 @@ class DelegationRun:
         self._finished = False
         self._outcome: DelegationOutcome | None = None
         self._started = time.monotonic()
-        self._before = snapshot_workspace(policy.root)
         self._session: DelegateSession | None = None
         self._start_error: DelegateError | None = None
         try:
@@ -1610,7 +1699,11 @@ class DelegationRun:
                 reason = str(exc) or "the agent refused the guidance"
             except Exception as exc:  # noqa: BLE001 - reported as refused, never dropped
                 reason = f"the agent could not take the guidance ({type(exc).__name__})"
-        self._emit(GuidanceEvent(text, delivered=not reason, reason=reason))
+        # ``delivered`` means handed to the agent; an agent that later ends without taking it in
+        # reports a second, undelivered event.
+        self._emit(
+            GuidanceEvent(text, delivered=not reason, reason=reason or "handed to the agent")
+        )
         if reason:
             raise GuidanceRefused(reason)
 
@@ -1688,13 +1781,18 @@ class DelegationRun:
             return self._outcome
         raw, stop = self._await_result()
         self._finished = True
-        delta = workspace_delta(self._before, snapshot_workspace(self.policy.root))
+        delta, incomplete = self._inspect()
         violations = self.policy.check_delta(delta)
+        with self._lock:
+            last_usage = self._usage
+        usage = raw.usage
+        if usage == UNKNOWN_USAGE and last_usage is not None:
+            usage = last_usage
+        over = self._over_budget(usage, stop)
         with self._lock:
             events = tuple(self._events)
             refused = tuple(self._refused)
             decided = set(self._decided)
-            last_usage = self._usage
         counts: dict[str, int] = {}
         undecided = False
         for record in events:
@@ -1708,19 +1806,26 @@ class DelegationRun:
         observation = _weaker(
             raw.observation, self.capabilities.observation_ceiling, OBSERVATION_LABELS
         )
-        usage = raw.usage
-        if usage == UNKNOWN_USAGE and last_usage is not None:
-            usage = last_usage
         status, error = raw.status, raw.error
         if stop is not None and status == INTERRUPTED:
             error = DelegateError(
                 ERROR_BUDGET, f"the {stop.limit} budget ({stop.maximum:g}) was reached"
             )
+        if over and status == COMPLETED:
+            status = FAILED
+            error = DelegateError(ERROR_OVER_BUDGET, "; ".join(text for _, text in over))
         if violations:
             status = FAILED
             error = DelegateError(
                 ERROR_POLICY_VIOLATION,
                 f"{len(violations)} change(s) outside what the delegation allowed",
+            )
+        if incomplete:
+            status = FAILED
+            error = DelegateError(
+                ERROR_INSPECTION,
+                f"the workspace could not be fully inspected ({incomplete}); the delta and "
+                f"{len(violations)} violation(s) cover what was inspected",
             )
         consumed = Consumption(
             usage=usage,
@@ -1740,9 +1845,43 @@ class DelegationRun:
             error=error,
             agent=raw.agent or self.agent.name,
             consumed=consumed,
+            over_budget=tuple(figure for figure, _ in over),
         )
         self._outcome = DelegationOutcome(result, delta, events)
         return self._outcome
+
+    def _inspect(self) -> tuple[WorkspaceDelta, str]:
+        """The delta against the pre-run snapshot and why the post-run inspection was
+        incomplete (empty when it was not). Never raises. An incomplete inspection reports no
+        deletions: a path it did not reach cannot be told from a deleted one."""
+        try:
+            after = inspect_workspace(self.policy.root, self._limits)
+        except Exception as exc:  # noqa: BLE001 - the outcome is still returned
+            return WorkspaceDelta(), f"the inspection failed ({type(exc).__name__})"
+        delta = workspace_delta(self._before.states, after.states)
+        if after.complete:
+            return delta, ""
+        kept = tuple(change for change in delta.changes if change.change != "deleted")
+        return WorkspaceDelta(kept), after.incomplete
+
+    def _over_budget(self, usage: DelegateUsage, stop: BudgetEvent | None) -> list[tuple[str, str]]:
+        """Each final usage figure over its limit, with a sentence naming its basis; recorded as
+        a budget event unless the run was already stopped for that figure. Cost reported only at
+        the end is checked here, after the fact."""
+        budget = self.request.budget
+        found: list[tuple[str, str]] = []
+        for figure, value, maximum, basis in (
+            (TOKENS, usage.tokens, budget.max_tokens, usage.tokens_basis),
+            (COST, usage.cost, budget.max_cost, usage.cost_basis),
+        ):
+            if value is None or maximum is None or value <= maximum:
+                continue
+            found.append(
+                (figure, f"the {basis} {figure} ({value:g}) exceeded the budget ({maximum:g})")
+            )
+            if stop is None or stop.limit != figure:
+                self._emit(BudgetEvent(figure, value, maximum))
+        return found
 
 
 def start_delegation(
@@ -1758,6 +1897,7 @@ def start_delegation(
     allow_subagents: bool = True,
     interrupt_grace: float = 30.0,
     remaining: RemainingBudget | None = None,
+    snapshot_limits: SnapshotLimits | None = None,
 ) -> DelegationRun:
     """Start one delegation and return its :class:`DelegationRun`.
 
@@ -1766,7 +1906,8 @@ def start_delegation(
     ``remaining``, what the parent run has left (:func:`effective_budget`; the result's
     ``consumed`` is what to subtract, :func:`remaining_after`). Every offered capability needs a
     host ``handler``. ``environ`` (default ``os.environ``) is read only through
-    ``env_allowlist``. The workspace is snapshotted before the agent starts."""
+    ``env_allowlist``. The workspace is inspected before the agent starts, under
+    ``snapshot_limits``; an inspection that cannot see everything refuses to start."""
     root = os.path.realpath(request.workspace)
     if not os.path.isdir(root):
         raise DelegationError("the delegated workspace must be an existing directory")
@@ -1807,6 +1948,7 @@ def start_delegation(
         handlers=bound,
         on_event=on_event,
         interrupt_grace=interrupt_grace,
+        snapshot_limits=snapshot_limits,
     )
 
 
@@ -1823,11 +1965,13 @@ def run_delegation(
     allow_subagents: bool = True,
     interrupt_grace: float = 30.0,
     remaining: RemainingBudget | None = None,
+    snapshot_limits: SnapshotLimits | None = None,
 ) -> DelegationOutcome:
     """Run one delegation to its end (:func:`start_delegation`, then
-    :meth:`DelegationRun.wait`): the result (``failed``, with the violations listed, when the
-    delta holds a change the policy would not have allowed; ``consumed`` for the parent run to
-    subtract), the delta the runner computed from the workspace, and the event log."""
+    :meth:`DelegationRun.wait`): the result (``failed`` when the delta holds a change the policy
+    would not have allowed, when the workspace could not be fully inspected afterwards, or when
+    a final usage figure is over its limit; ``consumed`` for the parent run to subtract), the
+    delta the runner computed from the workspace, and the event log."""
     return start_delegation(
         agent,
         request,
@@ -1840,6 +1984,7 @@ def run_delegation(
         allow_subagents=allow_subagents,
         interrupt_grace=interrupt_grace,
         remaining=remaining,
+        snapshot_limits=snapshot_limits,
     ).wait()
 
 

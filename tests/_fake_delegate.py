@@ -68,6 +68,13 @@ class Sneak:
 
 
 @dataclass(frozen=True)
+class Effect:
+    """Run ``effect(workspace)`` without asking anyone (as a command would)."""
+
+    effect: Any
+
+
+@dataclass(frozen=True)
 class Call:
     capability: str
     arguments: Mapping[str, Any]
@@ -219,6 +226,15 @@ class FakeSession:
         self.done.set()
 
     def _run(self) -> None:
+        """Play the script; a step that raises ends the session as failed (a test bug then
+        shows as a failed delegation instead of a session that never ends)."""
+        try:
+            self._play()
+        except Exception as exc:  # noqa: BLE001
+            if not self.done.is_set():
+                self._finish(FAILED, summary=f"fake agent step raised {exc!r}")
+
+    def _play(self) -> None:
         caps = self.agent.capabilities
         self.emit(
             StartedEvent(
@@ -265,6 +281,8 @@ class FakeSession:
                     )
             elif isinstance(step, Sneak):
                 self._write(step.path, step.content)
+            elif isinstance(step, Effect):
+                step.effect(self.request.workspace)
             elif isinstance(step, Call):
                 action = DelegateAction(
                     TOOL_CALL,

@@ -569,6 +569,18 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
     adapter re-check it.
   - The adapter requires Claude Code 2.1.248 or later (verbatim prompts): the bundled CLI's
     recorded version before start, the reported version when the session starts.
+  - The workspace inspection is iterative and capped (`SnapshotLimits`: depth, entries, bytes)
+    and never raises: an entry it cannot inspect is an `error` state the delta check flags
+    (`uninspectable`); past a cap the result is `failed` (`inspection_incomplete`) with what was
+    inspected kept, and a pre-run inspection that cannot see everything refuses to start
+    (`snapshot_limits=` on `start_delegation` / `run_delegation`; `inspect_workspace`).
+  - A final token or cost figure over its limit is recorded (`DelegationResult.over_budget`, a
+    budget event naming its basis) and fails a session that otherwise completed
+    (`over_budget`): cost reported only at the end is checked after the fact.
+  - The Claude Code session reports guidance it never confirmed taking in as undelivered (a
+    result that names no message proves nothing), and before its result kills what it left
+    running (the CLI runs in its own session with a per-session marker;
+    `reap_session_processes`).
 
 ### Changed
 

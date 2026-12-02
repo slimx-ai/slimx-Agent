@@ -1494,3 +1494,106 @@ def test_review_the_cli_minimum_matches_the_sdks_verbatim_prompt_minimum():
     assert claude_code.cli_version_problem("2.2.0 (Claude Code)") is None
     for bad in ("2.1.247", "1.9.999", "", "unknown", None):
         assert claude_code.cli_version_problem(bad) is not None
+
+
+# --------------------------------------------------------------------------- review fixes: B
+
+
+def _undelivered(outcome):
+    return [e for e in events_of(outcome, GuidanceEvent) if not e.delivered]
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        lambda client: result_message(
+            client,
+            subtype="error_max_turns",
+            is_error=True,
+            uuids=[client.sent[0]["uuid"]],
+        ),
+        # A result that names no message proves nothing about the guidance.
+        lambda client: result_message(client, uuids=[]),
+    ],
+)
+def test_review_b_guidance_the_session_never_took_in_is_reported_undelivered(
+    workspace, fake_cli, ending
+):
+    harness = Harness(fake_cli, [lambda client: init_message(workspace), WAIT_GUIDANCE, ending])
+    run = start_delegation(harness.agent, request_for(workspace), make_mandate())
+    run.send_guidance("Also add a docstring.")
+    outcome = run.wait()
+    (dropped,) = _undelivered(outcome)
+    assert dropped.text == "Also add a docstring." and dropped.reason
+    delivered = [e for e in events_of(outcome, GuidanceEvent) if e.delivered]
+    assert len(delivered) == 1  # handed to the adapter first, then reported not taken in
+
+
+def test_review_b_guidance_taken_in_is_not_reported_undelivered(workspace, fake_cli):
+    script = [
+        lambda client: init_message(workspace),
+        WAIT_GUIDANCE,
+        lambda client: result_message(client),  # names both messages
+    ]
+    harness = Harness(fake_cli, script)
+    run = start_delegation(harness.agent, request_for(workspace), make_mandate())
+    run.send_guidance("Use type hints.")
+    assert _undelivered(run.wait()) == []
+
+
+def test_review_b_remaining_processes_are_reaped_before_the_result(
+    workspace, fake_cli, monkeypatch
+):
+    reaped: list[str] = []
+    monkeypatch.setattr(claude_code, "reap_session_processes", lambda marker: reaped.append(marker))
+    harness = Harness(fake_cli, [lambda client: result_message(client)])
+    run_delegation(harness.agent, request_for(workspace), make_mandate())
+    marker = harness.client.options.env[claude_code.SESSION_MARKER]
+    assert reaped == [marker] and len(marker) >= 32
+
+
+def _live_in_session(sid: int) -> list[int]:
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[3]) == sid and fields[0] != "Z":
+            found.append(int(name))
+    return found
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
+def test_review_b_the_reaper_kills_marked_processes_and_their_session(tmp_path):
+    marker = "m" * 32
+    env = {"PATH": "/usr/bin:/bin", claude_code.SESSION_MARKER: marker}
+    # A marked shell starts an unmarked child (env -i) in the same new session.
+    process = subprocess.Popen(
+        ["/bin/sh", "-c", "/usr/bin/env -i /bin/sleep 30 & exec /bin/sleep 31"],
+        env=env,
+        start_new_session=True,
+    )
+    other = subprocess.Popen(["/bin/sleep", "30"], env={"PATH": "/usr/bin:/bin"})
+    try:
+        deadline = time.monotonic() + 5
+        while len(_live_in_session(process.pid)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(_live_in_session(process.pid)) == 2
+        assert claude_code.reap_session_processes(marker) == 2
+        process.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while _live_in_session(process.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _live_in_session(process.pid) == []
+        assert other.poll() is None  # an unmarked process outside the session is left alone
+        assert claude_code.reap_session_processes("n" * 32) == 0
+    finally:
+        other.kill()
+        other.wait()
+        if process.poll() is None:
+            process.kill()
+            process.wait()

@@ -493,7 +493,7 @@ def test_snapshots_see_modes_unreadable_files_and_unlistable_directories(workspa
     delta = workspace_delta(before, after)
     assert delta.modified == ("src/run.sh",)
     if os.geteuid() != 0:  # root reads everything
-        assert after["hidden"].kind == "other"
+        assert after["hidden"].kind == "error"  # an unlistable directory: flagged by the check
         assert after["src/locked.txt"].digest.startswith("unreadable:")
     assert json.loads(json.dumps(delta.to_dict()))["changes"][0]["path"] in {"hidden", "hidden/x"}
 
@@ -674,7 +674,9 @@ def test_an_unknown_consumption_makes_the_parents_remainder_unknown(workspace):
     after = remaining_after(remaining, consumed)
     assert after.unknown == frozenset({"tokens", "actions"})  # limited, consumption unknown
     assert (after.tokens, after.actions, after.cost) == (None, None, None)  # cost: no limit
-    assert after.wall_seconds is not None and after.wall_seconds < 600.0
+    # Wall time is rounded to the millisecond, so a fast run may consume 0.0 of it.
+    assert consumed.wall_seconds is not None
+    assert after.wall_seconds == pytest.approx(600.0 - consumed.wall_seconds)
     with pytest.raises(DelegationError, match="unknown"):
         effective_budget(DelegationBudget(), make_mandate(), after)
     # An unknown remainder stays unknown; an overspent figure is left at zero.
