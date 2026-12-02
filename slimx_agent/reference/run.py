@@ -52,6 +52,7 @@ from slimx_agent.reference.state import (
     StateLock,
     UsageMeter,
     private_directory,
+    record_revision,
     write_atomically,
 )
 from slimx_agent.reference.store import InMemoryRunStore, JsonlRunStore, RunRecord
@@ -269,8 +270,16 @@ def run_objective(
     settings: StrategySettings | None = None,
     record_prompts: bool = False,
     guidance: GuidanceInbox | None = None,
+    max_model_calls: int | None = None,
+    started_by: str = "run_objective",
 ) -> RunOutcome:
     """Drive ``objective`` on ``workspace`` with ``model`` to its next stop.
+
+    Budgets count over the whole run, across resumes (actions, decisions, model calls,
+    tokens), except wall time, which each execution starts afresh. ``max_model_calls`` is
+    stored with the run; on resume, a given value replaces it and, like a changed mandate, is
+    recorded as ``agent.mandate.revised``. ``started_by`` names who resumed the run, on
+    ``agent.run.resumed``.
 
     ``mandate``: what the run may do (default :func:`reference_mandate`; on resume, the stored
     one, and a given mandate replaces it as a member's revision). ``runner`` enables
@@ -296,6 +305,8 @@ def run_objective(
             settings=settings,
             record_prompts=record_prompts,
             guidance=guidance,
+            max_model_calls=max_model_calls,
+            started_by=started_by,
         )
     finally:
         state.close()
@@ -314,6 +325,8 @@ def _run(
     settings: StrategySettings | None,
     record_prompts: bool,
     guidance: GuidanceInbox | None,
+    max_model_calls: int | None,
+    started_by: str,
 ) -> RunOutcome:
     if state.directory is None and (resume or record_prompts):
         raise ValueError("resuming and recording prompts need a state directory")
@@ -353,6 +366,20 @@ def _run(
             "'*' allows any command only in an attested isolated runner, and this runner is not "
             "isolated: allow the command prefixes you mean instead"
         )
+    if max_model_calls is None and resume:
+        stored_calls = stored.get("max_model_calls")
+        max_model_calls = stored_calls if isinstance(stored_calls, int) else None
+    if resume:
+        # The journal alone explains the run: who resumed it, under which mandate, and what a
+        # member changed (a raised budget included).
+        state.store.append_event(
+            run.id,
+            contracts.RUN_RESUMED,
+            payload={"by": started_by, "mandate_digest": mandate.digest()},
+        )
+        record_revision(
+            state.store, run.id, stored, mandate.to_wire(), max_model_calls, by=started_by
+        )
     if state.directory is not None:
         write_atomically(
             state.directory / "run.json",
@@ -362,6 +389,7 @@ def _run(
                     "objective": objective,
                     "mandate": mandate.to_wire(),
                     "check": list(check_argv) if check_argv else None,
+                    "max_model_calls": max_model_calls,
                 },
                 indent=2,
                 sort_keys=True,
@@ -397,6 +425,7 @@ def _run(
         meter,
         max_tokens=mandate.budgets.max_tokens,
         max_cost=mandate.budgets.max_cost,
+        max_calls=max_model_calls,
     )
     decider = NativeDecider(
         objective=objective,
@@ -420,7 +449,27 @@ def _run(
         state.store, registry, run, profile=None, decider=decider, host=host, catalog=catalog
     )
     outcome = _outcome(state, final, host)
-    return replace(outcome, evidence=_evidence(state, final, root, meter, check_argv))
+    evidence = _evidence(state, final, root, meter, check_argv)
+    if outcome.resumable:
+        evidence += (_budget_left(outcome, mandate.budgets, meter, max_model_calls),)
+    return replace(outcome, evidence=evidence)
+
+
+def _budget_left(
+    outcome: RunOutcome, budgets: Budgets, meter: UsageMeter, max_calls: int | None
+) -> str:
+    """Every budget as used/limit (all count over the whole run, except wall time, which each
+    execution starts afresh), so a person knows what a resume needs."""
+
+    def of(used: object, limit: object) -> str:
+        return f"{used}/{limit if limit is not None else 'no limit'}"
+
+    return (
+        f"budget used: actions {of(outcome.actions, budgets.max_actions)}, decisions "
+        f"{of(outcome.decisions, budgets.max_decisions)}, model calls "
+        f"{of(meter.calls, max_calls)}, tokens {of(meter.tokens or 0, budgets.max_tokens)}; "
+        f"wall time is {budgets.max_wall_seconds} s per execution"
+    )
 
 
 def _evidence(

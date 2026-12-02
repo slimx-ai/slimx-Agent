@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -1080,9 +1081,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._budget_pause(
                 run, PAUSE_BUDGET, str(exhausted.limit), str(exhausted.reason)[:500]
             )
-        except DecisionFailed:
+        except DecisionFailed as failed:
+            # What failed last (a parser's error, say), bounded and neutralized: model text
+            # inside it reaches people only as a short excerpt.
             return self._pause(
-                run, PAUSE_DECIDER_FAILED, "The decider could not decide; the run is paused."
+                run,
+                PAUSE_DECIDER_FAILED,
+                "The decider could not decide; the run is paused.",
+                {"detail": _bounded_detail(str(failed))},
             )
         except DecisionOutcomeUnknown:
             return self._pause(
@@ -1538,6 +1544,15 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             else "Nothing changed over the last decisions (files, failing checks, phase)."
         )
         return self._pause(run, reason_code, reason)
+
+
+_UNPRINTABLE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _bounded_detail(text: str, limit: int = 300) -> str:
+    """``text`` for a pause's ``detail``: no control characters, no fence markers, bounded."""
+    cleaned = _UNPRINTABLE.sub("", text).replace("<<<", "< < <").replace(">>>", "> > >")
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
 
 
 def _bound[T](

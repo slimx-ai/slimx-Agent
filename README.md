@@ -114,6 +114,20 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   from a fresh process; flags given then (a wider `--scope`, a larger budget) revise the stored
   mandate, and a parked action they now allow runs. `slimx-agent guide --workspace ./demo
   "text"` posts guidance that the run takes at its next action boundary.
+- **Budgets count over the whole run**, across resumes: actions, decisions, model calls
+  (`--max-model-calls`) and tokens. Wall time (`--max-seconds`) is the exception: each
+  execution starts its own clock. A pause prints what each budget has used; a resume may raise
+  one, and the raise is recorded as a mandate revision.
+- **A member decides parked actions between drives.** `slimx-agent pending` lists what waits
+  and why; `slimx-agent approve STEP` approves one, bound to the exact action and mandate it was
+  asked under (if either changed, the run asks again); `slimx-agent deny STEP --reason TEXT`
+  declines it, and the run sees the reason; `slimx-agent revise` adds or removes protected
+  paths and allowed commands, replaces the scope, or raises a budget. Each is refused while a
+  run is driving, and each is recorded on the journal, as are resumes (`agent.run.resumed`) and
+  mandate changes (`agent.mandate.revised`, with the old and new digests), so the journal alone
+  explains the run. An allowed command prefix also matches an argv whose arguments needed
+  quoting (`python -m inventory.report --currency 'kr '`); a command line with real shell
+  syntax still needs `'*'`, which this runner refuses.
 - **What is stored.** The journal (`journal.jsonl`) keeps the run, its steps (with their
   arguments, so a `write_file` step holds the content it writes) and the engine's events; the
   strategy's checkpoint keeps its notes and a one-line log per action; `observations/` keeps

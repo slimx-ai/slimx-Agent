@@ -129,7 +129,10 @@ class SlimxModel:
 
     def complete(self, request: ModelRequest) -> ModelReply:
         if self._max_calls is not None and self.calls >= self._max_calls:
-            raise ModelRefused(f"the cap of {self._max_calls} model calls for this run is reached")
+            raise ModelRefused(
+                f"the cap of {self._max_calls} model calls of this port is reached",
+                limit="model_calls",
+            )
         kit = self._kit or slimx_kit()
         self.calls += 1
         messages = [kit.message(message.role, message.text) for message in request.messages]

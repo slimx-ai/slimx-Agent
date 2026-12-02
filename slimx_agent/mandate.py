@@ -537,7 +537,8 @@ def describe_mandate(
         lines.append(
             "Commands without asking: those whose first words are "
             + _listed(scope.allowed_commands, "nothing (every command is asked)")
-            + "; a command line with shell syntax (quotes, pipes, ;, &&, $, globs) is asked."
+            + " (arguments may be single-quoted); a command line with other shell syntax "
+            "(pipes, ;, &&, $, globs, double quotes) is asked."
         )
     lines.append(
         "Off-machine destinations without asking: " + _listed(scope.destinations, "none") + "."

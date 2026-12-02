@@ -28,6 +28,7 @@ Dependency rule: the standard library and this package only.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -314,7 +315,7 @@ class NativeDecider[RunT, StepT]:
             if reads:
                 messages = [
                     *messages,
-                    ModelMessage(ROLE_ASSISTANT, _calls_text(rationale, calls)),
+                    ModelMessage(ROLE_ASSISTANT, _calls_text(rationale, calls, state.mode)),
                     ModelMessage(ROLE_USER, self._read_results(reads, by_name)),
                 ]
                 continue
@@ -762,9 +763,19 @@ def _repair_text(problem: str, mode: str) -> str:
     )
 
 
-def _calls_text(rationale: str, calls: Sequence[ActionCall]) -> str:
-    called = "; ".join(f"{call.name}({arguments_text(call.arguments)})" for call in calls)
-    return clip(f"{rationale}\nCalled: {called}".strip(), 2_000)
+def _calls_text(rationale: str, calls: Sequence[ActionCall], mode: str) -> str:
+    """The model's read calls, echoed back in the reply format of its output path, so a model
+    that imitates the transcript imitates a usable reply."""
+    if mode == MODE_ACTIONS:
+        called = "; ".join(f"{call.name}({arguments_text(call.arguments)})" for call in calls)
+        return clip(f"{rationale}\nCalled: {called}".strip(), 2_000)
+    body = json.dumps(
+        {
+            "rationale": clip(rationale, 300),
+            "actions": [{"name": c.name, "arguments": dict(c.arguments)} for c in calls],
+        }
+    )
+    return clip(body if mode == MODE_JSON else f"```json\n{body}\n```", 2_000)
 
 
 def _title(call: ActionCall) -> str:

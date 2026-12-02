@@ -111,7 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--max-seconds", type=int, help="wall-clock seconds per execution (default 1800)"
     )
-    run.add_argument("--max-model-calls", type=int, help="model calls this execution may make")
+    run.add_argument(
+        "--max-model-calls", type=int, help="model calls the run may make (over all resumes)"
+    )
     run.add_argument(
         "--max-tokens",
         type=int,
@@ -130,6 +132,37 @@ def build_parser() -> argparse.ArgumentParser:
     guide.add_argument("--workspace", help="the run's workspace (finds the default state dir)")
     guide.add_argument("--state-dir", help="the run's state directory")
     guide.add_argument("text", help="the guidance, in your words")
+    for name, text in (
+        ("pending", "list the actions waiting for a member, and why"),
+        ("approve", "approve a waiting action (bound to the exact action and mandate)"),
+        ("deny", "decline a waiting action; the run sees your reason"),
+        ("revise", "change the stored mandate (recorded); the next resume works under it"),
+    ):
+        member = commands.add_parser(name, help=text)
+        member.add_argument("--workspace", help="the run's workspace (finds the default state dir)")
+        member.add_argument("--state-dir", help="the run's state directory")
+        member.add_argument("--json", action="store_true", help="print JSON")
+        if name in ("approve", "deny"):
+            member.add_argument("step", help="the step id `slimx-agent pending` shows")
+        if name == "deny":
+            member.add_argument("--reason", default="", help="why, for the run")
+        if name == "revise":
+            for flag, meta, about in (
+                ("--protect", "GLOB", "add a protected path"),
+                ("--unprotect", "GLOB", "remove a protected path"),
+                ("--allow-command", "PREFIX", "add an allowed command prefix"),
+                ("--disallow-command", "PREFIX", "remove an allowed command prefix"),
+                ("--scope", "GLOB", "replace the files the run may change"),
+            ):
+                member.add_argument(flag, action="append", metavar=meta, help=about)
+            for flag in (
+                "--max-actions",
+                "--max-decisions",
+                "--max-seconds",
+                "--max-tokens",
+                "--max-model-calls",
+            ):
+                member.add_argument(flag, type=int)
     return parser
 
 
@@ -139,11 +172,9 @@ def _slimx_model(args: argparse.Namespace) -> ModelPort:
     if not args.provider or not args.model:
         raise UsageError("--provider and --model are required")
     try:
+        # The model-call budget belongs to the run (counted across resumes by the host).
         return SlimxModel.from_provider(
-            args.provider,
-            args.model,
-            context_tokens=args.context_tokens,
-            max_calls=args.max_model_calls,
+            args.provider, args.model, context_tokens=args.context_tokens
         )
     except SlimxUnavailable as exc:
         raise UsageError(str(exc)) from None
@@ -302,6 +333,8 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
             state_dir=state_dir,
             resume=args.resume,
             record_prompts=args.record_prompts,
+            max_model_calls=args.max_model_calls,
+            started_by="slimx-agent run --resume" if args.resume else "slimx-agent run",
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from None
@@ -309,6 +342,58 @@ def _run(args: argparse.Namespace, model_factory: ModelFactory, out: TextIO, err
     if outcome.status == "completed":
         return EXIT_COMPLETED
     return EXIT_RESUMABLE if outcome.resumable else EXIT_STOPPED
+
+
+def _state_dir_of(args: argparse.Namespace) -> Path:
+    if args.state_dir:
+        return Path(args.state_dir)
+    if args.workspace:
+        return default_state_dir(args.workspace)
+    raise UsageError("--state-dir or --workspace is required")
+
+
+def _member(args: argparse.Namespace, out: TextIO) -> int:
+    """pending / approve / deny / revise: a member's decisions between drives."""
+    from slimx_agent.reference import member
+
+    state_dir = _state_dir_of(args)
+    if args.command == "revise":
+        changes = member.revise(
+            state_dir,
+            scope=args.scope,
+            protect=args.protect or (),
+            unprotect=args.unprotect or (),
+            allow_commands=args.allow_command or (),
+            disallow_commands=args.disallow_command or (),
+            budgets={
+                "max_actions": args.max_actions,
+                "max_decisions": args.max_decisions,
+                "max_wall_seconds": args.max_seconds,
+                "max_tokens": args.max_tokens,
+            },
+            max_model_calls=args.max_model_calls,
+        )
+        lines = [f"revised: {change}" for change in changes] or ["nothing changed"]
+        payload: Any = changes
+    else:
+        if args.command == "pending":
+            items = member.pending(state_dir)
+        elif args.command == "approve":
+            items = [member.approve(state_dir, args.step)]
+        else:
+            items = [member.deny(state_dir, args.step, reason=args.reason)]
+        verb = {"pending": "waiting", "approve": "approved", "deny": "declined"}[args.command]
+        lines = [
+            f"{verb}: {item.step_id} {item.type} {item.arguments} ({item.reason_code}: "
+            f"{item.reason})"
+            for item in items
+        ] or ["nothing is waiting for a member"]
+        payload = [vars(item) for item in items]
+    if args.json:
+        out.write(json.dumps(payload, indent=2) + "\n")
+    else:
+        out.write("\n".join(printable(line) for line in lines) + "\n")
+    return EXIT_COMPLETED
 
 
 def _guide(args: argparse.Namespace, out: TextIO) -> int:
@@ -336,6 +421,8 @@ def main(
     try:
         if args.command == "guide":
             return _guide(args, out)
+        if args.command in ("pending", "approve", "deny", "revise"):
+            return _member(args, out)
         return _run(args, model_factory or _slimx_model, out, err)
     except (UsageError, ValueError, OSError) as exc:
         err.write(f"slimx-agent: {exc}\n")

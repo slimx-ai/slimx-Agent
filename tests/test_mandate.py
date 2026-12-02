@@ -518,7 +518,11 @@ def test_unicode_look_alikes_are_ordinary_characters_matched_exactly():
         ("pytest; rm -rf /", ("pytest",), False),
         ("pytest && make", ("pytest",), False),
         ("pytest $(whoami)", ("pytest",), False),
-        ("pytest -k 'a or b'", ("pytest",), False),
+        # Exactly the shell-quoted form of an argv: matched by its tokens (single quotes disable
+        # every expansion); anything else with shell syntax still needs the wildcard.
+        ("pytest -k 'a or b'", ("pytest",), True),
+        ('pytest -k "a or b"', ("pytest",), False),
+        ("pytest -k 'a' ; rm x", ("pytest",), False),
         ("rm -rf /", ("pytest",), False),
         ("", ("pytest",), False),
         ("make && make test", ("*",), True),

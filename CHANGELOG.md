@@ -290,6 +290,25 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 - **Outcomes from evidence.** The reference host renders what happened from the run's records
   (files changed with their sizes now, the finish check and its result, actions refused, model
   calls and tokens used) and shows the model's summary separately, labelled as its own words.
+- **Budgets, pauses and the standalone human loop.** Every reference budget counts over the
+  whole run, across resumes (actions, decisions, model calls, tokens); wall time stays per
+  execution. `run_objective(max_model_calls=)` is stored with the run and metered across
+  resumes, and the adapter's own cap is a `model_calls` budget too: a call cap pauses as
+  `budget_exhausted` naming it, never `decider_blocked`. `decider_failed` carries what failed
+  last as `detail` (bounded, control characters and fence markers removed). A pause prints what
+  each budget has used. `slimx-agent pending | approve STEP | deny STEP --reason | revise`
+  answer a parked action or change the mandate between drives, under the state lock; an
+  approval is bound to the digests the action was asked under. Resumes are journaled as
+  `agent.run.resumed` (who started the drive) and every mandate or model-call-budget change as
+  `agent.mandate.revised` (old and new digests, what changed, by whom).
+- **`command_allowed`** matches a line that is exactly the shell-quoted form of an argv
+  (`shlex.join`, every special character inside single quotes) by its tokens, so an allowed
+  prefix covers `python -m inventory.report --currency 'kr '`; any other line with shell syntax
+  still needs `*`.
+- **Small local models.** A reply that writes one action as `{"name": ..., "arguments": ...}`
+  (on the native path in text, or in the JSON or fenced format) is understood, an empty
+  `"finish"` or `"ask"` beside actions means "not now", and the transcript echoes the model's
+  read calls in its own output format instead of a `Called: ...` line it then imitated.
 - **Reference runner limits.** The command line makes itself non-dumpable
   (`make_process_undumpable`, Linux `PR_SET_DUMPABLE`) before any command runs, so a command
   cannot read its environment through `/proc/$PPID/environ`. Command output is read as it

@@ -66,7 +66,14 @@ class ParsedReply:
 def parse_reply(mode: str, reply: ModelReply) -> ParsedReply:
     if mode == MODE_ACTIONS:
         if not reply.action_calls:
-            raise ReplyProblem("no action was called; call an action, finish, or ask_member")
+            # A model that wrote its call as a JSON block instead of calling the tool (small
+            # local models do): the same strict parser as the fenced path, or the usual problem.
+            try:
+                return parse_reply(MODE_FENCED, reply)
+            except ReplyProblem:
+                raise ReplyProblem(
+                    "no action was called; call an action, finish, or ask_member"
+                ) from None
         calls = tuple(_checked_call(call.name, call.arguments) for call in reply.action_calls)
         return ParsedReply(reply.text.strip(), calls)
     text = reply.text
@@ -93,6 +100,15 @@ def _from_json(text: str) -> ParsedReply:
         raise ReplyProblem(f"the reply is not valid JSON ({exc.args[0]})") from exc
     if not isinstance(data, dict):
         raise ReplyProblem("the reply must be one JSON object")
+    if set(data) <= {"name", "arguments", "reason", "rationale"} and isinstance(
+        data.get("name"), str
+    ):
+        # One action written as itself ({"name": ..., "arguments": {...}}): unambiguous.
+        reason = data.get("rationale", data.get("reason", ""))
+        call = _checked_call(data["name"], data.get("arguments", {}))
+        return ParsedReply(reason.strip() if isinstance(reason, str) else "", (call,))
+    # An empty "finish" or "ask" beside actions means "not this time", not a request.
+    data = {key: value for key, value in data.items() if value != "" or key == "rationale"}
     unknown = sorted(set(data) - {"rationale", "notes", "actions", "finish", "ask"})
     if unknown:
         raise ReplyProblem(f"unknown fields: {', '.join(unknown)}")

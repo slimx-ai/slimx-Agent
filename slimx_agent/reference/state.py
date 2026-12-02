@@ -30,7 +30,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from slimx_agent import contracts
 from slimx_agent.capabilities.notes import Note
+from slimx_agent.mandate import Mandate
 from slimx_agent.model import (
     ModelCapabilities,
     ModelPort,
@@ -39,6 +41,7 @@ from slimx_agent.model import (
     ModelRequest,
 )
 from slimx_agent.objective import Guidance
+from slimx_agent.reference.store import InMemoryRunStore
 
 _REF = re.compile(r"^obs-[0-9]{1,9}$")
 PRIVATE_FILE = 0o600
@@ -114,6 +117,59 @@ def read_lines(path: Path) -> list[dict[str, Any]]:
         if isinstance(value, dict):
             found.append(value)
     return found
+
+
+def mandate_changes(
+    old: Mapping[str, Any], new: Mapping[str, Any], old_calls: object, new_calls: object
+) -> list[str]:
+    """What changed between two wire mandates (and the run's model-call budget), in words."""
+    changes: list[str] = []
+    old_scope, new_scope = old.get("scope") or {}, new.get("scope") or {}
+    for field_name in ("file_globs", "protected_paths", "allowed_commands", "destinations"):
+        before, after = set(old_scope.get(field_name) or []), set(new_scope.get(field_name) or [])
+        changes += [f"{field_name} + {item}" for item in sorted(after - before)]
+        changes += [f"{field_name} - {item}" for item in sorted(before - after)]
+    before, after = set(old.get("grants") or []), set(new.get("grants") or [])
+    changes += [f"grants + {item}" for item in sorted(after - before)]
+    changes += [f"grants - {item}" for item in sorted(before - after)]
+    if old.get("auto_level") != new.get("auto_level"):
+        changes.append(f"auto_level {old.get('auto_level')} -> {new.get('auto_level')}")
+    old_budgets, new_budgets = old.get("budgets") or {}, new.get("budgets") or {}
+    for name in sorted({*old_budgets, *new_budgets}):
+        if old_budgets.get(name) != new_budgets.get(name):
+            changes.append(f"{name} {old_budgets.get(name)} -> {new_budgets.get(name)}")
+    if old_calls != new_calls:
+        changes.append(f"max_model_calls {old_calls} -> {new_calls}")
+    return changes
+
+
+def record_revision(
+    store: InMemoryRunStore,
+    run_id: str,
+    config: Mapping[str, Any],
+    new_wire: Mapping[str, Any],
+    new_calls: object,
+    *,
+    by: str,
+    actor: str = "local-user",
+) -> list[str]:
+    """Record ``agent.mandate.revised`` (old and new digests, what changed, who) when the
+    mandate or the run's model-call budget changes; what changed."""
+    old_wire = config.get("mandate") or {}
+    changes = mandate_changes(old_wire, new_wire, config.get("max_model_calls"), new_calls)
+    if changes:
+        store.append_event(
+            run_id,
+            contracts.MANDATE_REVISED,
+            payload={
+                "old_digest": Mandate.from_wire(old_wire).digest(),
+                "new_digest": Mandate.from_wire(new_wire).digest(),
+                "changes": changes[:50],
+                "by": by,
+                "actor": actor,
+            },
+        )
+    return changes
 
 
 class FileObservations:
@@ -310,17 +366,25 @@ class MeteredModel:
         *,
         max_tokens: int | None = None,
         max_cost: float | None = None,
+        max_calls: int | None = None,
     ) -> None:
         self._model = model
         self.meter = meter
         self._max_tokens = max_tokens
         self._max_cost = max_cost
+        self._max_calls = max_calls
 
     @property
     def capabilities(self) -> ModelCapabilities:
         return self._model.capabilities
 
     def complete(self, request: ModelRequest) -> ModelReply:
+        if self._max_calls is not None and self.meter.calls >= self._max_calls:
+            # A budget of the run (counted across resumes), not of this process.
+            raise ModelRefused(
+                f"model-call budget reached ({self.meter.calls}/{self._max_calls} calls)",
+                limit="model_calls",
+            )
         reply = self._model.complete(request)
         self.meter.add(reply)
         usage = reply.usage

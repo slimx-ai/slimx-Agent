@@ -311,7 +311,7 @@ def test_unusable_replies_get_one_repair_turn_naming_the_problem(reply, problem)
         ('{"actions": [{"name": "x", "arguments": []}]}', "must be a JSON object"),
         ('{"rationale": 3}', "'rationale' must be a string"),
         ('{"notes": 3}', "'notes' must be a string"),
-        ('{"finish": ""}', "non-empty string"),
+        ('{"finish": "  "}', "non-empty string"),
         ('{"other": 1}', "unknown fields"),
         ("```\n{bad}\n```", "not valid JSON"),
     ],

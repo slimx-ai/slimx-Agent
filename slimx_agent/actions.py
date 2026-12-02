@@ -770,19 +770,39 @@ def tree_in_scope(path: str, globs: Sequence[str]) -> bool:
     return False
 
 
+def _quoted_argv(command: str) -> list[str] | None:
+    """The tokens of ``command`` when it is exactly ``shlex.join`` of them, else ``None``."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    return tokens if tokens and shlex.join(tokens) == command else None
+
+
 def command_allowed(command: str, allowed: Sequence[str]) -> bool:
     """Whether one claimed command line is inside the allowed command prefixes.
 
     ``"*"`` admits any command (the host's attested isolated runner, not the list, is then the
     boundary). Otherwise a line without shell syntax must start with the tokens of one allowed
     entry; a line with shell syntax (``;``, ``&&``, pipes, substitutions, quotes, globs …) is a
-    shell program and only ``"*"`` admits it, because it can chain anything after a prefix.
+    shell program and only ``"*"`` admits it, because it can chain anything after a prefix —
+    except a line that is exactly the shell-quoted form of an argv (``shlex.join``, so every
+    special character sits inside single quotes), which is matched by its tokens.
     """
     if "*" in allowed:
         return True
-    if not isinstance(command, str) or not command.strip() or _SHELL_CHARS & set(command):
+    if not isinstance(command, str) or not command.strip():
         return False
-    tokens = command.split()
+    if _SHELL_CHARS & set(command):
+        # One exception: a line that is exactly the shell-quoted form of an argv (what
+        # ``shlex.join`` writes for ``argv`` with a space or quote in an argument). Single
+        # quotes disable every expansion, so it runs as those tokens and nothing else.
+        quoted = _quoted_argv(command)
+        if quoted is None:
+            return False
+        tokens = quoted
+    else:
+        tokens = command.split()
     for entry in allowed:
         try:
             prefix = shlex.split(entry)
