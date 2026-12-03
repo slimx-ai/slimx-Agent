@@ -7,6 +7,8 @@ identity only until a tag or published artifact exists; see [`docs/release.md`](
 
 ## 0.22.0 — unreleased (not tagged or published)
 
+- A late objective decision or failure cannot replace an authoritative cancellation with paused/completed state. Hosts still fence proposal and lifecycle writes atomically.
+
 Objective mode. A run can now be an objective under a member's **mandate**, driven by a
 host-supplied **decider**, through the same engine loop, store, registry, ledger seams and event
 log as a plan run. Plan mode is unchanged: `tests/test_plan_equivalence.py` replays 23 plan-mode
