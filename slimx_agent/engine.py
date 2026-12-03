@@ -1332,6 +1332,9 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 run, PAUSE_DECIDER_ERROR, "The decider raised an unexpected error; paused."
             )
         self.host.check_lease()
+        current = self.store.get_run(run.id)
+        if current is None or current.status in TERMINAL_RUN_STATUSES:
+            return _Control.STOP
         if decision.kind not in DECISION_KINDS:
             return self._pause(
                 run, PAUSE_DECIDER_FAILED, "The decider returned an unrecognized decision."
@@ -1811,6 +1814,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
     def _pause(
         self, run: RunT, reason_code: str, reason: str, extra: dict[str, object] | None = None
     ) -> _Control:
+        # A decider or host can return after cancellation. A failure is not authority to
+        # resurrect that terminal run as paused. The host still fences the write atomically.
+        current = self.store.get_run(run.id)
+        if current is None or current.status in TERMINAL_RUN_STATUSES:
+            return _Control.STOP
         self.store.set_run_status(run, "paused")
         self.store.append_event(
             run.id,

@@ -1884,3 +1884,24 @@ def test_honest_usage_still_pauses_at_the_budget_and_zero_does_not():
     host2.usage_value = Usage(tokens=0, cost=0.0)
     _drive(store2, host2, decider2)
     assert store2.run.status == "completed"
+
+
+@pytest.mark.parametrize("reply", ["failure", "bug", "blocked", "finish"])
+def test_cancellation_during_a_decision_never_resurrects_or_finishes_the_run(reply):
+    store, host, decider = _setup([])
+
+    def cancel(_context):
+        store.run.status = "cancelled"
+        if reply == "failure":
+            raise DecisionFailed("cancelled provider")
+        if reply == "bug":
+            raise RuntimeError("late failure")
+        return Decision(reply, "late")
+
+    decider.script = [cancel]
+    _drive(store, host, decider)
+    assert store.run.status == "cancelled"
+    assert contracts.RUN_PAUSED not in store.types()
+    assert contracts.RUN_COMPLETED not in store.types()
+    assert len(decider.contexts) == 1
+    assert store.steps == []
