@@ -128,6 +128,7 @@ from slimx_agent.objective import (
     UntrustedText,
     Usage,
     decision_problem,
+    empty_workspace_search,
     usage_problem,
 )
 from slimx_agent.store import (
@@ -1005,12 +1006,27 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             if isinstance(refs, dict)
             else refs
         )
+        arguments = policies.step_arguments(step)
+        identity: Any = action_digest(step.type, arguments)
+        empty = empty_workspace_search(
+            self.catalog.get(step.type), step.status, refs if isinstance(refs, dict) else None
+        )
+        if empty and isinstance(arguments, Mapping) and isinstance(arguments.get("pattern"), str):
+            # Only outcome bookkeeping uses this identity. Admissions, approvals and repeat
+            # dispatch checks still bind the exact action and its original arguments.
+            scope = {key: value for key, value in arguments.items() if key != "pattern"}
+            scope.setdefault("path", ".")
+            scope.setdefault("glob", "*")
+            identity = "empty_workspace_search:" + action_digest(step.type, scope)
+        else:
+            empty = False
         return [
             step.type,
-            action_digest(step.type, policies.step_arguments(step)),
+            identity,
             step.status,
             kept,
-            self._content_digest(run, step),
+            # Query echoes in diagnostic text cannot turn certified zero hits into new data.
+            "" if empty else self._content_digest(run, step),
         ]
 
     def _observes(self, step: StepT) -> bool:
