@@ -17,6 +17,16 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 
 ### Fixed
 
+- Source omission metadata is structurally separate from action arguments. Workspace write/edit
+  descriptors and portable handlers reject reserved diagnostic/reference-only text; native
+  validation uses the existing single repair turn. Repeated invalid action arguments pause
+  without an output-format downgrade; malformed formats retain their fallback. `literal_text: true`
+  permits intentional literal text, including exact edits repairing historical corrupt markers, and is
+  bound by the action digest. Empty, short, incomplete source and embedded examples stay valid.
+  Hosts can reuse `slimx_agent.source_text.source_text_problem` when validating frozen input.
+  Migration: old checkpoints remain readable; intentional marker-only writes/edits now need the
+  flag. This remains the untagged 0.22.0 candidate, with no plan-mode or policy change.
+
 - Native context assembly now tries complete retained material, preserves full objectives and
   accepted guidance, and deduplicates guidance by ID across retries. An optional host request-fit
   callback reuses exact serializer/tokenizer accounting; unknown model windows use an explicit

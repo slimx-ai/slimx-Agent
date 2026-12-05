@@ -360,7 +360,7 @@ def test_written_content_never_reaches_the_checkpoint_titles_or_log(greet, tmp_p
         JsonlRunStore(state / "journal.jsonl").runs()[0].id
     )
     assert all(secret not in step.title for step in steps)
-    assert "chars sha256:" in steps[0].title
+    assert "omitted_text" in steps[0].title
 
 
 def test_the_cli_prints_no_control_characters(greet, tmp_path):

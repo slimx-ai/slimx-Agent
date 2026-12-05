@@ -6,7 +6,6 @@ data; descriptions come from the :class:`~slimx_agent.actions.ActionDescriptor`.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -15,6 +14,7 @@ from typing import Any, Final
 
 from slimx_agent.actions import ActionDescriptor, EffectLevel
 from slimx_agent.model import ActionSpec
+from slimx_agent.source_text import OMITTED_TEXT_PREFIX, text_summary
 
 # Strategy-internal actions: answered by the strategy itself, never dispatched (L0: they read
 # only what the strategy already holds, or end the turn).
@@ -242,16 +242,24 @@ CONTENT_ARGUMENTS: Final = frozenset({"content", "old_text", "new_text"})
 _LONG_ARGUMENT: Final = 80
 
 
-def _summarized(key: str, value: Any) -> Any:
-    if isinstance(value, str) and (key in CONTENT_ARGUMENTS or len(value) > _LONG_ARGUMENT):
-        digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]
-        return f"<{len(value)} chars sha256:{digest}>"
-    return value
-
-
 def arguments_text(arguments: Mapping[str, Any], limit: int = 160) -> str:
     """The arguments for the log, a title or the transcript: written content (``content``,
     ``old_text``, ``new_text``) and any long string appear by size and digest, never verbatim,
     so a checkpoint or a step title never holds what an action writes."""
-    shown = {str(key): _summarized(str(key), value) for key, value in arguments.items()}
+    shown, omitted = {}, {}
+    for key, value in arguments.items():
+        if isinstance(value, str) and (key in CONTENT_ARGUMENTS or len(value) > _LONG_ARGUMENT):
+            omitted[str(key)] = text_summary(value)
+        else:
+            shown[str(key)] = value
+    if omitted:
+        # A summary lives outside the arguments: it can never look like writable content.
+        shown = {"arguments": shown, "omitted_text": omitted}
+        # Clipping JSON must not erase its diagnostic identity. Keep the reserved tag whole,
+        # including in titles; callers need room for at least that tag.
+        if limit < len(OMITTED_TEXT_PREFIX):
+            raise ValueError("argument summary limit cannot hold the omitted-text tag")
+        room = limit - len(OMITTED_TEXT_PREFIX)
+        body = " " + json.dumps(shown, sort_keys=True, default=str)
+        return OMITTED_TEXT_PREFIX + (clip(body, room) if room else "")
     return clip(json.dumps(shown, sort_keys=True, default=str), limit)
