@@ -330,6 +330,21 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   reads only (files may have changed between drives),
   so a read stall gets one new reflection per resume, as a new stall ended within a few
   decisions. The run's budgets (actions, decisions, model calls) count across resumes.
+  A completed workspace `search_files` result with an exact integer `matches: 0` is the same
+  outcome when only its literal pattern changes within the same path/glob scope and read epoch.
+  Query echoes do not add information. Different scopes, nonempty results and fresh epochs remain
+  distinct; failures and ambiguous counts retain their ordinary semantics. Zero hits are not proof
+  that required source or an executable is absent, or that every requested absence check is useless.
+  For deliberate absence investigations, retain scoped findings with their observation references
+  through an offered recording action, or batch independent reads within the existing limits.
+  A host without a finding action may use an existing authorized write when appropriate, or report
+  partial findings and the blocker; findings remain unverified. The native menu prefers offered
+  alternatives after empty-search stalls or an unsuccessful command; explicitly described tools
+  retain declaration priority. Its advice uses recorded outcomes, points to project inspection and
+  available capabilities, and never invents an installed toolchain. File changes are labelled as changes,
+  not verification of the objective; the host still owns acceptance. No extra stall counter or
+  action cap is added. Old checkpoints remain readable; historical empty outcomes now participate
+  in this normalization, which can change subsequent stall timing without changing action identity.
 - **Names and bytes.** A file name that is not valid UTF-8 is listed escaped and marked, and
   cannot be read or written. On a case-insensitive or normalizing filesystem, a spelling that
   the filesystem resolves to another existing entry is refused; on a case-sensitive one,

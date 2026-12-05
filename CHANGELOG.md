@@ -17,6 +17,15 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
 
 ### Fixed
 
+- Objective progress normalizes completed, certified empty workspace searches by path/glob scope
+  and existing read epoch, so changing only the query or its diagnostic echo cannot reset a stall.
+  The existing no-progress budget and one reflection remain authoritative. Native advice and menu
+  order respond to empty-search stalls and recorded unsuccessful commands, keep offered-tool
+  boundaries, and distinguish file changes from objective verification. No failure-text guessing,
+  new cap or host-specific requirement records. Migration: checkpoints remain readable; retained
+  empty outcomes can change subsequent stall timing, while exact action digests, authority and
+  plan mode are unchanged. Version remains the untagged 0.22.0 candidate.
+
 - Source omission metadata is structurally separate from action arguments. Workspace write/edit
   descriptors and portable handlers reject reserved diagnostic/reference-only text; native
   validation uses the existing single repair turn. Repeated invalid action arguments pause

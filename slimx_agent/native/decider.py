@@ -13,7 +13,7 @@ One decision per engine turn:
    injection easy.)
 3. **Ask** the model on the strongest output path its capabilities allow — native action calls,
    JSON mode, or a fenced JSON block — with one bounded repair turn for an unusable reply and a
-   downgrade to the next path after a second failure.
+   downgrade to the next path after a second format failure (invalid action arguments pause).
 4. **Answer** strategy-internal calls itself (``update_notes``, ``read_observation``,
    ``describe_action``) and turn the rest into a decision: proposals persisted through the host's
    :class:`~slimx_agent.objective.ProposalSink` (``act``), ``finish`` or ``ask_member``
@@ -107,6 +107,7 @@ from slimx_agent.objective import (
     Observation,
     Proposal,
     ProposalSink,
+    empty_workspace_search,
 )
 
 STATE_VERSION: Final = 1
@@ -419,6 +420,8 @@ class NativeDecider[RunT, StepT]:
         recent = [str(entry.get("name", "")) for entry in reversed(state.log[-10:])]
         focus = " ".join([self._objective, state.notes, *(item.text[:2_000] for item in new)])
         ranked = rank_actions(offered, focus, recent)
+        deprioritized, _hint = self._adaptation(context, state)
+        ranked.sort(key=lambda descriptor: descriptor.name in deprioritized)
         try:
             return self._decide(run, context, state, new, ranked)
         except DeciderBudgetExhausted:
@@ -834,7 +837,12 @@ class NativeDecider[RunT, StepT]:
                 # Without a readable store reference this bounded excerpt is the only way
                 # to carry an omitted observation after the engine's cursor advances.
                 entry["unshown_text"] = clip(text, self._settings.observation_chars * 2)
-            new.append(_New(entry, text, self._track(state, call, entry, refs, text)))
+            shown_in = self._track(state, call, entry, refs, text)
+            if empty_workspace_search(
+                self._catalog.get(str(entry["name"])), observation.status, refs
+            ):
+                entry["empty_search_content"] = state.content
+            new.append(_New(entry, text, shown_in))
         while len(state.log) > self._settings.log_entries:
             old = state.log.pop(0)
             status = str(old.get("status", "?"))
@@ -1487,9 +1495,59 @@ class NativeDecider[RunT, StepT]:
             messages, specs, limit, core, max(declared, first), shown_observations, shown_reads
         )
 
+    def _adaptation(self, context: DecisionContext, state: _State) -> tuple[set[str], str]:
+        """Advice and menu order from current recorded outcomes; never new capability or policy.
+
+        The engine owns whether progress stalled. This view adds no counter and does not infer
+        executable availability or a failure family from arbitrary observation text.
+        """
+        if not state.log:
+            return set(), ""
+        latest = state.log[-1]
+        if (context.unchanged_signatures or context.reflection) and latest.get(
+            "empty_search_content"
+        ) == state.content:
+            findings = (
+                "If zero hits answer a requested check, record the scope and observation with "
+                "record_note; the finding remains unverified. Batch independent reads within "
+                "current limits."
+                if "record_note" in context.available_actions
+                else "For requested absence checks, keep scoped findings and batch independent "
+                "reads within current limits. Preserve findings through an offered, authorized "
+                "recording/write action when appropriate; otherwise report partial findings or "
+                "ask_member with the blocker. Findings are not verification."
+            )
+            return {"search_files"}, (
+                "Recent searches returned no visible hits. search_files searches literal workspace "
+                "text, not the web or installed tools; this does not prove required source or "
+                "capability is absent. Inspect offered listing/read actions or change approach. "
+                + findings
+            )
+        for record in state.commands.values():
+            if (
+                record.get("n") == latest.get("n")
+                and record.get("content") == state.content
+                and (
+                    record.get("status") == "failed"
+                    or record.get("timed_out")
+                    or (type(record.get("exit")) is int and record["exit"] != 0)
+                )
+            ):
+                return {str(latest.get("name"))}, (
+                    "The latest command did not pass. Use its recorded diagnostic and inspect "
+                    "the project manifest and available capabilities before choosing another "
+                    "command. An offered command action does not prove an executable is installed. "
+                    "Use an offered alternative when suitable; ask_member with the observed "
+                    "blocker when a required capability is unavailable."
+                )
+        return set(), ""
+
     def _closing(self, context: DecisionContext, state: _State) -> list[str]:
         """The lines that end every request: what the last decisions came to, and the ask."""
         lines: list[str] = []
+        _deprioritized, hint = self._adaptation(context, state)
+        if hint:
+            lines.append(hint)
         if context.unchanged_signatures:
             lines.append(
                 f"Nothing changed over the last {context.unchanged_signatures} decision(s): "
@@ -1730,7 +1788,12 @@ def _evidence_parts(state: _State, budget: int, check: Sequence[str] | None = No
         results.append(result)
     changed = sorted(state.changed.items(), key=lambda pair: -pair[1])
     files = [f"{_quoted(path, 160)} (#{n})" for path, n in changed]
-    files_line = "Files this run changed (newest first): " + ", ".join(files) if files else ""
+    qualification = " (file changes alone do not verify the objective)"
+    files_line = (
+        "Files this run changed (newest first): " + ", ".join(files) + qualification
+        if files
+        else ""
+    )
 
     def total() -> int:
         listed = [_RESULTS_HEADING, *results] if results else []
@@ -1744,13 +1807,15 @@ def _evidence_parts(state: _State, budget: int, check: Sequence[str] | None = No
         left = room - _size([_RESULTS_HEADING, *results] if results else []) - len(_SEPARATOR)
         prefix = "Files this run changed (newest first): "
         for item in files:
-            candidate = prefix + ", ".join([*kept, item]) + f" (and {len(files)} more)"
+            candidate = (
+                prefix + ", ".join([*kept, item]) + f" (and {len(files)} more)" + qualification
+            )
             if len(candidate) > left:
                 break
             kept.append(item)
         more = len(files) - len(kept)
         tail = f" (and {more} more)" if more else ""
-        files_line = prefix + ", ".join(kept) + tail if kept else ""
+        files_line = prefix + ", ".join(kept) + qualification + tail if kept else ""
     shown = [*([files_line] if files_line else [])]
     if results:
         shown += [_RESULTS_HEADING, *results]

@@ -25,6 +25,9 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
 from slimx_agent.actions import (
+    READ,
+    ActionDescriptor,
+    EffectLevel,
     ResourceClaims,
     action_digest,  # noqa: F401 - re-exported for hosts
     finite_number,
@@ -141,6 +144,29 @@ class Observation:
     text: UntrustedText | None = None
     detail: str = ""
     reason_code: str = ""
+
+
+def empty_workspace_search(
+    descriptor: ActionDescriptor | None, status: str, refs: Mapping[str, Any] | None
+) -> bool:
+    """The workspace search contract reported no matches, not a guessed failure family.
+
+    This says only that the literal search returned no visible hits in its attempted scope;
+    it never proves that a file, requirement or executable is absent. Other read contracts,
+    failed/skipped searches and malformed counts keep their ordinary outcome semantics.
+    """
+    return (
+        descriptor is not None
+        and descriptor.name == "search_files"
+        and descriptor.family == "workspace"
+        and descriptor.capability == READ
+        and descriptor.level == EffectLevel.L0
+        and descriptor.derive is None
+        and status == "completed"
+        and refs is not None
+        and type(refs.get("matches")) is int
+        and refs["matches"] == 0
+    )
 
 
 @dataclass(frozen=True)
