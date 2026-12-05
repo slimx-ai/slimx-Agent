@@ -54,6 +54,7 @@ from slimx_agent.actions import (
     path_problem,
 )
 from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observe, safe_text
+from slimx_agent.source_text import source_text_problem
 from slimx_agent.tools import StepExecutionError
 
 
@@ -466,6 +467,16 @@ SEARCH_FILES = ActionDescriptor(
     limits=f"literal text only (no regular expressions); at most {MAX_SEARCH_HITS} matches; "
     f"files over {MAX_SEARCH_FILE_BYTES} bytes and binary files are skipped",
 )
+_LITERAL_TEXT: Final = {
+    "type": "boolean",
+    "description": "Explicitly intend diagnostic/reference-only text as literal file text.",
+}
+
+
+def _edit_source_problem(arguments: Mapping[str, Any]) -> str | None:
+    return source_text_problem(arguments, fields=("old_text", "new_text"))
+
+
 WRITE_FILE = ActionDescriptor(
     name="write_file",
     label="Write file",
@@ -478,14 +489,17 @@ WRITE_FILE = ActionDescriptor(
         "properties": {
             "path": _PATH,
             "content": {"type": "string", "maxLength": MAX_WRITE_BYTES},
+            "literal_text": _LITERAL_TEXT,
         },
         "required": ["path", "content"],
         "additionalProperties": False,
     },
     claims=path_claims,
     claim_kinds=frozenset({CLAIM_WRITES}),
+    extra_check=source_text_problem,
     description="Create a file in the workspace, or replace its whole content. Missing "
-    "directories are created.",
+    "directories are created. Supply actual source text, never an omitted-text summary or "
+    "observation reference; literal_text=true explicitly permits that text as literal content.",
     returns="whether the file was created or replaced, and its size",
     limits=f"content up to {MAX_WRITE_BYTES} bytes; the mandate decides which paths may change",
 )
@@ -503,14 +517,18 @@ EDIT_FILE = ActionDescriptor(
             "old_text": {"type": "string", "minLength": 1, "maxLength": MAX_WRITE_BYTES},
             "new_text": {"type": "string", "maxLength": MAX_WRITE_BYTES},
             "replace_all": {"type": "boolean"},
+            "literal_text": _LITERAL_TEXT,
         },
         "required": ["path", "old_text", "new_text"],
         "additionalProperties": False,
     },
     claims=path_claims,
     claim_kinds=frozenset({CLAIM_WRITES}),
+    extra_check=_edit_source_problem,
     description="Replace exact text in a workspace file. old_text must occur exactly once "
-    "unless replace_all is true; copy it from the file without the line-number prefix.",
+    "unless replace_all is true; copy it from the file without the line-number prefix. "
+    "Use actual text, never an omitted-text summary or observation reference. literal_text=true "
+    "permits intentional literal text, including matching a historical marker to repair it.",
     returns="how many occurrences were replaced, with the changed lines in context",
     limits="the file must be text; bytes that are not valid UTF-8 are kept as they are (text "
     "holding them cannot be matched); the mandate decides which paths may change",
@@ -618,6 +636,8 @@ _NOT_UNICODE: Final = "holds text that is not valid Unicode (a lone surrogate); 
 
 
 def _write(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    if problem := WRITE_FILE.check_arguments(arguments):
+        raise WorkspaceError(problem)
     relative = str(arguments["path"])
     content = str(arguments["content"])
     if not utf8(content):
@@ -633,6 +653,8 @@ def _write(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dic
 
 
 def _edit(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    if problem := EDIT_FILE.check_arguments(arguments):
+        raise WorkspaceError(problem)
     relative = str(arguments["path"])
     data, size = workspace.read(relative, MAX_WRITE_BYTES + 1)
     if size > MAX_WRITE_BYTES:

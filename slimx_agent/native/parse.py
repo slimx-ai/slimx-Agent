@@ -57,6 +57,10 @@ _WHOLE_FENCE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
 class ReplyProblem(ValueError):
     """The reply cannot be used as it is; the message says why, for a repair turn."""
 
+    def __init__(self, message: str, *, format_problem: bool = True) -> None:
+        super().__init__(message)
+        self.format_problem = format_problem
+
 
 @dataclass(frozen=True)
 class ParsedReply:

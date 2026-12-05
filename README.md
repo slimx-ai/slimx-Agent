@@ -290,6 +290,20 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   and close observation fences. Final host send admission remains authoritative.
   Older checkpoints remain readable, but guidance already clipped or removed by an older version
   cannot be reconstructed from them. Finish summaries retain their existing bounded delivery path.
+- **Source text and diagnostics.** Compact action history keeps omitted text under separate
+  `omitted_text` metadata, never as a replacement `content`, `old_text` or `new_text` argument.
+  Its reserved `[omitted_text]` prefix remains intact when diagnostic details are clipped.
+  Workspace writes and exact edits reject whole diagnostic/reference representations, including
+  historical `<N chars sha256:...>` summaries, digest-only strings, and observation-reference
+  objects. Supply actual text, using `read_file` for current source or `read_observation` for
+  retained text (which may be stale after a change). No extra source is injected into context.
+  Empty, short, incomplete source and embedded diagnostic examples remain valid. Set
+  `literal_text: true` only for intentional literal diagnostic text, including matching an
+  existing corrupt marker to repair it; the flag is part of the action digest. Descriptors and
+  portable handlers share `slimx_agent.source_text.source_text_problem`; hosts composing a
+  descriptor check must retain it and validate frozen arguments again before mutation.
+  Invalid action arguments get one repair turn, then pause without an output-format downgrade;
+  malformed reply formats retain their existing fallback. Older checkpoints remain readable.
 - **Stall detection.** A read repeated after something really changed counts as progress; an
   action repeated with the same outcome never does. Only a write, an edit or a command with an
   outcome the run has not seen before (or a pause, an ask, a new drive) opens a new "epoch" in
