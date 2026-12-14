@@ -625,6 +625,9 @@ RUN_RECLAIMED = "agent.run.reclaimed"
 # BUDGET_REVISED: the host recorded a member's change to the run's budgets, which are outside
 # the mandate digest (old and new values; host-emitted). OUTCOME_RESOLVED: a member said
 # whether an action whose outcome was unknown happened (host-emitted, with who decided).
+# The start charges an attempt. A finish request survives a cut inside host verification.
+DECISION_STARTED = "agent.decision.started"
+FINISH_REQUESTED = "agent.finish.requested"
 DECISION_MADE = "agent.decision.made"
 GUIDANCE_APPLIED = "agent.guidance.applied"
 MANDATE_ASKED = "agent.mandate.asked"
@@ -664,6 +667,8 @@ EVENT_TYPES: tuple[str, ...] = (
     REPORT_SECTION,
     RUN_ENQUEUED,
     RUN_RECLAIMED,
+    DECISION_STARTED,
+    FINISH_REQUESTED,
     DECISION_MADE,
     GUIDANCE_APPLIED,
     MANDATE_ASKED,

@@ -7,6 +7,10 @@ identity only until a tag or published artifact exists; see [`docs/release.md`](
 
 ## 0.22.0 — unreleased (not tagged or published)
 
+- Objective decisions now consume budget at strategy entry. Resume closes unpublished and
+  repeated actions, recovers pending verification and holds incompatible strategy state.
+  Hosts must retain the new attempt and finish events. See [migration details](docs/service-contract.md#objective-mode-protocol-2).
+
 - A late objective decision or failure cannot replace an authoritative cancellation with paused/completed state. Hosts still fence proposal and lifecycle writes atomically.
 
 Objective mode. A run can now be an objective under a member's **mandate**, driven by a

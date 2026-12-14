@@ -302,12 +302,22 @@ engine re-verifies that same finish against fresh host evidence instead of spend
 decision or trusting the prior acceptance. Reverification neither records model usage nor creates
 an extra counted decision. No wire migration or budget increase is required.
 
-Only `act` carries actions: a `finish` or `blocked` answer with a non-empty `actions` array is
-outside the wire shape. Such an answer, any other answer outside the shape, a host error or a
-transport failure is an **unobserved decision**: no decision is recorded and the run pauses with
-`decision_unobserved` (when the host still accepts the pause). Proposed actions the host already
-persisted are found in the log on the next drive and gated like any other action.
-`independent: true` is recorded; batches still run one action at a time.
+**Objective recovery.** The lease holder appends `agent.decision.started` before calling
+`/decide`. Its version 1 payload binds a unique `attempt_id`, lifetime `iteration` and strategy
+digest. Charge one decision per start, including interrupted and failed turns. A repair uses the
+same iteration and a separate send reservation. Hosts own physical send accounting, must fence
+proposal and checkpoint writes and must persist and replay these events in order. Remote hosts
+also bind their strategy configuration and checkpoint version to the run.
+
+Only `act` carries actions. Persist its entire ordered batch (at most 64) as pending.
+`agent.decision.made` publishes that batch and its disposition. A repeat stays skipped across
+interruptions. A lost or malformed reply pauses with `decision_unobserved`. On resume the engine
+skips unpublished proposals before draining the queue. An unresolved legacy proposal needs host
+reconciliation. Preserve legacy decision records, counting each original decision once.
+`agent.finish.requested` precedes host verification so an interrupted check can settle on the
+same claim. Guidance acknowledgements must be idempotent by ID (up to 64 per turn).
+`independent: true` remains advisory. Callback shapes are unchanged. Upgrade event consumers
+before enabling this engine and finish or reconcile open runs before downgrading.
 
 **Mandate** shape (unknown fields at any level are a protocol error):
 `{brief_digest, actor, auto_level: 0|1|2|null, grants: [string],

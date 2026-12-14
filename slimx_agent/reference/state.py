@@ -67,6 +67,8 @@ def write_atomically(path: Path, text: str) -> None:
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(temporary, path)
 
 
@@ -351,7 +353,9 @@ class FileCheckpoints:
         if not path.exists():
             return None
         value = json.loads(path.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else None
+        if not isinstance(value, dict):
+            raise TypeError("Invalid strategy checkpoint.")
+        return value
 
     def save(self, run_id: str, state: Mapping[str, Any], /) -> None:
         write_atomically(self._path(run_id), json.dumps(state, sort_keys=True, default=str))
@@ -479,27 +483,57 @@ class UsageMeter:
         self.tokens: int | None = int(tokens) if isinstance(tokens, int) else None
         self.cost: float | None = float(cost) if isinstance(cost, int | float) else None
 
-    def add(self, reply: ModelReply) -> None:
-        usage = reply.usage
+        self.purposes: dict[str, int] = dict(saved.get("purposes", {}))
+        # A reservation found on disk is a call of unknown usage. It stays charged.
+        self.pending = ""
+
+    def reserve(self, purpose: str) -> None:
+        """Charge before port entry. A lost reply can never expose the previous totals."""
         self.calls += 1
-        if usage.input_tokens is not None or usage.output_tokens is not None:
-            reported = (usage.input_tokens or 0) + (usage.output_tokens or 0)
-            self.tokens = (self.tokens or 0) + reported
-        if usage.cost is not None:
+        self.pending = purpose
+        self.purposes[purpose] = self.purposes.get(purpose, 0) + 1
+        self._save()
+
+    def refused(self) -> None:
+        """Only an explicit pre-entry refusal releases a reservation."""
+        if self.pending:
+            self.calls -= 1
+            self.purposes[self.pending] -= 1
+            self.pending = ""
+            self._save()
+
+    def add(self, reply: ModelReply) -> None:
+        if not self.pending:
+            self.calls += 1
+        self.pending = ""
+        usage = reply.usage
+        if usage.input_tokens is None or usage.output_tokens is None:
+            self.tokens = None
+        elif self.calls == 1 or self.tokens is not None:
+            self.tokens = (self.tokens or 0) + usage.input_tokens + usage.output_tokens
+        if usage.cost is None:
+            self.cost = None
+        elif self.calls == 1 or self.cost is not None:
             self.cost = (self.cost or 0.0) + usage.cost
         self._save()
 
     def abandon(self) -> None:
-        """A call whose wait was ended at its deadline: it was sent, so it counts as a call; what
-        it used is unknown."""
-        self.calls += 1
+        """A deadline ended the wait, not the call. Keep its reservation."""
+        self.pending = ""
+        self.tokens = self.cost = None
         self.abandoned += 1
         self._save()
 
     def _save(self) -> None:
         if self.path is not None:
-            saved = {"calls": self.calls, "tokens": self.tokens, "cost": self.cost}
-            write_atomically(self.path, json.dumps({**saved, "abandoned": self.abandoned}))
+            saved = {
+                "calls": self.calls,
+                "abandoned": self.abandoned,
+                "purposes": self.purposes,
+                "tokens": None if self.pending else self.tokens,
+                "cost": None if self.pending else self.cost,
+            }
+            write_atomically(self.path, json.dumps(saved))
 
 
 CHARS_PER_TOKEN = 4
@@ -667,7 +701,17 @@ class MeteredModel:
                     f"{self._max_tokens})",
                     limit="tokens",
                 )
-        reply = self._model.complete(request)
+        self.meter.reserve(request.purpose)
+        try:
+            reply = self._model.complete(request)
+        except ModelRefused:
+            self.meter.refused()
+            raise
+        except BaseException:
+            # The reservation already saved unknown totals. Mirror them for in-memory hosts.
+            self.meter.tokens = self.meter.cost = None
+            self.meter.pending = ""
+            raise
         self.meter.add(reply)
         usage = reply.usage
         if self._max_tokens is not None and (

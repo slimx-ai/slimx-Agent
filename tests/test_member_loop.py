@@ -49,7 +49,7 @@ def test_the_model_call_budget_is_a_budget_pause_counted_over_the_run(ws, tmp_pa
         "model-call budget reached (2/2 calls)",
     )
     left = paused.evidence[-1]
-    assert left.startswith("budget used: actions 2/60, decisions 2/no limit, model calls 2/2")
+    assert left.startswith("budget used: actions 2/60, decisions 3/no limit, model calls 2/2")
     # A resume without a new budget keeps the run's: still exhausted, no model call made.
     again = ScriptedModel([], MODES["actions"])
     still = run_objective(OBJECTIVE, workspace=ws, model=again, state_dir=state, resume=True)

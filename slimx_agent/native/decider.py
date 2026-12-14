@@ -33,7 +33,7 @@ import re
 import secrets
 import shlex
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Final
 
 from slimx_agent.actions import READ, ActionCatalog, ActionDescriptor, EffectLevel, schema_error
@@ -254,8 +254,12 @@ class _State:
 
     @classmethod
     def restore(cls, saved: Mapping[str, Any] | None, mode: str) -> _State:
-        if not saved or saved.get("version") != STATE_VERSION:
+        if saved is None:
             return cls(mode=mode)
+        if saved.get("version") != STATE_VERSION:
+            raise DecisionFailed(
+                "Incompatible checkpoint version. Restore a compatible checkpoint."
+            )
         fingerprint = saved.get("fingerprint")
         restored = cls(
             mode=str(saved.get("mode", mode)),
@@ -378,6 +382,24 @@ class NativeDecider[RunT, StepT]:
         self._menu_chars = 0
 
     # --- the decider protocol -------------------------------------------------------------
+
+    def recovery_key(self, run_id: object) -> str:
+        """Stable strategy configuration. Destination and live authority are resolved afresh."""
+        saved = self._checkpoints.load(str(run_id))
+        if saved is not None and saved.get("version") != STATE_VERSION:
+            raise DecisionFailed("Incompatible checkpoint version.")
+        return hashlib.sha256(
+            json.dumps(
+                [
+                    "slimx.native",
+                    STATE_VERSION,
+                    self._objective,
+                    self._check,
+                    asdict(self._settings),
+                ],
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
 
     def decide(self, run: RunT, context: DecisionContext, /) -> Decision[StepT]:
         key = str(context.run_id)

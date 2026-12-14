@@ -86,8 +86,7 @@ class DecisionFailed(Exception):
 class DecisionOutcomeUnknown(Exception):
     """The decider's answer was not observed (for example a lost callback response). The host
     may already have persisted actions: the engine records a ``decision_unobserved`` pause (when
-    it still can) and ends the drive; the next drive finds any persisted actions in the log and
-    gates them like every other action."""
+    it still can) and ends the drive. The next drive skips unpublished proposals."""
 
 
 class DeciderBudgetExhausted(Exception):
@@ -353,6 +352,8 @@ class DecisionContext:
     # and finish, take a different action, or say what blocks it: one reflection per stall, and
     # a further stall pauses the run.
     reflection: str = ""
+    # Run-scoped receipt for this attempt. Repair turns share it, never their send receipts.
+    attempt_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -392,7 +393,9 @@ def decision_problem(kind: object, actions: Sequence[object]) -> str | None:
 
 
 class Decider[RunT, StepT](Protocol):
-    """Proposes the next actions for an objective run. Host-supplied; model access stays there."""
+    """Proposes actions. A configurable strategy should also expose a stable string or
+    ``recovery_key(run_id)`` covering its identity, settings and checkpoint format. Wrappers
+    forward that key. Otherwise the engine binds only the qualified class name."""
 
     def decide(self, run: RunT, context: DecisionContext, /) -> Decision[StepT]: ...
 

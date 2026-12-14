@@ -514,7 +514,7 @@ def test_no_progress_is_named_to_the_model():
     assert "Nothing changed over the last 1 decision(s)" in _user(model.requests[1])
 
 
-def test_a_checkpoint_from_an_older_shape_starts_fresh_and_a_stronger_saved_mode_is_ignored():
+def test_incompatible_checkpoint_is_held_and_a_stronger_compatible_mode_is_ignored():
     checkpoints = MemoryCheckpoints()
     checkpoints.save("r", {"version": 0, "notes": "old"})
     store = Store(Run())
@@ -527,8 +527,10 @@ def test_a_checkpoint_from_an_older_shape_starts_fresh_and_a_stronger_saved_mode
         checkpoints=checkpoints,
     )
     _drive(store, TextHost(store), decider, _registry())
-    assert checkpoints.load("r")["notes"] == ""
-    checkpoints.save("r", {**checkpoints.load("r"), "mode": "actions"})
+    assert store.run.status == "paused" and not model.requests
+    assert "checkpoint" in store.payloads(contracts.RUN_PAUSED)[-1]["reason"]
+    assert checkpoints.load("r")["notes"] == "old"
+    checkpoints.save("r", {"version": 1, "mode": "actions"})
     store.run.status = "planned"
     model.replies = [_json(finish="x")]
     _drive(store, TextHost(store), decider, _registry())
