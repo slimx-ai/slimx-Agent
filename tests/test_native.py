@@ -226,6 +226,21 @@ def test_one_repair_turn_then_success():
     assert checkpoints.load("r")["failures"] == {"json": 1}
 
 
+@pytest.mark.parametrize("valid", [False, True])
+def test_length_stops_repairs_only_when_the_answer_is_unusable(valid):
+    text = _json(finish="done").text if valid else '{"finish":'
+    store, host, model, decider, registry, _ = _native(
+        [ModelReply(text, stop="length"), _json(finish="unexpected repair")], JSON
+    )
+    _drive(store, host, decider, registry)
+    assert len(model.requests) == 1
+    if valid:
+        assert store.run.status == "completed"
+    else:
+        assert _paused_on(store)["reason_code"] == "decider_failed"
+        assert "output limit" in _paused_on(store)["detail"]
+
+
 def test_a_capability_that_fails_twice_is_downgraded_for_the_run():
     store, host, model, decider, registry, checkpoints = _native(
         [

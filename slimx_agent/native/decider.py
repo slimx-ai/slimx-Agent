@@ -500,6 +500,11 @@ class NativeDecider[RunT, StepT]:
             try:
                 calls, rationale = self._usable(state, reply, by_name)
             except ReplyProblem as problem:
+                if reply.stop == "length":
+                    raise DecisionFailed(
+                        "The reply reached the output limit without a usable decision. "
+                        "Reduce the requested work or increase the output allowance."
+                    ) from None
                 state.failures[state.mode] = state.failures.get(state.mode, 0) + 1
                 if not repaired:
                     repaired = True

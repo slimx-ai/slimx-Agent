@@ -7,6 +7,8 @@ identity only until a tag or published artifact exists; see [`docs/release.md`](
 
 ## 0.22.0 — unreleased (not tagged or published)
 
+- The native strategy pauses on an unusable length-limited reply. Valid answers still
+  proceed and ordinary format errors retain their repair turn.
 - Objective decisions now consume budget at strategy entry. Resume closes unpublished and
   repeated actions, recovers pending verification and holds incompatible strategy state.
   Hosts must retain the new attempt and finish events. See [migration details](docs/service-contract.md#objective-mode-protocol-2).
