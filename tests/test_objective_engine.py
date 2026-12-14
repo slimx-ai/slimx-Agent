@@ -2009,7 +2009,12 @@ def test_partial_or_mismatched_batch_is_never_published():
 
 def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held():
     store, host, decider = _setup([("finish",)])
-    store.steps.extend([Step("repeat", "model_call"), Step("orphan", "model_call")])
+    store.steps.extend(
+        [Step("legacy", "model_call"), Step("repeat", "model_call"), Step("orphan", "model_call")]
+    )
+    store.append_event(
+        "r", contracts.STEP_SKIPPED, step_id="legacy", payload={"reason": "old skip"}
+    )
     store.append_event(
         "r",
         contracts.DECISION_MADE,
@@ -2024,7 +2029,8 @@ def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held():
     )
     store.append_event("r", contracts.RUN_PAUSED, payload={"reason_code": "decision_unobserved"})
     _drive(store, host, decider)
-    assert [s.status for s in store.steps] == ["skipped", "pending"]
+    assert [s.status for s in store.steps] == ["skipped", "skipped", "pending"]
+    assert contracts.MANDATE_REFUSED not in store.types()
     assert _paused_on(store)["reason_code"] == "decision_unobserved"
     assert not host.admitted and not decider.contexts
 

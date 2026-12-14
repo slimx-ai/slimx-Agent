@@ -669,25 +669,31 @@ class MeteredModel:
     def capabilities(self) -> ModelCapabilities:
         return self._model.capabilities
 
-    def complete(self, request: ModelRequest) -> ModelReply:
-        budgets = (
-            ("model_calls", self._max_calls),
-            ("tokens", self._max_tokens),
-            ("cost", self._max_cost),
-        )
-        lost = next((name for name, limit in budgets if limit is not None), None)
-        if self._usage_lost and lost is not None:
-            raise ModelRefused(
-                f"{self._usage_lost}, so the run's budgets cannot be enforced; the run stops "
-                "here (restore the usage record, or start a new run)",
-                limit=lost,
-            )
+    def budget_limit(self) -> tuple[str, str] | None:
+        """Check cumulative spend before strategy entry and again on every physical call."""
+        for name, limit, spent in (
+            ("model_calls", self._max_calls, self.meter.calls),
+            ("tokens", self._max_tokens, self.meter.tokens),
+            ("cost", self._max_cost, self.meter.cost),
+        ):
+            if limit is None:
+                continue
+            if self._usage_lost or (self.meter.calls and spent is None):
+                why = self._usage_lost or f"cumulative usage for {name} is unknown"
+                return name, f"{why}. Restore the usage record or start a new run."
         if self._max_calls is not None and self.meter.calls >= self._max_calls:
-            # A budget of the run (counted across resumes), not of this process.
-            raise ModelRefused(
+            return (
+                "model_calls",
                 f"model-call budget reached ({self.meter.calls}/{self._max_calls} calls)",
-                limit="model_calls",
             )
+        if self._max_cost is not None and (self.meter.cost or 0.0) >= self._max_cost:
+            return "cost", f"cost budget reached ({self.meter.cost or 0.0:g}/{self._max_cost:g})"
+        return None
+
+    def complete(self, request: ModelRequest) -> ModelReply:
+        hold = self.budget_limit()
+        if hold is not None:
+            raise ModelRefused(hold[1], limit=hold[0])
         if self._max_tokens is not None:
             # Usage is known only after a call, so a call that starts under the budget can end
             # past it (it completes and is counted). A call whose input alone, estimated, would

@@ -85,6 +85,37 @@ def test_a_model_that_reports_no_usage_cannot_run_under_a_token_budget(greet):
     assert "reported no cost" in stopped.reason
 
 
+@pytest.mark.parametrize("budgets", [Budgets(max_tokens=100_000), Budgets(max_cost=1.0)])
+def test_resume_holds_unknown_spend_before_another_decision(greet, tmp_path, budgets):
+    state = tmp_path / "state"
+    first = ScriptedModel([RuntimeError("reply lost")], MODES["actions"])
+    lost = run_objective(
+        OBJECTIVE,
+        workspace=greet,
+        model=first,
+        state_dir=state,
+        mandate=reference_mandate(OBJECTIVE, budgets=budgets),
+    )
+    assert lost.reason_code == "decider_error" and len(first.requests) == 1
+    fresh = ScriptedModel([finish("actions")], MODES["actions"])
+    held = run_objective(OBJECTIVE, workspace=greet, model=fresh, state_dir=state, resume=True)
+    assert not fresh.requests and held.decisions == lost.decisions == 1
+    assert held.reason_code == "budget_exhausted" and "unknown" in held.reason
+
+
+def test_a_repair_cannot_spend_past_the_cost_limit(greet):
+    malformed = ModelReply("broken", usage=ModelUsage(5, 3, 1.0))
+    model = ScriptedModel([malformed, finish("json")], MODES["json"])
+    outcome = run_objective(
+        OBJECTIVE,
+        workspace=greet,
+        model=model,
+        mandate=reference_mandate(OBJECTIVE, budgets=Budgets(max_cost=1.0)),
+    )
+    assert [r.purpose for r in model.requests] == ["decide"]
+    assert outcome.reason_code == "budget_exhausted" and "cost budget reached" in outcome.reason
+
+
 def test_the_meter_starts_clean_and_an_unmetered_host_reports_nothing(greet, tmp_path):
     from slimx_agent.reference import InMemoryRunStore, ReferenceHost
     from slimx_agent.reference.state import FileObservations, UsageMeter

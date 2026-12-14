@@ -856,7 +856,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 self.generation.pop(str(step_id), None)
             elif kind in (contracts.STEP_SKIPPED, contracts.MANDATE_REFUSED):
                 reason = payload.get("reason_code")
-                self.closed[str(step_id)] = reason if isinstance(reason, str) else REASON_SUPERSEDED
+                self.closed[str(step_id)] = reason if isinstance(reason, str) else ""
                 self.bindings.pop(str(step_id), None)
                 if payload.get("reason_code") == REASON_NOT_RUN_REPEATED:
                     self.unrun.add(str(step_id))
@@ -893,13 +893,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 continue  # in particular a running action still belongs to the outcome ledger
             key = str(step.id)
             origin = getattr(step, "origin", None)
-            if key in self.unrun:
-                self._not_run(run, [step])
-            elif self.closed.get(key) in (PAUSE_DECISION_UNOBSERVED, SUPERSEDED_BY_GUIDANCE):
-                # The skip event landed, but the row update did not. No mandate refusal occurred.
-                self.store.set_step_state(step.id, "skipped", error=None)
-            elif key in self.closed:
-                self._refuse(run, step, self.closed[key])
+            if key in self.unrun or key in self.closed:
+                self._restore_closed(run, step)
             elif key in self.proposed or origin in ("host", "check"):
                 continue
             elif self.open_attempt and self.pending_finish is None and origin in (None, "decider"):
@@ -1681,7 +1676,16 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 "decisions",
                 f"decision budget reached ({self.decisions}/{budgets.max_decisions} decisions)",
             )
-        return self._usage_limit(run, budgets)
+        limit = self._usage_limit(run, budgets)
+        if limit is not None:
+            return limit
+        # The host can know that no send is possible before we charge a strategy attempt.
+        check = getattr(self.host, "decision_budget_limit", None)
+        if check is not None:
+            hold = self._call("decision_budget_limit", check)
+            if hold is not None:
+                return PAUSE_BUDGET, hold[0], hold[1]
+        return None
 
     def _usage_limit(self, run: RunT, budgets: Budgets) -> tuple[str, str, str] | None:
         """Admit another model send only within the usage limits the host can report."""
@@ -1734,10 +1738,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             # the engine never dispatches it again on its own.
             return self._unknown_outcome(run, step, descriptor, arguments)
         if str(step.id) in self.closed:
-            # Guidance superseded this action. Whatever status a host has written on it since (a
-            # stale approval, say), it is never evaluated or dispatched again: the decider
-            # proposes a new action if it is still wanted.
-            return self._refuse(run, step, REASON_SUPERSEDED)
+            return self._restore_closed(run, step)
         if step.status in _NOT_STARTED and self._guidance(run):
             # Guidance is taken at the next action boundary, never mid-action: every action that
             # has not started — pending, parked on an ask, or approved — is superseded and the
@@ -1888,6 +1889,18 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return descriptor.profile(arguments).idempotency == Idempotency.REPLAY_SAFE
         except Exception:  # noqa: BLE001 - a faulty descriptor is never replay-safe
             return False
+
+    def _restore_closed(self, run: RunT, step: StepT) -> _Control:
+        """Restore a stale row using its journal disposition, including legacy skips."""
+        key = str(step.id)
+        if key in self.unrun:
+            self._not_run(run, [step])
+        elif self.closed[key] in ("", PAUSE_DECISION_UNOBSERVED, SUPERSEDED_BY_GUIDANCE):
+            # The skip event landed, but the row update did not. No mandate refusal occurred.
+            self.store.set_step_state(step.id, "skipped", error=None)
+        else:
+            return self._refuse(run, step, self.closed[key])
+        return _Control.CONTINUE
 
     def _close(self, run: RunT, step: StepT, code: str, reason: str, **detail: object) -> None:
         # Journal the disposition first. A stale approval cannot resurrect a closed action.

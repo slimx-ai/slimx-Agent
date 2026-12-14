@@ -587,6 +587,7 @@ def _run(
         check=check_argv,
         guidance=guidance or state.guidance,
         usage=meter,
+        decision_budget_limit=port.budget_limit,
         interrupted=lambda: bool(getattr(runner, "interrupted", False)),
     )
     if announce is not None:
