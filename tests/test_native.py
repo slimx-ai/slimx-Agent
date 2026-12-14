@@ -226,6 +226,21 @@ def test_one_repair_turn_then_success():
     assert checkpoints.load("r")["failures"] == {"json": 1}
 
 
+@pytest.mark.parametrize("valid", [False, True])
+def test_length_stops_repairs_only_when_the_answer_is_unusable(valid):
+    text = _json(finish="done").text if valid else '{"finish":'
+    store, host, model, decider, registry, _ = _native(
+        [ModelReply(text, stop="length"), _json(finish="unexpected repair")], JSON
+    )
+    _drive(store, host, decider, registry)
+    assert len(model.requests) == 1
+    if valid:
+        assert store.run.status == "completed"
+    else:
+        assert _paused_on(store)["reason_code"] == "decider_failed"
+        assert "output limit" in _paused_on(store)["detail"]
+
+
 def test_a_capability_that_fails_twice_is_downgraded_for_the_run():
     store, host, model, decider, registry, checkpoints = _native(
         [
@@ -514,7 +529,7 @@ def test_no_progress_is_named_to_the_model():
     assert "Nothing changed over the last 1 decision(s)" in _user(model.requests[1])
 
 
-def test_a_checkpoint_from_an_older_shape_starts_fresh_and_a_stronger_saved_mode_is_ignored():
+def test_incompatible_checkpoint_is_held_and_a_stronger_compatible_mode_is_ignored():
     checkpoints = MemoryCheckpoints()
     checkpoints.save("r", {"version": 0, "notes": "old"})
     store = Store(Run())
@@ -527,8 +542,10 @@ def test_a_checkpoint_from_an_older_shape_starts_fresh_and_a_stronger_saved_mode
         checkpoints=checkpoints,
     )
     _drive(store, TextHost(store), decider, _registry())
-    assert checkpoints.load("r")["notes"] == ""
-    checkpoints.save("r", {**checkpoints.load("r"), "mode": "actions"})
+    assert store.run.status == "paused" and not model.requests
+    assert "checkpoint" in store.payloads(contracts.RUN_PAUSED)[-1]["reason"]
+    assert checkpoints.load("r")["notes"] == "old"
+    checkpoints.save("r", {"version": 1, "mode": "actions"})
     store.run.status = "planned"
     model.replies = [_json(finish="x")]
     _drive(store, TextHost(store), decider, _registry())

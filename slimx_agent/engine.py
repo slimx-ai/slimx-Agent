@@ -53,6 +53,7 @@ import hashlib
 import json
 import re
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
@@ -258,6 +259,15 @@ type EngineEvent = tuple[str, EventPayload]
 _MAX_PAYLOAD_IDS = 64
 
 
+def is_decision_attempt(kind: object, payload: Mapping[str, Any]) -> bool:
+    """Charge each start once. Legacy journals have only the original decision."""
+    return kind == contracts.DECISION_STARTED or (
+        kind == contracts.DECISION_MADE
+        and "attempt_id" not in payload
+        and payload.get("reverified") is not True
+    )
+
+
 def drive_mode(run: object) -> str:
     """The run's drive mode (``plan`` when the host declares none); refuses an unknown one."""
     mode = getattr(run, "drive_mode", None)
@@ -343,6 +353,9 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     if objective is not None:
         # Before any write: the lease, the host's protocol (its mandate) and the loop state.
         objective.preflight(run)
+        if not objective.reconcile(run):
+            yield from drain()
+            return
     writer.set_run_status(run, "running")
     yield from drain()
     drive_started = _now()
@@ -674,6 +687,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.catalog = catalog
         self.profile = profile
         self.decisions = 0
+        self.open_attempt = ""
+        self.legacy_gap = False
+        self.strategy = ""
+        self.recovery_error = ""
+        self.guidance_due: tuple[str, list[str]] | None = None
         self.drive_decisions = 0
         self.drive_actions = 0
         self.last_signature: str | None = None
@@ -719,7 +737,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.superseded: list[HostId] = []
         # Steps guidance superseded: never evaluated or dispatched again, whatever status a host
         # later writes on them.
-        self.closed: set[str] = set()
+        self.closed: dict[str, str] = {}
         # What the log says about each step's current generation: ``started`` (dispatched and
         # neither settled nor reset since: re-parked after a prepare, it holds a prepared effect)
         # or ``unknown`` (its outcome was left unknown, so whatever the host resolved it to, the
@@ -736,6 +754,26 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         host speaks the objective protocol) and the loop state from the run's own records."""
         self.host.check_lease()
         self._effective(run)
+        self.host.check_lease()
+        strategy = type(self.decider)
+        key = getattr(self.decider, "recovery_key", None)
+        try:
+            binding = key(run.id) if callable(key) else key
+        except OSError:
+            self.recovery_error = (
+                "Could not read the strategy checkpoint. Restore access and resume."
+            )
+            return
+        except (DecisionFailed, ValueError, TypeError):
+            self.recovery_error = (
+                "Incompatible strategy checkpoint. Restore a compatible checkpoint."
+            )
+            return
+        identity = binding or f"{strategy.__module__}.{strategy.__qualname__}"
+        if not isinstance(identity, str):
+            self.recovery_error = "The strategy recovery key must be a stable string."
+            return
+        self.strategy = hashlib.sha256(identity.encode()).hexdigest()
         steps = self.reader.get_steps(run.id)
         status = {str(s.id): s.status for s in steps}
         for event in self.reader.drained_events(run.id, 0):
@@ -752,7 +790,37 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 if kind == contracts.RUN_PAUSED and payload.get("world_changed") is True:
                     self._reset_stall()
             step_id = event.get("agent_step_id")
-            if kind == contracts.DECISION_MADE:
+            if is_decision_attempt(kind, payload):
+                self.decisions += 1
+            if kind == contracts.DECISION_STARTED:
+                self.legacy_gap = False
+                self.pending_finish = None
+                self.open_attempt = payload.get("attempt_id", "")
+                if (
+                    payload.get("version") != 1
+                    or payload.get("strategy") != self.strategy
+                    or payload.get("iteration") != self.decisions
+                    or not self.open_attempt
+                ):
+                    self.recovery_error = (
+                        "Incompatible strategy, settings or decision journal. Restore the original "
+                        "strategy and journal or start a new run."
+                    )
+                    return
+            elif kind in (contracts.DECISION_MADE, contracts.FINISH_REQUESTED):
+                if payload.get("reverified") is not True:
+                    if payload.get("attempt_id", "") != self.open_attempt:
+                        self.recovery_error = "Unmatched decision attempt. Restore the run journal."
+                        return
+                    self.legacy_gap = False
+                    ids = payload.get("guidance_ids")
+                    if ids:
+                        self.guidance_due = (payload["decision_id"], ids)
+                    self.superseded.clear()
+                if kind == contracts.FINISH_REQUESTED:
+                    self.pending_finish = (payload["decision_id"], payload["summary"])
+                    continue
+                self.open_attempt = ""
                 self._restore_decision(payload, status)
                 sequence = event.get("sequence")
                 # A re-verification is not a decision: what settled before it is still new to the
@@ -763,6 +831,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     and payload.get("reverified") is not True
                 ):
                     self.decided_through = sequence
+            elif kind == contracts.GUIDANCE_APPLIED:
+                self.guidance_due = None
+            elif (
+                kind == contracts.RUN_PAUSED
+                and not self.open_attempt
+                and payload.get("reason_code") == PAUSE_DECISION_UNOBSERVED
+            ):
+                self.legacy_gap = True
             elif kind == contracts.RUN_PAUSED and payload.get("reason_code") == (
                 PAUSE_OUTCOME_UNKNOWN
             ):
@@ -778,18 +854,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 self.generation[str(step_id)] = _GENERATION_STARTED
             elif kind in (contracts.STEP_COMPLETED, contracts.STEP_FAILED):
                 self.generation.pop(str(step_id), None)
-            elif (
-                kind == contracts.STEP_SKIPPED
-                and payload.get("reason_code") == REASON_NOT_RUN_REPEATED
-            ):
-                self.unrun.add(str(step_id))
-            elif (
-                kind == contracts.STEP_SKIPPED
-                and payload.get("reason_code") == SUPERSEDED_BY_GUIDANCE
-            ):
-                # A superseded step keeps no binding: an approval written on it later is stale.
-                self.closed.add(str(step_id))
+            elif kind in (contracts.STEP_SKIPPED, contracts.MANDATE_REFUSED):
+                reason = payload.get("reason_code")
+                self.closed[str(step_id)] = reason if isinstance(reason, str) else ""
                 self.bindings.pop(str(step_id), None)
+                if payload.get("reason_code") == REASON_NOT_RUN_REPEATED:
+                    self.unrun.add(str(step_id))
+                elif payload.get("reason_code") == SUPERSEDED_BY_GUIDANCE:
+                    self.superseded.append(step_id)
             elif str(step_id) not in self.closed and (
                 kind == contracts.MANDATE_ASKED
                 or (kind == contracts.APPROVAL_GRANTED and payload.get("policy") == "mandate")
@@ -801,6 +873,64 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # This drive is an epoch of its own: the world may have changed since the last one.
         self._advance_epochs(run, steps)
         self.epoch += 1
+
+    def reconcile(self, run: RunT) -> bool:
+        """Resolve the journal before the loop drains even one pending row. Only a settled
+        queue can start a decision. A cut before publication leaves its new rows inert."""
+        if self.recovery_error:
+            self._pause(run, PAUSE_DECIDER_FAILED, self.recovery_error)
+            return False
+        if self.guidance_due:
+            try:
+                decision_id, ids = self.guidance_due
+                pending = {item.id for item in self._guidance(run)}
+                self._acknowledge(run, decision_id, ids, pending=pending)
+            except _HostCallbackFailed as failed:
+                self._host_error(run, failed)
+                return False
+        for step in self.reader.get_steps(run.id):
+            if step.status not in _NOT_STARTED:
+                continue  # in particular a running action still belongs to the outcome ledger
+            key = str(step.id)
+            origin = getattr(step, "origin", None)
+            if key in self.unrun or key in self.closed:
+                self._restore_closed(run, step)
+            elif key in self.proposed or origin in ("host", "check"):
+                continue
+            elif self.open_attempt and self.pending_finish is None and origin in (None, "decider"):
+                # Under the single-writer contract an untagged row in this interval can
+                # only come from the proposal sink. Never discard a different named origin.
+                self._close(
+                    run,
+                    step,
+                    PAUSE_DECISION_UNOBSERVED,
+                    "Skipped an unpublished proposal from an interrupted decision.",
+                )
+            elif (
+                self.legacy_gap or origin == "decider" or (self.open_attempt and origin is not None)
+            ):
+                self._pause(
+                    run,
+                    PAUSE_DECISION_UNOBSERVED,
+                    "Unattributed proposal. Reconcile the journal or start a new run.",
+                )
+                return False
+        return True
+
+    def _acknowledge(
+        self, run: RunT, decision_id: str, ids: list[str], *, pending: set[str] | None = None
+    ) -> None:
+        remaining = ids if pending is None else [key for key in ids if key in pending]
+        if remaining:
+            self._call(
+                "guidance_applied", lambda: self.host.guidance_applied(run, remaining, decision_id)
+            )
+        self.store.append_event(
+            run.id,
+            contracts.GUIDANCE_APPLIED,
+            payload={"guidance_ids": ids, "decision_id": decision_id},
+        )
+        self.ran.clear()
 
     def _restore_decision(self, payload: dict[str, Any], status: dict[str, str]) -> None:
         if payload.get("world_changed") is True:
@@ -831,7 +961,9 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 str(payload.get("decision_id", "")),
                 summary if isinstance(summary, str) else "",
             )
-        self.decisions += 1
+        guided = payload.get("guidance_applied") is True
+        if guided:
+            self.ran.clear()
         signature = payload.get("signature")
         if isinstance(signature, str):
             self.last_signature = signature
@@ -850,17 +982,20 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # turn sets it, and repeated actions the engine did not run owe the next decision a
         # reflection unless the stall already had one (then the drive paused). A reflection
         # owed and not yet given when the drive stopped is given on resume.
-        guided = payload.get("guidance_applied") is True
         if guided or (self.unchanged == 0 and not payload.get("reflection")):
             self.reflected = False
         if payload.get("reflection"):
             self.reflected = True
         repeated = payload.get("repeated") is True
+        if repeated:
+            rejected = payload.get("action_ids")
+            if not isinstance(rejected, list) or not rejected:
+                self.recovery_error = "Missing repeated proposal identities. Restore the journal."
+                return
+            self.unrun.update(str(key) for key in rejected)
         self.reflect_next = PAUSE_REPEATED_ACTION if repeated and not self.reflected else ""
         if repeated:
             self.reflected = True
-        if guided:
-            self.ran = set()
         if payload.get("kind") == FINISH and payload.get("deferred") is True:
             self.deferred_finishes += 1
         elif payload.get("kind") == FINISH and payload.get("accepted") is False:
@@ -907,13 +1042,16 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
 
         return self._call("resolve_claims", call)
 
-    def _newly_persisted(self, run: RunT, actions: Sequence[StepT]) -> bool:
-        """Whether every action is a distinct step the store now holds as ``pending`` and no
-        earlier decision proposed."""
-        held = {str(step.id): step.status for step in self.reader.get_steps(run.id)}
-        ids = [str(action.id) for action in actions]
-        return len(set(ids)) == len(ids) and all(
-            held.get(key) == "pending" and key not in self.proposed for key in ids
+    def _newly_persisted(self, held: Sequence[StepT], actions: Sequence[StepT]) -> bool:
+        """Publish only a complete, ordered batch of fresh pending actions."""
+        ids = {str(action.id) for action in actions}
+        return len(held) == len(ids) == len(actions) <= _MAX_PAYLOAD_IDS and all(
+            row.status == "pending"
+            and str(row.id) == str(action.id)
+            and str(row.id) not in self.proposed
+            and action_digest(row.type, policies.step_arguments(row))
+            == action_digest(action.type, policies.step_arguments(action))
+            for row, action in zip(held, actions, strict=True)
         )
 
     def _signature(self, run: RunT, steps: Sequence[StepT]) -> str:
@@ -1240,20 +1378,17 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             )
         return _Control.CONTINUE
 
+    def _open_actions(self, run: RunT, steps: Sequence[StepT]) -> _Control:
+        return self._pause(
+            run,
+            PAUSE_OPEN_ACTIONS,
+            "Unsettled actions need review before the run can finish.",
+            {"action_ids": [str(s.id) for s in steps[:_MAX_PAYLOAD_IDS]]},
+        )
+
     def _finish_accepted(self, run: RunT) -> _Control:
-        """Complete the run, unless proposed actions have not run: a member decides those."""
-        open_ids = [
-            str(s.id) for s in self.reader.get_steps(run.id) if s.status not in _SETTLED_OBJECTIVE
-        ]
-        if open_ids:
-            return self._pause(
-                run,
-                PAUSE_OPEN_ACTIONS,
-                "The finish was accepted while proposed actions had not run; the run is "
-                "not completed.",
-                {"action_ids": open_ids[:_MAX_PAYLOAD_IDS]},
-            )
-        return _Control.COMPLETE
+        pending = [s for s in self.reader.get_steps(run.id) if s.status not in _SETTLED_OBJECTIVE]
+        return self._open_actions(run, pending) if pending else _Control.COMPLETE
 
     def _decide(self, run: RunT, steps: Sequence[StepT], drive_started: float) -> _Control:
         mandate = self._mandate(run)
@@ -1269,6 +1404,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         signature = self._signature(run, steps)
         if guidance is None:
             guidance = self._guidance(run)
+        more_guidance = len(guidance) > _MAX_PAYLOAD_IDS
+        guidance = guidance[:_MAX_PAYLOAD_IDS]
         self.pending_finish = None
         self._refresh_world(run)
         # A reflection turn owed (the decider proposed again what already ran, and it was not
@@ -1300,6 +1437,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         context = DecisionContext(
             run_id=run.id,
             iteration=self.decisions + 1,
+            attempt_id=uuid.uuid4().hex,
             mandate_digest=mandate.digest(),
             guidance=guidance,
             signature=signature,
@@ -1319,6 +1457,18 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 enforced_budgets=self._enforced_budgets(),
             ),
         )
+        self.store.append_event(
+            run.id,
+            contracts.DECISION_STARTED,
+            payload={
+                "version": 1,
+                "attempt_id": context.attempt_id,
+                "iteration": context.iteration,
+                "strategy": self.strategy,
+            },
+        )
+        self.decisions += 1
+        self.drive_decisions += 1
         self.host.check_lease()
         try:
             decision = self.decider.decide(run, context)
@@ -1341,7 +1491,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._pause(
                 run,
                 PAUSE_DECISION_UNOBSERVED,
-                "The decider's answer was not observed; proposed actions found later are gated.",
+                "Decision interrupted. Unpublished proposals will be skipped on resume.",
             )
         except Exception:  # noqa: BLE001 - a decider bug pauses the run, it never hangs it
             return self._pause(
@@ -1361,13 +1511,20 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._pause(
                 run, PAUSE_DECIDER_FAILED, "A finish or blocked decision carried actions; paused."
             )
-        if decision.actions and not self._newly_persisted(run, decision.actions):
+        held = [
+            s
+            for s in self.reader.get_steps(run.id)
+            if s.status not in _SETTLED_OBJECTIVE and str(s.id) not in self.closed
+        ]
+        if held and not decision.actions:
+            return self._open_actions(run, held)
+        if not self._newly_persisted(held, decision.actions):
             # Every proposed action must be a new pending row the host persisted (a proposal
             # sink's work), never an existing step or one the store does not hold.
             return self._pause(
                 run,
                 PAUSE_UNPERSISTED_ACTIONS,
-                "The decision carried actions the host did not persist as new pending steps.",
+                f"Expected the exact pending batch of at most {_MAX_PAYLOAD_IDS} new actions.",
             )
         self.superseded = []
         # The workspace can also change while the decider is waiting for its model. Check
@@ -1384,17 +1541,20 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         )
         payload: dict[str, object] = {
             "decision_id": decision.decision_id,
-            "iteration": self.decisions + 1,
+            "attempt_id": context.attempt_id,
+            "iteration": context.iteration,
             "kind": decision.kind,
-            "action_ids": [str(a.id) for a in decision.actions][:_MAX_PAYLOAD_IDS],
-            "action_types": [a.type for a in decision.actions][:_MAX_PAYLOAD_IDS],
-            "action_digests": digests[:_MAX_PAYLOAD_IDS],
+            "action_ids": [str(a.id) for a in decision.actions],
+            "action_types": [a.type for a in decision.actions],
+            "action_digests": digests,
             "signature": signature,
             "unchanged": unchanged,
             "independent": decision.independent,
             "guidance_applied": bool(guidance),
             **self._world_payload(),
         }
+        if guidance:
+            payload["guidance_ids"] = [item.id for item in guidance]
         if reflection:
             payload["reflection"] = reflection
         if decision.kind == ACT and repeated:
@@ -1403,14 +1563,23 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         if isinstance(rationale, str) and rationale.strip():
             payload["rationale"] = rationale.strip()[:MAX_RATIONALE_CHARS]
         accepted = deferred = False
-        if decision.kind == FINISH:
+        if decision.kind == FINISH and more_guidance:
+            # Do not solicit a verdict on a claim that predates outstanding member input.
+            payload["guidance_pending"] = True
+            self.finish_verdict = ""
+            self.rejected_finishes = self.deferred_finishes = 0
+        elif decision.kind == FINISH:
+            # Verification may itself queue work. Journal the claim before entering the host.
+            payload["summary"] = decision.reason[:500]
+            claim = {key: payload[key] for key in ("attempt_id", "decision_id", "summary")}
+            if guidance:
+                claim["guidance_ids"] = payload["guidance_ids"]
+            self.store.append_event(run.id, contracts.FINISH_REQUESTED, payload=claim)
             verdict = self._call(
                 "finish", lambda: _checked_finish(self.host.verify_finish(run, decision))
             )
             accepted, deferred = verdict.accepted, verdict.deferred
             payload["accepted"] = accepted
-            # The decider's own summary (its claim), so a resumed drive can ask the host again.
-            payload["summary"] = decision.reason[:500]
             if deferred:
                 payload["deferred"] = True
             if not accepted:
@@ -1425,22 +1594,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.world_changed = False
         self.decided_through = self.reader.next_sequence(run.id) - 1
         if guidance:
-            ids = [item.id for item in guidance]
-            self._call(
-                "guidance_applied",
-                lambda: self.host.guidance_applied(run, ids, decision.decision_id),
-            )
-            self.store.append_event(
-                run.id,
-                contracts.GUIDANCE_APPLIED,
-                payload={
-                    "guidance_ids": ids[:_MAX_PAYLOAD_IDS],
-                    "decision_id": decision.decision_id,
-                },
-            )
-            self.ran = set()
-        self.decisions += 1
-        self.drive_decisions += 1
+            self._acknowledge(run, decision.decision_id, [item.id for item in guidance])
         self.last_signature = signature
         self.unchanged = unchanged
         for action, digest in zip(decision.actions, digests, strict=False):
@@ -1462,6 +1616,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 self.reflect_next = PAUSE_REPEATED_ACTION
             return _Control.CONTINUE
         if decision.kind == FINISH:
+            if more_guidance:
+                return _Control.CONTINUE
             if accepted:
                 # Never complete over proposed actions that have not run (for example rows the
                 # host persisted with this decision): a member decides what happens to them.
@@ -1520,7 +1676,16 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 "decisions",
                 f"decision budget reached ({self.decisions}/{budgets.max_decisions} decisions)",
             )
-        return self._usage_limit(run, budgets)
+        limit = self._usage_limit(run, budgets)
+        if limit is not None:
+            return limit
+        # The host can know that no send is possible before we charge a strategy attempt.
+        check = getattr(self.host, "decision_budget_limit", None)
+        if check is not None:
+            hold = self._call("decision_budget_limit", check)
+            if hold is not None:
+                return PAUSE_BUDGET, hold[0], hold[1]
+        return None
 
     def _usage_limit(self, run: RunT, budgets: Budgets) -> tuple[str, str, str] | None:
         """Admit another model send only within the usage limits the host can report."""
@@ -1573,10 +1738,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             # the engine never dispatches it again on its own.
             return self._unknown_outcome(run, step, descriptor, arguments)
         if str(step.id) in self.closed:
-            # Guidance superseded this action. Whatever status a host has written on it since (a
-            # stale approval, say), it is never evaluated or dispatched again: the decider
-            # proposes a new action if it is still wanted.
-            return self._refuse(run, step, REASON_SUPERSEDED)
+            return self._restore_closed(run, step)
         if step.status in _NOT_STARTED and self._guidance(run):
             # Guidance is taken at the next action boundary, never mid-action: every action that
             # has not started — pending, parked on an ask, or approved — is superseded and the
@@ -1728,22 +1890,39 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         except Exception:  # noqa: BLE001 - a faulty descriptor is never replay-safe
             return False
 
+    def _restore_closed(self, run: RunT, step: StepT) -> _Control:
+        """Restore a stale row using its journal disposition, including legacy skips."""
+        key = str(step.id)
+        if key in self.unrun:
+            self._not_run(run, [step])
+        elif self.closed[key] in ("", PAUSE_DECISION_UNOBSERVED, SUPERSEDED_BY_GUIDANCE):
+            # The skip event landed, but the row update did not. No mandate refusal occurred.
+            self.store.set_step_state(step.id, "skipped", error=None)
+        else:
+            return self._refuse(run, step, self.closed[key])
+        return _Control.CONTINUE
+
+    def _close(self, run: RunT, step: StepT, code: str, reason: str, **detail: object) -> None:
+        # Journal the disposition first. A stale approval cannot resurrect a closed action.
+        if str(step.id) not in self.closed:
+            self.store.append_event(
+                run.id,
+                contracts.STEP_SKIPPED,
+                step_id=step.id,
+                payload={"type": step.type, "reason": reason, "reason_code": code, **detail},
+            )
+        self.store.set_step_state(
+            step.id, "skipped", error=reason if code == REASON_NOT_RUN_REPEATED else None
+        )
+        self.closed[str(step.id)] = REASON_SUPERSEDED if code == SUPERSEDED_BY_GUIDANCE else code
+        self.bindings.pop(str(step.id), None)
+
     def _not_run(self, run: RunT, steps: Sequence[StepT]) -> None:
         """Close the actions a decision proposed again with nothing changed since they ran: they
         are skipped without running (``repeated_action``), the decider sees why, and they are
         left out of the progress signature (they changed nothing)."""
         for step in steps:
-            self.store.set_step_state(step.id, "skipped", error=_NOT_RUN_REASON)
-            self.store.append_event(
-                run.id,
-                contracts.STEP_SKIPPED,
-                step_id=step.id,
-                payload={
-                    "type": step.type,
-                    "reason": _NOT_RUN_REASON,
-                    "reason_code": REASON_NOT_RUN_REPEATED,
-                },
-            )
+            self._close(run, step, REASON_NOT_RUN_REPEATED, _NOT_RUN_REASON)
             self.unrun.add(str(step.id))
 
     def _supersede(self, run: RunT, steps: Sequence[StepT]) -> None:
@@ -1770,21 +1949,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 if generation == _GENERATION_UNKNOWN
                 else False
             )
-            self.store.set_step_state(waiting.id, "skipped", error=None)
-            self.store.append_event(
-                run.id,
-                contracts.STEP_SKIPPED,
-                step_id=waiting.id,
-                payload={
-                    "type": waiting.type,
-                    "reason": _SUPERSEDED_REASON[prepared],
-                    "reason_code": SUPERSEDED_BY_GUIDANCE,
-                    "superseded_status": status,
-                    "prepared": prepared,
-                },
+            self._close(
+                run,
+                waiting,
+                SUPERSEDED_BY_GUIDANCE,
+                _SUPERSEDED_REASON[prepared],
+                superseded_status=status,
+                prepared=prepared,
             )
-            self.closed.add(step_id)
-            self.bindings.pop(step_id, None)
             self.superseded.append(waiting.id)
 
     def _refuse(self, run: RunT, step: StepT, reason_code: str) -> _Control:
@@ -1793,7 +1965,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             text = policies.grant_missing_reason(descriptor.grant)
         else:
             text = reason_text(reason_code)
-        _skip_step(self.store, run, step.id, step.type, text)
+        self._close(run, step, reason_code, text)
         self.store.append_event(
             run.id,
             contracts.MANDATE_REFUSED,

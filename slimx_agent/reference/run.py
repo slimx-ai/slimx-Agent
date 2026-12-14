@@ -552,13 +552,10 @@ def _run(
     if record_prompts:
         assert state.directory is not None
         port = RecordingModel(port, state.directory / "prompts.jsonl")
-    # Each decision the strategy made (not a host re-verification) took at least one model
-    # call: with those in the journal, a missing usage record means spending is unknown.
-    decided = sum(
-        event["type"] == contracts.DECISION_MADE
-        and (event.get("payload_json") or {}).get("reverified") is not True
-        for event in state.store.events(run.id)
-    )
+    decided = _attempts(state.store, run.id)
+    if usage_path is not None and not decided and not usage_path.exists():
+        # A first attempt may stop before reservation. Persist proof of zero sends in advance.
+        meter.save()
     port = MeteredModel(
         port,
         meter,
@@ -590,6 +587,7 @@ def _run(
         check=check_argv,
         guidance=guidance or state.guidance,
         usage=meter,
+        decision_budget_limit=port.budget_limit,
         interrupted=lambda: bool(getattr(runner, "interrupted", False)),
     )
     if announce is not None:
@@ -637,7 +635,7 @@ def _budget_left(
         f"budget used: actions {of(outcome.actions, budgets.max_actions)}, decisions "
         f"{of(outcome.decisions, budgets.max_decisions)}, model calls "
         f"{of(meter.calls, max_calls)}{abandoned}, tokens "
-        f"{of(meter.tokens or 0, budgets.max_tokens)}; "
+        f"{of(meter.tokens if meter.tokens is not None else ('unknown' if meter.calls else 0), budgets.max_tokens)}; "
         f"wall time is {budgets.max_wall_seconds} s per execution"
     )
 
@@ -710,6 +708,13 @@ def _record_interrupt(store: InMemoryRunStore, run_id: str) -> None:
         return
 
 
+def _attempts(store: InMemoryRunStore, run_id: str) -> int:
+    return sum(
+        engine.is_decision_attempt(event["type"], event.get("payload_json") or {})
+        for event in store.events(run_id)
+    )
+
+
 def _outcome(state: _State, run: RunRecord, host: ReferenceHost) -> RunOutcome:
     events = state.store.events(run.id)
     pause: dict[str, Any] = {}
@@ -743,11 +748,7 @@ def _outcome(state: _State, run: RunRecord, host: ReferenceHost) -> RunOutcome:
         verified=host.verified and run.status == "completed",
         asked=asked,
         actions=sum(step.status in ("completed", "failed") for step in steps),
-        decisions=sum(
-            event["type"] == contracts.DECISION_MADE
-            and (event.get("payload_json") or {}).get("reverified") is not True
-            for event in events
-        ),
+        decisions=_attempts(state.store, run.id),
         notes=tuple(state.notebook.notes()),
         state_dir=str(state.directory) if state.directory is not None else None,
     )

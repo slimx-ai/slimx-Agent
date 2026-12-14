@@ -216,7 +216,7 @@ def test_a_multi_step_repair_is_verified_on_every_output_path(mode, greet, tmp_p
     assert outcome.decisions == 7 and outcome.actions == 7
 
 
-def test_malformed_output_gets_one_repair_turn_then_the_run_continues(greet):
+def test_malformed_output_gets_one_repair_turn_then_the_run_continues(greet, tmp_path):
     model = ScriptedModel(
         [
             ModelReply("I would read the file first, I think."),
@@ -225,8 +225,12 @@ def test_malformed_output_gets_one_repair_turn_then_the_run_continues(greet):
         ],
         MODES["json"],
     )
-    outcome = run_objective(OBJECTIVE, workspace=greet, model=model)
+    state = tmp_path / "state"
+    outcome = run_objective(OBJECTIVE, workspace=greet, model=model, state_dir=state)
     assert outcome.status == "completed" and not outcome.verified
+    usage = json.loads((state / "usage.json").read_text())
+    assert outcome.decisions == 2 and usage["calls"] == 3
+    assert usage["purposes"] == {"decide": 2, "repair": 1}
     assert [r.purpose for r in model.requests] == ["decide", "repair", "decide"]
     assert "could not be used" in model.requests[1].messages[-1].text
 
@@ -745,7 +749,8 @@ def test_file_state_helpers_round_trip(tmp_path):
     checkpoints.save("r", {"a": 1})
     assert checkpoints.load("r") == {"a": 1}
     (next((tmp_path / "cp").glob("checkpoint-*.json"))).write_text("[1]")
-    assert checkpoints.load("r") is None
+    with pytest.raises(TypeError, match="checkpoint"):
+        checkpoints.load("r")
     notebook = JsonlNotebook(tmp_path / "notes.jsonl")
     notebook.add(Note("s1", "finding", "x"))
     notebook.add(Note("s1", "finding", "again"))
@@ -1152,3 +1157,134 @@ def test_the_finish_check_is_offered_as_that_exact_command_never_as_a_prefix(gre
     )
     assert mandate.grants == frozenset({"code_write"})
     assert StrategySettings().max_model_turns >= 2
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_interrupted_proposal_spends_one_attempt_and_never_runs_uncommitted(
+    greet, tmp_path, monkeypatch, saved
+):
+    from slimx_agent.objective import DecisionOutcomeUnknown
+
+    state = tmp_path / "state"
+    tight = reference_mandate(OBJECTIVE, budgets=Budgets(max_decisions=1))
+    write = say("actions", ("write_file", {"path": "x.txt", "content": "first"}))
+    model = ScriptedModel([write, finish("actions")], MODES["actions"])
+    save = FileCheckpoints.save
+
+    def interrupt(*args):
+        if saved:
+            save(*args)
+        raise DecisionOutcomeUnknown()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FileCheckpoints, "save", interrupt)
+        first = run_objective(
+            OBJECTIVE, workspace=greet, model=model, mandate=tight, state_dir=state
+        )
+    assert first.reason_code == "decision_unobserved"
+    resumed = run_objective(
+        OBJECTIVE, workspace=greet, model=model, mandate=tight, state_dir=state, resume=True
+    )
+    assert len(model.requests) == 1
+    assert resumed.reason_code == "budget_exhausted" and resumed.decisions == 1
+    assert not (greet / "x.txt").exists()
+    # With more budget only a fresh proposal may run, under a new identity.
+    model = ScriptedModel([write, finish("actions")], MODES["actions"])
+    final = run_objective(
+        OBJECTIVE,
+        workspace=greet,
+        model=model,
+        state_dir=state,
+        resume=True,
+        mandate=reference_mandate(OBJECTIVE, budgets=Budgets(max_decisions=3)),
+    )
+    assert final.status == "completed" and final.actions == 1 and final.decisions == 3
+    steps = JsonlRunStore(state / "journal.jsonl").get_steps(final.run_id)
+    assert [(s.decision_id, s.status) for s in steps] == [("d1", "skipped"), ("d2", "completed")]
+
+
+def test_model_call_reservation_survives_lost_reply_but_a_refusal_is_free(greet, tmp_path):
+    state = tmp_path / "state"
+    model = ScriptedModel(
+        [ModelRefused("no entry"), RuntimeError("lost"), finish("actions")], MODES["actions"]
+    )
+    args = {"workspace": greet, "model": model, "max_model_calls": 1, "state_dir": state}
+    assert run_objective(OBJECTIVE, **args).reason_code == "decider_blocked"
+    assert run_objective(OBJECTIVE, **args, resume=True).reason_code == "decider_error"
+    held = run_objective(OBJECTIVE, **args, resume=True)
+    assert held.reason_code == "budget_exhausted" and len(model.requests) == 2
+    assert "model-call budget" in held.reason
+
+
+def test_resume_requires_compatible_strategy_before_any_pending_work(greet, tmp_path):
+    state = tmp_path / "state"
+    model = ScriptedModel(
+        [
+            say("actions", ("read_file", {"path": "greet.py"})),
+            say("actions", ("write_file", {"path": "held.txt", "content": "held"})),
+            finish("actions"),
+        ],
+        MODES["actions"],
+    )
+    args = {"workspace": greet, "model": model, "state_dir": state}
+    tight = reference_mandate(OBJECTIVE, budgets=Budgets(max_actions=1))
+    first = run_objective(OBJECTIVE, **args, mandate=tight)
+    assert first.reason_code == "budget_exhausted"
+    held = run_objective(
+        OBJECTIVE,
+        **args,
+        resume=True,
+        mandate=reference_mandate(OBJECTIVE),
+        settings=StrategySettings(max_model_turns=2),
+    )
+    assert "strategy" in held.reason and held.status == "paused"
+    assert len(model.requests) == 2 and not (greet / "held.txt").exists()
+    assert run_objective(OBJECTIVE, **args, resume=True).status == "completed"
+    assert (greet / "held.txt").read_text() == "held"
+
+
+def test_interrupted_finish_recovers_queued_verification_without_another_send(
+    greet, tmp_path, monkeypatch
+):
+    from slimx_agent.objective import LeaseLost
+
+    (greet / "greet.py").write_text('def greet(name): return "Hello, " + name + "!"\n')
+    model = ScriptedModel([finish("actions", "greeting fixed")], MODES["actions"])
+    args = {
+        "workspace": greet,
+        "model": model,
+        "state_dir": tmp_path / "state",
+        "runner": _runner(),
+        "check": CHECK,
+        "mandate": reference_mandate(
+            OBJECTIVE, run_commands=True, check=CHECK, budgets=Budgets(max_decisions=1)
+        ),
+    }
+    verify = ReferenceHost.verify_finish
+
+    def interrupt(*args):
+        assert verify(*args).deferred
+        raise LeaseLost()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReferenceHost, "verify_finish", interrupt)
+        with pytest.raises(LeaseLost):
+            run_objective(OBJECTIVE, **args)
+    result = run_objective(OBJECTIVE, **args, resume=True)
+    assert result.verified and result.summary == "greeting fixed"
+    assert result.actions == result.decisions == len(model.requests) == 1
+
+
+def test_no_missing_usage_after_refusal_before_first_send(greet, tmp_path):
+    model = ScriptedModel([finish("actions")], MODES["actions"])
+    args = {
+        "workspace": greet,
+        "state_dir": tmp_path / "state",
+        "max_model_calls": 1,
+        "model": model,
+    }
+    tight = reference_mandate(OBJECTIVE, budgets=Budgets(max_tokens=1))
+    first = run_objective(OBJECTIVE, **args, mandate=tight)
+    assert first.reason_code == "budget_exhausted" and not model.requests
+    final = run_objective(OBJECTIVE, **args, resume=True, mandate=reference_mandate(OBJECTIVE))
+    assert final.status == "completed" and len(model.requests) == 1

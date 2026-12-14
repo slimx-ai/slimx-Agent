@@ -249,11 +249,10 @@ class JsonlRunStore(InMemoryRunStore):
         line = json.dumps({"kind": kind, "record": record}, sort_keys=True, default=str)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            os.write(descriptor, (line + "\n").encode("utf-8"))
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        with os.fdopen(descriptor, "ab") as handle:
+            handle.write((line + "\n").encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def _put_run(self, run: RunRecord) -> None:
         super()._put_run(run)
@@ -264,5 +263,5 @@ class JsonlRunStore(InMemoryRunStore):
         self._append("step", asdict(step))
 
     def _put_event(self, event: EventPayload) -> None:
-        super()._put_event(event)
         self._append("event", event)
+        super()._put_event(event)

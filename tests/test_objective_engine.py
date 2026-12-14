@@ -306,6 +306,7 @@ def test_decide_act_observe_finish_completes_the_run():
     assert store.run.status == "completed" and ends == ["completed"]
     assert [s.status for s in store.steps] == ["completed", "completed"]
     assert store.types() == [
+        contracts.DECISION_STARTED,
         contracts.DECISION_MADE,
         contracts.APPROVAL_GRANTED,
         contracts.STEP_STARTED,
@@ -313,6 +314,8 @@ def test_decide_act_observe_finish_completes_the_run():
         contracts.APPROVAL_GRANTED,
         contracts.STEP_STARTED,
         contracts.STEP_COMPLETED,
+        contracts.DECISION_STARTED,
+        contracts.FINISH_REQUESTED,
         contracts.DECISION_MADE,
         contracts.RUN_COMPLETED,
     ]
@@ -1216,7 +1219,7 @@ def test_a_lease_lost_during_the_decision_means_no_further_write():
     decider.script = [decide_and_lose]
     with pytest.raises(LeaseLost):
         _drive(store, host, decider)
-    assert store.types() == []
+    assert store.types() == [contracts.DECISION_STARTED]
     assert host.applied == []
     assert store.steps[0].status == "pending"
 
@@ -1234,7 +1237,7 @@ def test_a_lease_lost_between_writes_stops_the_next_write():
     store.append_event = lose_after_decision  # type: ignore[method-assign]
     with pytest.raises(LeaseLost):
         _drive(store, host, decider)
-    assert store.types() == [contracts.DECISION_MADE]
+    assert store.types() == [contracts.DECISION_STARTED, contracts.DECISION_MADE]
 
 
 @pytest.mark.parametrize(
@@ -1453,7 +1456,7 @@ def test_an_objective_only_action_in_a_plan_run_is_unsupported_as_in_0_21_0():
     )
 
 
-def test_a_decider_that_loses_the_lease_ends_the_drive_without_a_write():
+def test_a_decider_that_loses_the_lease_leaves_only_the_start():
     store, host, decider = _setup([])
 
     def lose(context):
@@ -1462,7 +1465,7 @@ def test_a_decider_that_loses_the_lease_ends_the_drive_without_a_write():
     decider.script = [lose]
     with pytest.raises(LeaseLost):
         _drive(store, host, decider)
-    assert store.types() == []
+    assert store.types() == [contracts.DECISION_STARTED]
 
 
 def test_the_fenced_store_reads_through_and_checks_the_lease_before_writes():
@@ -1905,3 +1908,168 @@ def test_cancellation_during_a_decision_never_resurrects_or_finishes_the_run(rep
     assert contracts.RUN_COMPLETED not in store.types()
     assert len(decider.contexts) == 1
     assert store.steps == []
+
+
+@pytest.mark.parametrize("action", [WRITE, ("model_call", {})])
+@pytest.mark.parametrize("fixed", [False, True])
+def test_interrupted_repeat_is_closed_before_dispatch(tmp_path, action, fixed):
+    from slimx_agent.reference import JsonlRunStore
+
+    journal = tmp_path / "journal"
+    store = JsonlRunStore(journal)
+    store.create_run("r", allowed_tools_json=ALL_GRANTS)
+    rejected, entries = [], []
+
+    class Strategy:
+        def decide(self, run, context):
+            key = f"d{context.iteration}"
+            if rejected:
+                return Decision(FINISH, key)
+            step = store.add_step(run.id, *action, decision_id=key)
+            return Decision(ACT, key, (step,))
+
+    class Progress(Host):
+        def progress_signature(self, run):
+            return ProgressSignature("fixed", frozenset(), "work") if fixed else None
+
+    def drive():
+        registry = _registry(**{action[0]: lambda ctx, run, step, p: entries.append(step.id) or {}})
+        list(
+            engine.execute_run_events(
+                store,
+                registry,
+                store.runs()[0],
+                profile=None,
+                decider=Strategy(),
+                host=Progress(store),
+            )
+        )
+
+    append = store.append_event
+
+    def interrupt(*args, **kwargs):
+        event = append(*args, **kwargs)
+        if event["type"] == contracts.DECISION_MADE and event["payload_json"].get("repeated"):
+            rejected.extend(event["payload_json"]["action_ids"])
+            raise LeaseLost()
+        return event
+
+    store.append_event = interrupt
+    with pytest.raises(LeaseLost):
+        drive()
+    store = JsonlRunStore(journal)
+    drive()
+    assert store.runs()[0].status == "completed"
+    assert rejected and set(entries).isdisjoint(rejected)
+    assert store.get_step(rejected[0]).status == "skipped"
+
+
+@pytest.mark.parametrize("cut", [contracts.DECISION_MADE, contracts.GUIDANCE_APPLIED])
+def test_recover_guidance_once_and_recheck_grants_before_dispatch(cut):
+    command = ("run_command", {"argv": ["pytest"]})
+    store, host, decider = _setup([("act", [command]), ("finish",)])
+    host.guidance = [Guidance("g1", "check")]
+    append = store.append_event
+
+    def interrupt(run_id, type, **kwargs):
+        if type == contracts.GUIDANCE_APPLIED and cut == type:
+            raise LeaseLost()
+        event = append(run_id, type, **kwargs)
+        if type == cut:
+            raise LeaseLost()
+        return event
+
+    store.append_event = interrupt
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    store.append_event = append
+    store.run.allowed_tools_json = []
+    _drive(store, host, decider)
+    assert host.applied == [(["g1"], "d1")]
+    assert not host.admitted and store.steps[0].status == "skipped"
+    assert store.payloads(contracts.MANDATE_REFUSED)[0]["reason_code"] == "grant_missing"
+    assert len(store.payloads(contracts.GUIDANCE_APPLIED)) == 1
+
+
+def test_partial_or_mismatched_batch_is_never_published():
+    store, host, decider = _setup([])
+
+    def partial(context):
+        store.steps.extend([Step("a", "model_call"), Step("b", "model_call")])
+        return Decision(ACT, "d1", (store.steps[0],))
+
+    decider.script = [partial, ("finish",)]
+    _drive(store, host, decider)
+    assert _paused_on(store)["reason_code"] == "unpersisted_actions"
+    store.run.status = "planned"
+    _drive(store, host, decider)
+    assert not host.admitted and [s.status for s in store.steps] == ["skipped", "skipped"]
+    assert decider.contexts[-1].iteration == 2
+
+
+def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held():
+    store, host, decider = _setup([("finish",)])
+    store.steps.extend(
+        [Step("legacy", "model_call"), Step("repeat", "model_call"), Step("orphan", "model_call")]
+    )
+    store.append_event(
+        "r", contracts.STEP_SKIPPED, step_id="legacy", payload={"reason": "old skip"}
+    )
+    store.append_event(
+        "r",
+        contracts.DECISION_MADE,
+        payload={
+            "decision_id": "old",
+            "kind": ACT,
+            "action_ids": ["repeat"],
+            "repeated": True,
+            "signature": "same",
+            "action_digests": [action_digest("model_call", {})],
+        },
+    )
+    store.append_event("r", contracts.RUN_PAUSED, payload={"reason_code": "decision_unobserved"})
+    _drive(store, host, decider)
+    assert [s.status for s in store.steps] == ["skipped", "skipped", "pending"]
+    assert contracts.MANDATE_REFUSED not in store.types()
+    assert _paused_on(store)["reason_code"] == "decision_unobserved"
+    assert not host.admitted and not decider.contexts
+
+
+def test_a_large_guidance_queue_drains_before_finish():
+    store, host, decider = _setup([("finish",), ("finish",)])
+    host.guidance = [Guidance(str(i), "note") for i in range(65)]
+    _drive(store, host, decider)
+    assert store.run.status == "completed" and not host.guidance
+    assert [len(c.guidance) for c in decider.contexts] == [64, 1]
+    assert host.finish_calls == 1
+
+
+def test_unpublished_actions_never_swallow_host_checks_or_create_false_refusals():
+    store, host, decider = _setup([])
+
+    def interrupt(context):
+        store.steps.append(Step("orphan", "model_call"))
+        raise LeaseLost()
+
+    decider.script = [interrupt, ("finish",)]
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    check = Step("check", "model_call")
+    check.origin = "host"
+    store.steps.append(check)
+    append = store.append_event
+
+    def after_skip(*args, **kwargs):
+        event = append(*args, **kwargs)
+        if event["type"] == contracts.STEP_SKIPPED:
+            raise LeaseLost()
+        return event
+
+    store.append_event = after_skip
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    store.append_event = append
+    _drive(store, host, decider)
+    assert [s.status for s in store.steps] == ["skipped", "completed"]
+    assert store.types().count(contracts.STEP_SKIPPED) == 1
+    assert contracts.MANDATE_REFUSED not in store.types()

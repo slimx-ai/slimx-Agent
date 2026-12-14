@@ -89,6 +89,11 @@ class StepSnapshot:
         )
 
     @property
+    def origin(self) -> object:
+        """Legacy proposal provenance, when the host recorded it."""
+        return self.raw.get("origin")
+
+    @property
     def output_refs(self) -> dict[str, Any] | None:
         """The step's output references as the host reported them (``output_refs_json``)."""
         refs = self.raw.get("output_refs_json")

@@ -7,6 +7,14 @@ identity only until a tag or published artifact exists; see [`docs/release.md`](
 
 ## 0.22.0 — unreleased (not tagged or published)
 
+- The native strategy pauses on an unusable length-limited reply. Valid answers still
+  proceed and ordinary format errors retain their repair turn.
+- Objective decisions now consume budget at strategy entry. Resume closes unpublished and
+  repeated actions, recovers pending verification and holds incompatible strategy state.
+  The reference host pauses before a new decision when a model-call limit is reached or
+  a required usage total is unknown. Repairs respect the same spending limits.
+  Hosts must retain the new attempt and finish events. See [migration details](docs/service-contract.md#objective-mode-protocol-2).
+
 - A late objective decision or failure cannot replace an authoritative cancellation with paused/completed state. Hosts still fence proposal and lifecycle writes atomically.
 
 Objective mode. A run can now be an objective under a member's **mandate**, driven by a

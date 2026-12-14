@@ -259,6 +259,7 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         check_seconds: int = DEFAULT_WALL_SECONDS,
         guidance: GuidanceInbox | None = None,
         usage: UsageMeter | None = None,
+        decision_budget_limit: Callable[[], tuple[str, str] | None] | None = None,
         interrupted: Callable[[], bool] = lambda: False,
     ) -> None:
         self._interrupted = interrupted
@@ -270,6 +271,7 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         self._check_seconds = check_seconds
         self._guidance = guidance or GuidanceInbox()
         self._meter = usage
+        self.decision_budget_limit = decision_budget_limit
         self.summary = ""
         self.verified = False
 

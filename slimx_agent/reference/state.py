@@ -67,6 +67,8 @@ def write_atomically(path: Path, text: str) -> None:
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(temporary, path)
 
 
@@ -351,7 +353,9 @@ class FileCheckpoints:
         if not path.exists():
             return None
         value = json.loads(path.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else None
+        if not isinstance(value, dict):
+            raise TypeError("Invalid strategy checkpoint.")
+        return value
 
     def save(self, run_id: str, state: Mapping[str, Any], /) -> None:
         write_atomically(self._path(run_id), json.dumps(state, sort_keys=True, default=str))
@@ -479,27 +483,57 @@ class UsageMeter:
         self.tokens: int | None = int(tokens) if isinstance(tokens, int) else None
         self.cost: float | None = float(cost) if isinstance(cost, int | float) else None
 
-    def add(self, reply: ModelReply) -> None:
-        usage = reply.usage
+        self.purposes: dict[str, int] = dict(saved.get("purposes", {}))
+        # A reservation found on disk is a call of unknown usage. It stays charged.
+        self.pending = ""
+
+    def reserve(self, purpose: str) -> None:
+        """Charge before port entry. A lost reply can never expose the previous totals."""
         self.calls += 1
-        if usage.input_tokens is not None or usage.output_tokens is not None:
-            reported = (usage.input_tokens or 0) + (usage.output_tokens or 0)
-            self.tokens = (self.tokens or 0) + reported
-        if usage.cost is not None:
+        self.pending = purpose
+        self.purposes[purpose] = self.purposes.get(purpose, 0) + 1
+        self.save()
+
+    def refused(self) -> None:
+        """Only an explicit pre-entry refusal releases a reservation."""
+        if self.pending:
+            self.calls -= 1
+            self.purposes[self.pending] -= 1
+            self.pending = ""
+            self.save()
+
+    def add(self, reply: ModelReply) -> None:
+        if not self.pending:
+            self.calls += 1
+        self.pending = ""
+        usage = reply.usage
+        if usage.input_tokens is None or usage.output_tokens is None:
+            self.tokens = None
+        elif self.calls == 1 or self.tokens is not None:
+            self.tokens = (self.tokens or 0) + usage.input_tokens + usage.output_tokens
+        if usage.cost is None:
+            self.cost = None
+        elif self.calls == 1 or self.cost is not None:
             self.cost = (self.cost or 0.0) + usage.cost
-        self._save()
+        self.save()
 
     def abandon(self) -> None:
-        """A call whose wait was ended at its deadline: it was sent, so it counts as a call; what
-        it used is unknown."""
-        self.calls += 1
+        """A deadline ended the wait, not the call. Keep its reservation."""
+        self.pending = ""
+        self.tokens = self.cost = None
         self.abandoned += 1
-        self._save()
+        self.save()
 
-    def _save(self) -> None:
+    def save(self) -> None:
         if self.path is not None:
-            saved = {"calls": self.calls, "tokens": self.tokens, "cost": self.cost}
-            write_atomically(self.path, json.dumps({**saved, "abandoned": self.abandoned}))
+            saved = {
+                "calls": self.calls,
+                "abandoned": self.abandoned,
+                "purposes": self.purposes,
+                "tokens": None if self.pending else self.tokens,
+                "cost": None if self.pending else self.cost,
+            }
+            write_atomically(self.path, json.dumps(saved))
 
 
 CHARS_PER_TOKEN = 4
@@ -635,25 +669,31 @@ class MeteredModel:
     def capabilities(self) -> ModelCapabilities:
         return self._model.capabilities
 
-    def complete(self, request: ModelRequest) -> ModelReply:
-        budgets = (
-            ("model_calls", self._max_calls),
-            ("tokens", self._max_tokens),
-            ("cost", self._max_cost),
-        )
-        lost = next((name for name, limit in budgets if limit is not None), None)
-        if self._usage_lost and lost is not None:
-            raise ModelRefused(
-                f"{self._usage_lost}, so the run's budgets cannot be enforced; the run stops "
-                "here (restore the usage record, or start a new run)",
-                limit=lost,
-            )
+    def budget_limit(self) -> tuple[str, str] | None:
+        """Check cumulative spend before strategy entry and again on every physical call."""
+        for name, limit, spent in (
+            ("model_calls", self._max_calls, self.meter.calls),
+            ("tokens", self._max_tokens, self.meter.tokens),
+            ("cost", self._max_cost, self.meter.cost),
+        ):
+            if limit is None:
+                continue
+            if self._usage_lost or (self.meter.calls and spent is None):
+                why = self._usage_lost or f"cumulative usage for {name} is unknown"
+                return name, f"{why}. Restore the usage record or start a new run."
         if self._max_calls is not None and self.meter.calls >= self._max_calls:
-            # A budget of the run (counted across resumes), not of this process.
-            raise ModelRefused(
+            return (
+                "model_calls",
                 f"model-call budget reached ({self.meter.calls}/{self._max_calls} calls)",
-                limit="model_calls",
             )
+        if self._max_cost is not None and (self.meter.cost or 0.0) >= self._max_cost:
+            return "cost", f"cost budget reached ({self.meter.cost or 0.0:g}/{self._max_cost:g})"
+        return None
+
+    def complete(self, request: ModelRequest) -> ModelReply:
+        hold = self.budget_limit()
+        if hold is not None:
+            raise ModelRefused(hold[1], limit=hold[0])
         if self._max_tokens is not None:
             # Usage is known only after a call, so a call that starts under the budget can end
             # past it (it completes and is counted). A call whose input alone, estimated, would
@@ -667,7 +707,17 @@ class MeteredModel:
                     f"{self._max_tokens})",
                     limit="tokens",
                 )
-        reply = self._model.complete(request)
+        self.meter.reserve(request.purpose)
+        try:
+            reply = self._model.complete(request)
+        except ModelRefused:
+            self.meter.refused()
+            raise
+        except BaseException:
+            # The reservation already saved unknown totals. Mirror them for in-memory hosts.
+            self.meter.tokens = self.meter.cost = None
+            self.meter.pending = ""
+            raise
         self.meter.add(reply)
         usage = reply.usage
         if self._max_tokens is not None and (
