@@ -492,7 +492,7 @@ class UsageMeter:
         self.calls += 1
         self.pending = purpose
         self.purposes[purpose] = self.purposes.get(purpose, 0) + 1
-        self._save()
+        self.save()
 
     def refused(self) -> None:
         """Only an explicit pre-entry refusal releases a reservation."""
@@ -500,7 +500,7 @@ class UsageMeter:
             self.calls -= 1
             self.purposes[self.pending] -= 1
             self.pending = ""
-            self._save()
+            self.save()
 
     def add(self, reply: ModelReply) -> None:
         if not self.pending:
@@ -515,16 +515,16 @@ class UsageMeter:
             self.cost = None
         elif self.calls == 1 or self.cost is not None:
             self.cost = (self.cost or 0.0) + usage.cost
-        self._save()
+        self.save()
 
     def abandon(self) -> None:
         """A deadline ended the wait, not the call. Keep its reservation."""
         self.pending = ""
         self.tokens = self.cost = None
         self.abandoned += 1
-        self._save()
+        self.save()
 
-    def _save(self) -> None:
+    def save(self) -> None:
         if self.path is not None:
             saved = {
                 "calls": self.calls,

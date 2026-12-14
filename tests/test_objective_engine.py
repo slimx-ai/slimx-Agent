@@ -2027,3 +2027,43 @@ def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held():
     assert [s.status for s in store.steps] == ["skipped", "pending"]
     assert _paused_on(store)["reason_code"] == "decision_unobserved"
     assert not host.admitted and not decider.contexts
+
+
+def test_a_large_guidance_queue_drains_before_finish():
+    store, host, decider = _setup([("finish",), ("finish",)])
+    host.guidance = [Guidance(str(i), "note") for i in range(65)]
+    _drive(store, host, decider)
+    assert store.run.status == "completed" and not host.guidance
+    assert [len(c.guidance) for c in decider.contexts] == [64, 1]
+    assert host.finish_calls == 1
+
+
+def test_unpublished_actions_never_swallow_host_checks_or_create_false_refusals():
+    store, host, decider = _setup([])
+
+    def interrupt(context):
+        store.steps.append(Step("orphan", "model_call"))
+        raise LeaseLost()
+
+    decider.script = [interrupt, ("finish",)]
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    check = Step("check", "model_call")
+    check.origin = "host"
+    store.steps.append(check)
+    append = store.append_event
+
+    def after_skip(*args, **kwargs):
+        event = append(*args, **kwargs)
+        if event["type"] == contracts.STEP_SKIPPED:
+            raise LeaseLost()
+        return event
+
+    store.append_event = after_skip
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    store.append_event = append
+    _drive(store, host, decider)
+    assert [s.status for s in store.steps] == ["skipped", "completed"]
+    assert store.types().count(contracts.STEP_SKIPPED) == 1
+    assert contracts.MANDATE_REFUSED not in store.types()

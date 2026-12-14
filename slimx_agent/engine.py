@@ -759,6 +759,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         key = getattr(self.decider, "recovery_key", None)
         try:
             binding = key(run.id) if callable(key) else key
+        except OSError:
+            self.recovery_error = (
+                "Could not read the strategy checkpoint. Restore access and resume."
+            )
+            return
         except (DecisionFailed, ValueError, TypeError):
             self.recovery_error = (
                 "Incompatible strategy checkpoint. Restore a compatible checkpoint."
@@ -851,11 +856,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 self.generation.pop(str(step_id), None)
             elif kind in (contracts.STEP_SKIPPED, contracts.MANDATE_REFUSED):
                 reason = payload.get("reason_code")
-                self.closed[str(step_id)] = (
-                    reason
-                    if isinstance(reason, str) and reason != SUPERSEDED_BY_GUIDANCE
-                    else REASON_SUPERSEDED
-                )
+                self.closed[str(step_id)] = reason if isinstance(reason, str) else REASON_SUPERSEDED
                 self.bindings.pop(str(step_id), None)
                 if payload.get("reason_code") == REASON_NOT_RUN_REPEATED:
                     self.unrun.add(str(step_id))
@@ -891,24 +892,32 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             if step.status not in _NOT_STARTED:
                 continue  # in particular a running action still belongs to the outcome ledger
             key = str(step.id)
+            origin = getattr(step, "origin", None)
             if key in self.unrun:
                 self._not_run(run, [step])
+            elif self.closed.get(key) in (PAUSE_DECISION_UNOBSERVED, SUPERSEDED_BY_GUIDANCE):
+                # The skip event landed, but the row update did not. No mandate refusal occurred.
+                self.store.set_step_state(step.id, "skipped", error=None)
             elif key in self.closed:
                 self._refuse(run, step, self.closed[key])
-            elif self.open_attempt and self.pending_finish is None and key not in self.proposed:
+            elif key in self.proposed or origin in ("host", "check"):
+                continue
+            elif self.open_attempt and self.pending_finish is None and origin in (None, "decider"):
+                # Under the single-writer contract an untagged row in this interval can
+                # only come from the proposal sink. Never discard a different named origin.
                 self._close(
                     run,
                     step,
                     PAUSE_DECISION_UNOBSERVED,
                     "Skipped an unpublished proposal from an interrupted decision.",
                 )
-            elif key not in self.proposed and (
-                self.legacy_gap or getattr(step, "origin", None) == "decider"
+            elif (
+                self.legacy_gap or origin == "decider" or (self.open_attempt and origin is not None)
             ):
                 self._pause(
                     run,
                     PAUSE_DECISION_UNOBSERVED,
-                    "Proposal has no recorded decision. Reconcile the legacy journal or start a new run.",
+                    "Unattributed proposal. Reconcile the journal or start a new run.",
                 )
                 return False
         return True
@@ -1400,10 +1409,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         signature = self._signature(run, steps)
         if guidance is None:
             guidance = self._guidance(run)
-        if len(guidance) > _MAX_PAYLOAD_IDS:
-            return self._pause(
-                run, PAUSE_HOST_ERROR, "Too many pending guidance items to acknowledge safely."
-            )
+        more_guidance = len(guidance) > _MAX_PAYLOAD_IDS
+        guidance = guidance[:_MAX_PAYLOAD_IDS]
         self.pending_finish = None
         self._refresh_world(run)
         # A reflection turn owed (the decider proposed again what already ran, and it was not
@@ -1561,7 +1568,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         if isinstance(rationale, str) and rationale.strip():
             payload["rationale"] = rationale.strip()[:MAX_RATIONALE_CHARS]
         accepted = deferred = False
-        if decision.kind == FINISH:
+        if decision.kind == FINISH and more_guidance:
+            # Do not solicit a verdict on a claim that predates outstanding member input.
+            payload["guidance_pending"] = True
+            self.finish_verdict = ""
+            self.rejected_finishes = self.deferred_finishes = 0
+        elif decision.kind == FINISH:
             # Verification may itself queue work. Journal the claim before entering the host.
             payload["summary"] = decision.reason[:500]
             claim = {key: payload[key] for key in ("attempt_id", "decision_id", "summary")}
@@ -1609,6 +1621,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 self.reflect_next = PAUSE_REPEATED_ACTION
             return _Control.CONTINUE
         if decision.kind == FINISH:
+            if more_guidance:
+                return _Control.CONTINUE
             if accepted:
                 # Never complete over proposed actions that have not run (for example rows the
                 # host persisted with this decision): a member decides what happens to them.

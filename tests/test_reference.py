@@ -1273,3 +1273,18 @@ def test_interrupted_finish_recovers_queued_verification_without_another_send(
     result = run_objective(OBJECTIVE, **args, resume=True)
     assert result.verified and result.summary == "greeting fixed"
     assert result.actions == result.decisions == len(model.requests) == 1
+
+
+def test_no_missing_usage_after_refusal_before_first_send(greet, tmp_path):
+    model = ScriptedModel([finish("actions")], MODES["actions"])
+    args = {
+        "workspace": greet,
+        "state_dir": tmp_path / "state",
+        "max_model_calls": 1,
+        "model": model,
+    }
+    tight = reference_mandate(OBJECTIVE, budgets=Budgets(max_tokens=1))
+    first = run_objective(OBJECTIVE, **args, mandate=tight)
+    assert first.reason_code == "budget_exhausted" and not model.requests
+    final = run_objective(OBJECTIVE, **args, resume=True, mandate=reference_mandate(OBJECTIVE))
+    assert final.status == "completed" and len(model.requests) == 1

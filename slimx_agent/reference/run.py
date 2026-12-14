@@ -553,6 +553,9 @@ def _run(
         assert state.directory is not None
         port = RecordingModel(port, state.directory / "prompts.jsonl")
     decided = _attempts(state.store, run.id)
+    if usage_path is not None and not decided and not usage_path.exists():
+        # A first attempt may stop before reservation. Persist proof of zero sends in advance.
+        meter.save()
     port = MeteredModel(
         port,
         meter,
