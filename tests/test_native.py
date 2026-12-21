@@ -385,6 +385,84 @@ def test_notes_reads_and_descriptions_are_answered_by_the_strategy():
     assert "AssertionError: expected 'hello'" in shown
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_mixed_reads_resume_once_without_reproposing_the_write(legacy):
+    observations = MemoryObservations()
+    ref = observations.put("first line\nfind this marker\nlast line")
+    reads = (
+        ("describe_action", {"name": "write_file"}),
+        ("read_observation", {"ref": ref, "pattern": "marker"}),
+    )
+    store, _, _, decider, _, checkpoints = _native(
+        [_calls(*reads, WRITE)], observations=observations
+    )
+    context = DecisionContext("r", 1, "mandate", available_actions=("write_file",))
+    decision = decider.decide(store.run, context)
+    assert [step.type for step in decision.actions] == ["write_file"]
+    saved = checkpoints.load("r")
+    if legacy:
+        # The old encoder flattened the argument named "name" over the operation.
+        saved["reads"] = [
+            {"name": "write_file"},
+            {"name": "read_observation", "ref": ref, "pattern": "marker"},
+        ]
+    restored = MemoryCheckpoints()
+    restored.save("r", json.loads(json.dumps(saved)))
+    finish = _calls(("finish", {"summary": "done"}))
+    model = ScriptedModel([finish, finish])
+    resumed = NativeDecider(
+        objective="Make the greeting test pass.",
+        model=model,
+        catalog=contracts.BUILTIN_ACTIONS,
+        sink=Sink(store),
+        checkpoints=restored,
+        observations=observations,
+    )
+    for iteration in (2, 3):
+        context = DecisionContext("r", iteration, "mandate", available_actions=("write_file",))
+        assert resumed.decide(store.run, context).kind == "finish"
+    first, following = map(_user, model.requests)
+    assert "- write_file:" in first and "2: find this marker" in first
+    assert "first line" not in first
+    assert "- write_file:" not in following and "find this marker" not in following
+    assert [step.type for step in store.steps] == ["write_file"]
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [
+        {"name": "write_file", "ref": "obs-1"},
+        {"name": "write_file", "arguments": WRITE[1]},
+        {"name": "describe_action", "arguments": {}},
+    ],
+)
+def test_invalid_pending_reads_never_propose_an_action_or_send_a_request(pending):
+    from slimx_agent.native.decider import STATE_VERSION
+    from slimx_agent.objective import DecisionFailed
+
+    store, _, model, decider, _, checkpoints = _native([])
+    checkpoints.save("r", {"version": STATE_VERSION, "reads": [pending]})
+    with pytest.raises(DecisionFailed, match="Invalid pending read"):
+        decider.decide(
+            store.run, DecisionContext("r", 2, "mandate", available_actions=("write_file",))
+        )
+    assert not model.requests and not store.steps
+
+
+def test_json_examples_show_separate_choices_and_conflicts_still_need_repair():
+    store, host, model, decider, registry, _ = _native(
+        [_json(finish="done", ask="none"), _json(finish="done")], JSON
+    )
+    _drive(store, host, decider, registry)
+    initial, repair = model.requests
+    assert repair.purpose == "repair"
+    for request in (initial, repair):
+        instructions = _system(request) if request is initial else request.messages[-1].text
+        assert '{"finish": "summary"}' in instructions
+        assert '{"ask": "question"}' in instructions
+    assert store.run.status == "completed"
+
+
 def test_reads_without_an_observation_store_say_so():
     store, host, model, decider, registry, _ = _native(
         [

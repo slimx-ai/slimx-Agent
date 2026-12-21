@@ -556,7 +556,7 @@ class NativeDecider[RunT, StepT]:
                 # The model chose its actions with these reads in the same reply: the actions
                 # are proposed now (another turn would only repeat them), and what the reads
                 # return is shown with the next decision's observations.
-                for item in self._read_items(reads, by_name):
+                for item in self._read_items(reads):
                     if item not in state.reads:
                         state.reads.append(item)
             elif reads:
@@ -717,12 +717,29 @@ class NativeDecider[RunT, StepT]:
         # Every decision carries a short reason: the reply's own text, or the actions' reasons.
         return tuple(calls), parsed.rationale.strip() or "; ".join(reasons)
 
-    def _read_items(
-        self, calls: Sequence[ActionCall], by_name: Mapping[str, ActionDescriptor]
-    ) -> list[dict[str, Any]]:
-        """Reads to answer with the next decision (their requests, never their content: the
-        these entries hold no observation content)."""
-        return [{"name": call.name, **dict(call.arguments)} for call in calls][:8]
+    def _read_items(self, calls: Sequence[ActionCall]) -> list[dict[str, Any]]:
+        """Keep the request only. A describe_action target has its own field named name."""
+        return [{"name": call.name, "arguments": dict(call.arguments)} for call in calls[:8]]
+
+    @staticmethod
+    def _pending_call(item: dict[str, Any]) -> ActionCall:
+        """Decode only internal reads, including the two flattened checkpoint shapes."""
+        name = item.get("name")
+        if item.keys() == {"name"}:
+            # Previously only describe_action could produce a lone name: its target
+            # overwrote the operation. It is never a request to execute that target.
+            name, arguments = DESCRIBE_ACTION, item
+        elif name == READ_OBSERVATION and "ref" in item:
+            arguments = {key: value for key, value in item.items() if key != "name"}
+        elif item.keys() == {"name", "arguments"} and isinstance(item["arguments"], dict):
+            arguments = item["arguments"]
+        else:
+            raise DecisionFailed("Invalid pending read in the checkpoint.")
+        if name in (READ_OBSERVATION, DESCRIBE_ACTION):
+            spec = next(spec for spec in internal_specs() if spec.name == name)
+            if schema_error(spec.input_schema, arguments, name) is None:
+                return ActionCall(name, arguments)
+        raise DecisionFailed("Invalid pending read in the checkpoint.")
 
     def _pending_reads(
         self,
@@ -735,10 +752,7 @@ class NativeDecider[RunT, StepT]:
         items = self._pending
         if not items or budget < 200:
             return []
-        calls = [
-            ActionCall(str(item["name"]), {k: v for k, v in item.items() if k != "name"})
-            for item in items
-        ]
+        calls = [self._pending_call(item) for item in items]
         by_name = {descriptor.name: descriptor for descriptor in self._catalog.descriptors}
         body = self._read_results(calls, by_name).split("\n", 1)[-1]
         text = "Results of the reads you asked for with your last actions:\n" + body
@@ -2065,10 +2079,10 @@ input: {"summary": string}
 _FORMATS: Mapping[str, str] = {
     MODE_ACTIONS: "Call actions with the tools provided; any text you write is your short "
     "rationale. Call finish when the objective is met, ask_member when blocked. ",
-    MODE_JSON: 'Reply with ONLY one JSON object: {"rationale": "why, in one sentence", '
-    '"notes": "optional new working notes", "actions": [{"name": "...", "arguments": {...}}], '
-    '"finish": "summary, only when done", "ask": "question, only when blocked"}. Use actions, '
-    "finish or ask — exactly one of them. ",
+    MODE_JSON: "Reply with ONLY one JSON object. Choose exactly one form: "
+    '{"actions": [{"name": "...", "arguments": {}}]} or {"finish": "summary"} when done '
+    'or {"ask": "question"} when blocked. Omit unused fields. You may add "rationale" '
+    '(one sentence) and "notes" (new working notes). ',
     MODE_FENCED: "Write one short sentence of rationale, then exactly one JSON object in a "
     '```json code block: {"rationale": "...", "actions": [{"name": "...", "arguments": {...}}]} '
     '— one action only — or {"finish": "summary"} or {"ask": "question"}. ',
