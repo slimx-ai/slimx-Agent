@@ -345,6 +345,12 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   not verification of the objective; the host still owns acceptance. No extra stall counter or
   action cap is added. Old checkpoints remain readable; historical empty outcomes now participate
   in this normalization, which can change subsequent stall timing without changing action identity.
+- **Written results.** A host that needs the full answer can pass `save_result` to
+  `NativeDecider`. It receives the run, decision ID and complete proposed finish text.
+  Stage this privately and idempotently under the current lease. Publish only after acceptance
+  of that same decision. Pending guidance, cancellation or rejection can leave an unused
+  candidate. Recovery can verify the claim again using its ID. Event and checkpoint summaries
+  stay short. A failed write, a length stop or an unusable answer cannot certify delivery.
 - **Names and bytes.** A file name that is not valid UTF-8 is listed escaped and marked, and
   cannot be read or written. On a case-insensitive or normalizing filesystem, a spelling that
   the filesystem resolves to another existing entry is refused; on a case-sensitive one,
