@@ -339,7 +339,13 @@ class NativeDecider[RunT, StepT]:
     every earlier command result;
     without it, those files are dropped. ``request_fits`` optionally sizes the entire request
     through the host's serializer and tokenizer. It is preparation, never dispatch authority;
-    a host must still enforce capacity and policy freshly on each actual send."""
+    a host must still enforce capacity and policy freshly on each actual send.
+
+    An optional ``save_result(run, decision_id, text)`` stages the full proposed result before
+    the finish claim. The host must fence the write, protect sensitive content and use the run
+    and decision as its idempotency key. Only an accepted finish makes the candidate a result.
+    Reverification reads the saved candidate without asking the model or calling the sink again.
+    """
 
     def __init__(
         self,
@@ -354,6 +360,7 @@ class NativeDecider[RunT, StepT]:
         check: Sequence[str] | None = None,
         workspace: Callable[[], WorkspaceView] | None = None,
         request_fits: Callable[[ModelRequest], bool] | None = None,
+        save_result: Callable[[RunT, str, str], None] | None = None,
     ) -> None:
         if not objective.strip():
             raise ValueError("a native decider needs an objective")
@@ -367,6 +374,7 @@ class NativeDecider[RunT, StepT]:
         self._check = list(check) if check else None
         self._probe = workspace
         self._request_fits = request_fits
+        self._save_result = save_result
         self._output_tokens: int | None = None
         # The probe's answer for the current decision (taken at most once per decision, at every
         # decision when the host gives a probe).
@@ -396,6 +404,7 @@ class NativeDecider[RunT, StepT]:
                     self._objective,
                     self._check,
                     asdict(self._settings),
+                    *(["result-sink"] if self._save_result is not None else []),
                 ],
                 sort_keys=True,
             ).encode()
@@ -562,7 +571,20 @@ class NativeDecider[RunT, StepT]:
             if terminal:
                 call = terminal[0]
                 if call.name == FINISH_ACTION:
-                    summary = clip(str(call.arguments["summary"]), 2_000)
+                    result = str(call.arguments["summary"])
+                    if self._save_result is not None:
+                        if reply.stop == "length":
+                            raise DecisionFailed("The proposed result reached the output limit.")
+                        if not result.strip():
+                            raise DecisionFailed("The proposed result is empty.")
+                        try:
+                            result.encode("utf-8")
+                        except UnicodeEncodeError:
+                            raise DecisionFailed(
+                                "The proposed result is not valid UTF-8."
+                            ) from None
+                        self._save_result(run, decision_id, result)
+                    summary = clip(result, 2_000)
                     state.finishing = summary or "finish"
                     return Decision(
                         FINISH,
