@@ -479,11 +479,14 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   `None` fields mean "not reported", never zero. A port that refuses a call (a per-run cost or
   decision cap, a policy) raises `ModelRefused(reason)`; the native strategy turns it into a
   `blocked` decision, so the run pauses with `decider_blocked` and resumable state, never a retry
-  loop. The strategy never retries a transport failure: it becomes `decider_error`.
+  loop. A transport failure becomes `decider_error` without retry. By default a request's
+  `max_output_tokens` remains binding. Only when `output_reservation` is true may a host
+  increase it after fitting the final request within all model, policy and run limits.
 - **The native strategy** (`slimx_agent.native.NativeDecider`) is a `Decider` over a model port, an
   `ActionCatalog`, a `ProposalSink` and a `CheckpointStore`. It asks for native action calls,
-  JSON mode or a fenced JSON block (the strongest the model declares), allows one repair turn
-  for an unusable reply, then falls back to the next weaker format and remembers it. It answers
+  JSON mode or a fenced JSON block (the strongest the model declares). A `length` stop
+  counts usage and pauses before parsing. Notes alone allow one correction. Only repeated
+  format failures cause a downgrade after repair. The strategy answers
   `update_notes`, `read_observation` and `describe_action` itself (L0, never dispatched), keeps a
   rolling progress log and working notes in its checkpoint, and refers to oversized observations
   by reference instead of inlining them. Only observations and deferred reads carried by a

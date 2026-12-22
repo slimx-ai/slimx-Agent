@@ -155,15 +155,24 @@ class ModelUsage:
 class ModelRequest:
     """One call: why it is made, the messages, the actions on offer (passed as tools when the
     model takes them natively), an optional JSON schema the reply must follow (JSON mode), and
-    an optional output-length cap."""
+    an optional output-length cap. When ``output_reservation`` is true the cap is an
+    assembly estimate. A host that fits the final request may reclaim more reply space
+    within the binding's ceiling and all applicable limits. Other hosts can keep the cap."""
 
     purpose: str
     messages: tuple[ModelMessage, ...]
     actions: tuple[ActionSpec, ...] = ()
     reply_schema: Mapping[str, Any] | None = None
     max_output_tokens: int | None = None
+    output_reservation: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.output_reservation) is not bool:
+            raise ValueError("output_reservation must be a boolean")
+        if self.output_reservation and (
+            type(self.max_output_tokens) is not int or self.max_output_tokens < 1
+        ):
+            raise ValueError("an output reservation needs a positive integer max_output_tokens")
         if self.purpose not in PURPOSES:
             raise ValueError(f"unknown request purpose {self.purpose!r}")
         if not self.messages:

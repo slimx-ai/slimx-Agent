@@ -1,16 +1,18 @@
 """An opt-in host receives the answer before verification, separate from bounded previews."""
 
+import json
 from dataclasses import replace
 
 import pytest
 from test_native import QUEUED, WRITE, Sink, TextHost, _drive, _system
 from test_objective_engine import Run, Store, _paused_on, _registry
-from test_reference import MODES, ScriptedModel, finish, say
+from test_reference import MODES, OBJECTIVE, ScriptedModel, finish, say
 
 from slimx_agent import contracts
-from slimx_agent.model import ModelReply
+from slimx_agent.model import ModelReply, ModelUsage
 from slimx_agent.native import MemoryCheckpoints, NativeDecider
 from slimx_agent.objective import FinishVerdict, Guidance, LeaseLost
+from slimx_agent.reference import JsonlRunStore, run_objective
 
 # Cross the event and decision preview limits with whitespace and multibyte content intact.
 ANSWER = "  \n" + "分析 café 🌱\n" * 250 + "END OF REPORT\r\n  "
@@ -202,11 +204,18 @@ def test_a_failed_result_save_cannot_complete_or_disclose_the_answer():
     assert "private save failure" not in repr(store.events)
 
 
-def test_without_a_sink_a_usable_length_stopped_finish_keeps_legacy_behavior():
-    store = Store(Run())
-    host, checkpoints = TextHost(store), MemoryCheckpoints()
-    model = ScriptedModel([replace(finish("json", ANSWER), stop="length")], MODES["json"])
-    _drive(store, host, _decider(store, model, checkpoints), _registry())
-    assert store.run.status == "completed" and host.finish_calls == 1
-    assert checkpoints.load(store.run.id)["finishing"] == ANSWER[:1_999] + "…"
-    assert store.payloads(contracts.DECISION_MADE)[0]["summary"] == ANSWER[:500]
+@pytest.mark.parametrize("mode", MODES)
+def test_length_stopped_write_is_metered_but_never_proposed_or_executed(mode, tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state = tmp_path / "state"
+    write = ("write_file", {"path": "answer.txt", "content": "looks complete"})
+    cut = replace(say(mode, write), stop="length", usage=ModelUsage(5, 3, 0.1))
+    model = ScriptedModel([cut, finish(mode)], MODES[mode])
+    outcome = run_objective(OBJECTIVE, workspace=workspace, model=model, state_dir=state)
+    assert not (workspace / "answer.txt").exists()
+    assert not JsonlRunStore(state / "journal.jsonl").get_steps(outcome.run_id)
+    assert not outcome.actions and outcome.reason_code == "decider_failed"
+    assert len(model.requests) == 1
+    usage = json.loads((state / "usage.json").read_text())
+    assert (usage["calls"], usage["tokens"], usage["cost"]) == (1, 8, 0.1)

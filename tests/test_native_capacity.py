@@ -8,7 +8,7 @@ import pytest
 from test_native import ScriptedModel, _json
 
 from slimx_agent.actions import ActionCatalog
-from slimx_agent.capabilities.workspace import WRITE_FILE
+from slimx_agent.capabilities.workspace import READ_FILE, WRITE_FILE
 from slimx_agent.contracts import GRANTABLE_TOOLS
 from slimx_agent.model import ModelCapabilities, ModelRefused
 from slimx_agent.native import MemoryCheckpoints, MemoryObservations, NativeDecider
@@ -23,7 +23,7 @@ def fixture(*, objective="Implement the requested change", capabilities=LARGE, r
     decider = NativeDecider(
         objective=objective,
         model=model,
-        catalog=ActionCatalog(GRANTABLE_TOOLS, (WRITE_FILE,)),
+        catalog=ActionCatalog(GRANTABLE_TOOLS, (READ_FILE, WRITE_FILE)),
         sink=None,
         checkpoints=checkpoints,
         observations=observations,
@@ -115,6 +115,25 @@ def test_output_allocation_is_proportionate_to_task_material():
     assert bm.requests[0].max_output_tokens <= LARGE.max_output_tokens
 
 
+def test_only_writes_and_full_answers_can_reclaim_room_after_fitting():
+    fitted = []
+    decider, model, _, _ = fixture(
+        replies=[_json(finish="done"), _json(finish="done")],
+        request_fits=lambda request: fitted.append(request) or True,
+    )
+    decider.decide(None, context(available_actions=("write_file",)))
+    write = model.requests[0]
+    assert write.max_output_tokens < LARGE.max_output_tokens
+    assert write.output_reservation and write in fitted
+    decider.decide(None, context(available_actions=("read_file",)))
+    assert not model.requests[1].output_reservation
+
+    limited, port, _, _ = fixture(capabilities=replace(LARGE, max_output_tokens=512))
+    limited.decide(None, context(available_actions=("write_file",)))
+    assert port.requests[0].max_output_tokens == 512
+    assert not port.requests[0].output_reservation
+
+
 def test_exact_host_fit_can_exceed_portable_character_estimate():
     seen = []
 
@@ -140,13 +159,15 @@ def test_output_reservation_yields_to_complete_required_input():
     goal = "a" * 3200
     decider, model, _, _ = fixture(
         objective=goal,
-        capabilities=replace(LARGE, context_tokens=8192, max_output_tokens=7000),
+        capabilities=replace(LARGE, context_tokens=8192, max_output_tokens=2048),
         request_fits=fits,
+        save_result=lambda *_: None,
     )
     decider.decide(None, context())
     assert fits(model.requests[0])
     assert goal.strip() in text(model.requests[0])
-    assert model.requests[0].max_output_tokens < 2090
+    assert model.requests[0].max_output_tokens < 2048
+    assert model.requests[0].output_reservation
 
 
 def test_multibyte_structured_rewrite_is_not_estimated_as_ascii():
@@ -173,8 +194,9 @@ def test_unknown_capacity_needs_an_explicit_administrator_bound():
             json_mode=True, context_tokens=None, input_budget_tokens=4096
         )
     )
-    decider.decide(None, context())
+    decider.decide(None, context(available_actions=("write_file",)))
     assert model.requests[0].max_output_tokens is None
+    assert not model.requests[0].output_reservation
 
 
 @pytest.mark.parametrize("limit,kind", [("", "blocked"), ("tokens", None)])
