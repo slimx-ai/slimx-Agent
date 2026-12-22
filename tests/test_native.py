@@ -227,18 +227,16 @@ def test_one_repair_turn_then_success():
 
 
 @pytest.mark.parametrize("valid", [False, True])
-def test_length_stops_repairs_only_when_the_answer_is_unusable(valid):
+def test_length_stop_withholds_even_a_complete_finish_without_repair(valid):
     text = _json(finish="done").text if valid else '{"finish":'
     store, host, model, decider, registry, _ = _native(
         [ModelReply(text, stop="length"), _json(finish="unexpected repair")], JSON
     )
     _drive(store, host, decider, registry)
     assert len(model.requests) == 1
-    if valid:
-        assert store.run.status == "completed"
-    else:
-        assert _paused_on(store)["reason_code"] == "decider_failed"
-        assert "output limit" in _paused_on(store)["detail"]
+    assert _paused_on(store)["reason_code"] == "decider_failed"
+    assert "output limit" in _paused_on(store)["detail"]
+    assert not host.finish_calls and not store.payloads(contracts.FINISH_REQUESTED)
 
 
 def test_a_capability_that_fails_twice_is_downgraded_for_the_run():
@@ -302,7 +300,6 @@ def test_a_transport_failure_is_never_retried_by_the_strategy():
         (_calls(("teleport", {})), "not an available action"),
         (_calls(("write_file", {"path": 3})), "write_file: arguments.path must be string"),
         (_calls(WRITE, ("finish", {"summary": "x"})), "must be the only call"),
-        (_calls(("update_notes", {"notes": "plan"})), "call an action, finish"),
         (_calls(*([WRITE] * 5)), "at most 4"),
         (_calls(("finish", {})), "summary is required"),
         (ModelReply("prose"), "no action was called"),
@@ -346,6 +343,28 @@ def test_the_fenced_parser_takes_a_block_or_a_bare_object():
 
 
 # --------------------------------------------------------------------------- internal actions
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "reply", "mode"),
+    [
+        (TOOLS, _calls(("update_notes", {"notes": "plan"})), "actions"),
+        (JSON, _json(notes="plan"), "json"),
+        (FENCED, _json(notes="plan"), "fenced"),
+    ],
+)
+def test_notes_alone_get_one_semantic_correction_without_downgrade(capabilities, reply, mode):
+    store, host, model, decider, registry, checkpoints = _native(
+        [reply] * StrategySettings().max_model_turns, capabilities
+    )
+    _drive(store, host, decider, registry)
+    assert [r.purpose for r in model.requests] == ["decide", "repair"]
+    correction = model.requests[-1].messages[-1].text.lower()
+    assert "notes" in correction and "optional" in correction
+    assert "action" in correction and "finish" in correction and "ask" in correction
+    assert _paused_on(store)["reason_code"] == "decider_failed"
+    assert checkpoints.load("r")["mode"] == mode
+    assert not store.steps and not host.finish_calls
 
 
 def test_notes_reads_and_descriptions_are_answered_by_the_strategy():
@@ -1010,6 +1029,12 @@ def test_model_types_validate_their_values():
         ModelRequest("chat", (ModelMessage("user", "x"),))
     with pytest.raises(ValueError):
         ModelRequest("decide", ())
+    messages = (ModelMessage("user", "x"),)
+    assert ModelRequest("decide", messages, max_output_tokens=512).output_reservation is False
+    with pytest.raises(ValueError, match="output_reservation"):
+        ModelRequest("decide", messages, output_reservation="yes")
+    with pytest.raises(ValueError, match="max_output_tokens"):
+        ModelRequest("decide", messages, output_reservation=True)
     assert ModelRefused("budget").reason == "budget"
 
 

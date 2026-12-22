@@ -7,8 +7,11 @@ identity only until a tag or published artifact exists; see [`docs/release.md`](
 
 ## 0.22.0 — unreleased (not tagged or published)
 
-- The native strategy pauses on an unusable length-limited reply. Valid answers still
-  proceed and ordinary format errors retain their repair turn.
+- Native decisions pause before parsing any reply stopped by the output limit, even a
+  complete-looking action. Notes alone get one correction in the same format.
+- `ModelRequest.output_reservation` defaults to false. Hosts can opt into reclaiming
+  space for writes and full answers after fitting the final request. Existing hosts
+  can continue using `max_output_tokens` unchanged.
 - Objective decisions now consume budget at strategy entry. Resume closes unpublished and
   repeated actions, recovers pending verification and holds incompatible strategy state.
   The reference host pauses before a new decision when a model-call limit is reached or
