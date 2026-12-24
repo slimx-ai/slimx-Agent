@@ -20,10 +20,9 @@ automated. Tagging and publishing always need explicit release authorization.
 - **Friendly names are not provenance.** An image tag or branch name proves nothing about
   source identity; only a commit SHA or artifact digest does.
 
-## Version identity history (recorded 2026-09-13)
+## Version identity history
 
-- **No tags or artifacts.** No tag, GitHub release, or published package or image exists for any
-  version.
+- **No packages or images.** No version has been published to a package index or image registry.
 - **0.18.0 and 0.19.0 are source commits only.** 0.18.0 is `6791590`; 0.19.0 is `fc6f4c5`.
   ControlRoom consumed 0.19.0 by exact source archive of `fc6f4c5`, and built its optional
   service from the same commit.
@@ -32,8 +31,11 @@ automated. Tagging and publishing always need explicit release authorization.
   `__version__`.
 - **0.20.0 is an unreleased source version.** It contains the 0.18.0/0.19.0 commits unchanged.
   Consumers identify it by exact commit until a tag exists.
-- **0.21.0 is the open development version.** ControlRoom consumes 0.20.0 by exact source
-  archive of `dc04d360`, so changes after that commit carry 0.21.0.
+- **0.21.0 is the first tagged version.** `v0.21.0` names `841e51d`. It has no GitHub release.
+- **0.22.0 is a source version without a tag.** ControlRoom consumes it by exact source archive of
+  `14ab9fd0`.
+- **0.23.0 adds `slimx_agent.planner`.** It is released once the tag `v0.23.0` exists; that tag
+  names the released commit.
 
 ## Procedure
 

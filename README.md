@@ -11,7 +11,7 @@ The portable agent core of the SlimX platform:
   through a small model port, and **capability packs** (workspace, command, notes);
 - a **reference host** and the `slimx-agent` command line, to run an objective on a directory
   without a host application;
-- portable **planning** primitives;
+- the **planner**: plan schema, prompt, checks and repairs ([docs/planner.md](docs/planner.md));
 - a provider-independent **delegation** contract for external agent harnesses, with truthful
   control and observation labels;
 - an optional **standalone service** that runs the same engine in its own container.
@@ -21,7 +21,7 @@ The portable agent core of the SlimX platform:
 | Model execution | `slimx` | providers, payloads, retries, structured output, parallel fan-out |
 | Knowledge / retrieval | `SlimX-RAG` | ingest, chunk, embed, index, retrieve, cite |
 | Connector transport | `SlimX-MCP` | SSRF-guarded, capped MCP transport |
-| **Agent core** | **`SlimX-Agent`** | **contracts, policies, typed engine, planning primitives, standalone service** |
+| **Agent core** | **`SlimX-Agent`** | **contracts, policies, typed engine, planner, standalone service** |
 | Reasoning workspace | `slimx-CR` (SlimX-AI ControlRoom) | UI, persistence, authorization, capabilities, host orchestration |
 
 ## Current adoption
@@ -44,7 +44,7 @@ These stay with the host by design:
 - every tool handler;
 - approval receipts and the invocation ledger;
 - the actor-aware root-launch service;
-- the active planner.
+- planning calls: what is offered and ready, sends, retries, storage, history and review.
 
 **Host obligation for indirect writes.** For an action whose claims the host declares (such as
 `apply_patch_sandbox`), the engine resolves the claims once per dispatch and binds them into the
@@ -54,11 +54,10 @@ unknown outcome or a declared failure, never a silent substitute) when it differ
 admitted. Otherwise a host whose staged writes change between admission and the handler can
 apply files the mandate never admitted, including protected ones.
 
-**Planning ownership.** ControlRoom's active planner is host-owned: its schema, prompt,
-readiness-aware shortlisting, repair, and 30-step validation ceiling. `slimx_agent.planning` is
-the portable planning API, with a 12-step default ceiling. Unifying the two needs a shared,
-versioned plan-limit contract, which is tracked in the host's roadmap. Do not edit either
-ceiling to match the other.
+**Planning ownership.** `slimx_agent.planner` owns the plan rules, prompt, reply schema, checks and
+repairs behind one versioned request. The host decides what is offered and ready, sends the prompt
+and stores the result. There is no default step limit: a limit on what a model may write is the
+caller's explicit choice. See [the planner](docs/planner.md).
 
 ## One engine, two placements
 

@@ -709,6 +709,7 @@ The stream observes; it does not own the run:
   mutations.
 - **Events.** Events are append-only with a per-run monotonic `sequence`. Payloads carry small
   references, never content (see `slimx_agent.contracts.EVENT_TYPES`).
-- **Host-side work.** Planning, decisions and system-map extraction remain host-side because
-  they require host-shaped context and model credentials. This service drives plan runs and,
+- **Host-side work.** Planning calls, decisions and system-map extraction remain host-side because
+  they require host-shaped context and model credentials. The plan rules themselves are the
+  package's ([planner](planner.md)). This service drives plan runs and,
   through the decider callback, objective runs.

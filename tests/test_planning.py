@@ -1,4 +1,4 @@
-"""Portable planning over untrusted model output.
+"""The earlier planning names, over untrusted model output.
 
 The chain under test is generation schema → structured-output coercion → repair → strict
 validation. ``coerce_declared`` models the structured-output boundary as the host documents it
@@ -20,10 +20,9 @@ from typing import Any
 
 import pytest
 
-from slimx_agent import policies
-from slimx_agent.contracts import ALLOWED_STEP_TYPES, GRANTABLE_TOOLS
+from slimx_agent import planner, planning, policies
+from slimx_agent.contracts import ALLOWED_STEP_TYPES, BUILTIN_ACTIONS, GRANTABLE_TOOLS
 from slimx_agent.planning import (
-    MAX_STEPS,
     NEVER_ADVERTISED_STEP_TYPES,
     AgentPlanStep,
     PlanValidationError,
@@ -163,22 +162,19 @@ def test_research_checkpoint_extensions_carry_the_same_executable_fields():
     assert check.next_steps[0].input_refs == {"context": ["step-1", "step-2"]}
 
 
-# --- the portable limit -------------------------------------------------------------------
+# --- no default limit, and the planner's own objects ----------------------------------------
 
 
-def test_portable_limit_accepts_exactly_the_maximum_and_rejects_one_more():
-    assert MAX_STEPS == 12  # the portable default; host ceilings are separate (AGENT-LIMIT-001)
-    assert len(validate_plan({"steps": [_simple_step(i) for i in range(MAX_STEPS)]}).steps) == 12
-    with pytest.raises(PlanValidationError, match="too many steps"):
-        validate_plan({"steps": [_simple_step(i) for i in range(MAX_STEPS + 1)]})
+@pytest.mark.parametrize("count", [12, 13, 31])
+def test_a_plan_of_any_length_is_repaired_and_validated_whole(count):
+    repaired = repair_plan_data({"steps": [_simple_step(i) for i in range(count)]})
+    assert len(validate_plan(repaired).steps) == count
 
 
-def test_repair_never_truncates_an_over_limit_plan():
-    repaired = repair_plan_data({"steps": [_simple_step(i) for i in range(MAX_STEPS + 1)]})
-    assert isinstance(repaired, dict)
-    assert len(repaired["steps"]) == MAX_STEPS + 1
-    with pytest.raises(PlanValidationError, match="too many steps"):
-        validate_plan(repaired)
+def test_the_earlier_names_are_the_planners_own():
+    assert not hasattr(planning, "MAX_STEPS")
+    for name in ("AgentPlan", "AgentPlanStep", "PlanValidationError", "SlimXResearchCheck"):
+        assert getattr(planning, name) is getattr(planner, name)
 
 
 def test_an_empty_plan_is_rejected_with_actionable_feedback():
@@ -306,8 +302,7 @@ def test_advertisement_matches_the_permission_gate_for_every_grant_subset():
 
 
 def _advertised_in_prompt(prompt: str) -> list[str]:
-    line = next(line for line in prompt.splitlines() if line.startswith("`type` MUST be"))
-    return line.split(":", 1)[1].split(". Prefer", 1)[0].strip().split(", ")
+    return [line[2:].split(":", 1)[0] for line in prompt.splitlines() if line.startswith("- ")]
 
 
 @pytest.mark.parametrize(
@@ -353,7 +348,7 @@ def test_optional_prompt_sections_appear_only_when_requested():
         "document-review context",
         "Earlier agent results",
         "rejected by validation",
-        "EXACTLY as listed",
+        "tags: Risk",
     ):
         assert marker not in bare
     full = build_planner_prompt(
@@ -369,20 +364,12 @@ def test_optional_prompt_sections_appear_only_when_requested():
     assert "tags: Risk (3)." in full
 
 
-def test_grant_specific_guidance_follows_the_grants():
-    granted = build_planner_prompt(
-        "g",
-        allowed_tools=["code_read", "evidence_write", "spawn_agents", "netops_read", "web_search"],
-    )
-    for marker in (
-        "inspect the codebase",
-        "save findings back",
-        "delegate to sub-agents",
-        "READ-ONLY network telemetry",
-        "Use web_search ONLY",
-    ):
-        assert marker in granted
-    assert "call external tools (including web search)" in build_planner_prompt("g")
+def test_every_advertised_type_is_described_by_the_action_catalog():
+    prompt = build_planner_prompt("g", allowed_tools=list(GRANTABLE_TOOLS))
+    for step_type in advertised_step_types(GRANTABLE_TOOLS):
+        described = BUILTIN_ACTIONS.get(step_type)
+        assert described is not None
+        assert f"- {step_type}: {described.summary}" in prompt
 
 
 def test_self_check_prompt_and_fail_safe_verdict():

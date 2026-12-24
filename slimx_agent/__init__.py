@@ -16,14 +16,15 @@ This package owns:
 - the provider-independent **delegation** contract for external agent harnesses and its runner
   (``delegation``): a request, events, a result with truthful control and observation labels, a
   per-action policy derived from the mandate, and a workspace delta the host computes itself;
-- portable **planning** schemas, repair, and validation (``planning``; needs pydantic);
+- the **planner** (``planner``; needs pydantic): the plan schema, prompt, checks and repairs behind
+  one versioned request, with ``planning`` kept as thin calls into it;
 - the optional **standalone service** (``service``): the engine loop in its own container,
   driving a host's callback API (install the ``service`` extra).
 
 It deliberately does NOT own persistence, model transport, credentials, authorization, command
 execution, or any host capability (evidence, synthesis, RAG, MCP, sandboxes, runners): hosts keep
 those behind tool handlers, the decider and the callback API. ControlRoom consumes the contracts,
-policies, and engine directly; its active planner remains host-owned. No agent framework
+policies, engine and planner directly, and sends every planning call itself. No agent framework
 (LangChain/LangGraph/CrewAI/AutoGen/OpenAI-Agents-SDK) is, or may ever become, a dependency of
 this package.
 """
@@ -156,4 +157,4 @@ __all__ = [
 
 # The single maintained version source: pyproject reads it at build time
 # (``[tool.setuptools.dynamic]``), and the health endpoint reports it.
-__version__ = "0.22.0"
+__version__ = "0.23.0"
