@@ -5,6 +5,26 @@ change is listed here with a migration note. The newest release heading must equ
 `slimx_agent.__version__` (`scripts/check_version.py` enforces it). A version is a source
 identity only until a tag or published artifact exists; see [`docs/release.md`](docs/release.md).
 
+## 0.23.0 — unreleased (not tagged or published)
+
+- New `slimx_agent.planner`: one versioned request (`PlanRequest`, contract 1) for the plan rules,
+  prompt, reply schema, checks, build repair, research extension, step references and the
+  Progressive document (`planner.graph`). The host still sends, retries, stores and approves. See
+  [the planner](docs/planner.md).
+- There is no default step limit. `PlanRequest.max_proposed_steps` is required and `None` means no
+  limit. A number limits only what a model writes in one reply.
+
+Migration, for code that imports `slimx_agent.planning`:
+
+- `MAX_STEPS` (12) is gone, and `validate_plan(data)` no longer refuses a longer plan. To keep a
+  limit, call `planner.validate_plan(data, max_proposed_steps=12)`.
+- `build_planner_prompt` keeps its arguments and now returns the planner's ordinary prompt. Its
+  wording changed.
+- `repair_plan_data` renumbers `step_outputs` references when it drops a step, and `validate_plan`
+  refuses a reference that names no earlier output.
+- `AgentPlan`, `AgentPlanStep`, the errors and the `SlimX*` reply shapes are the planner's own
+  objects under their old names. `SlimXOutcomeVerdict` and `build_self_check_prompt` are unchanged.
+
 ## 0.22.0 — unreleased (not tagged or published)
 
 - Native decisions pause before parsing any reply stopped by the output limit, even a

@@ -1,0 +1,74 @@
+# The planner
+
+`slimx_agent.planner` is the one owner of what a plan is, how a model is asked for one, and how
+its reply becomes a checked plan. It takes plain data and returns plain data. It needs `pydantic`
+and nothing else outside the standard library.
+
+```python
+from dataclasses import replace
+
+from slimx_agent import planner
+
+request = planner.PlanRequest(
+    goal="Make a tide clock",
+    shape="build",
+    max_proposed_steps=None,
+    offered=(planner.StepOption("write_file", "create one file."),),
+)
+prompt = planner.render(request)  # the text and the reply schema: measure, then send
+reply = host_model_call(prompt.text, prompt.schema)  # the host's own transport
+try:
+    plan = planner.read(request, reply)
+except planner.PlanValidationError as problem:
+    retry = replace(request, context=replace(request.context, feedback=str(problem)))
+plan, problems = planner.repair_build(plan)  # builds only; problems are feedback too
+```
+
+## What each side owns
+
+| The package | The host |
+|---|---|
+| The request contract, the prompt and the reply schema | Which step types are offered, and what is ready |
+| Salvage, validation and the feedback text | Model calls, retries, cancellation, capacity and egress |
+| Build repair, research extension, step references | Grants, approval, budgets, execution and receipts |
+| The Progressive document: reading, edits, order, steps | Storage, history, review screens and events |
+
+A plan authorizes nothing. Preserved `params` and references are proposals, and the host's
+permission, approval and execution gates apply to them unchanged.
+
+## Rules a host can rely on
+
+- **One request, one prompt.** `render` serves sizing, every attempt and the send. It never cuts
+  text to fit. A host that must fit a window shortens the `PlanContext` it owns and renders again.
+- **No default step limit.** `max_proposed_steps` has no default. `None` means no limit; a number
+  is the caller's explicit limit on what a model may write in one reply. Steps that a repair adds,
+  a document derives, a template holds or a run stored earlier are never counted against it.
+- **Inputs are never changed.** Reading, repairing and editing return new objects.
+- **The contract is versioned.** `PlanRequest.contract` must equal `planner.CONTRACT`. Another
+  value raises `PlanContractError`, as does an unknown shape or step type, or a limit that is not
+  a positive whole number. Prompt wording may change in any release and is not part of it.
+- **Stored plans stay readable.** `validate_plan(data)` without `offered` checks a plan against
+  the shared vocabulary only, so an old plan does not depend on what is offered today.
+
+## Shapes
+
+| `shape` | Asks for | Read the reply with |
+|---|---|---|
+| `steps` | An ordinary plan | `read` |
+| `build` | A plan that writes files | `read`, then `repair_build` |
+| `change` | A change to a saved application | `read`, then `repair_build` |
+| `graph` | A Progressive document (`progressive_plan.v1`) | `graph.normalize_plan` |
+
+With `native_schema`, a provider that enforces a JSON schema gets file steps with their own shape,
+and `request.names_files` is true: pass the reply through `ordered_build_proposal` before `read`.
+
+`graph.derive_steps` turns a reviewed document into one write per file and one check per stage, at
+any size. `graph.admit` then applies the ordinary checks and refuses the plan when a file the
+member asked for has no owning component. A host passes its own path rule to `normalize_plan` and
+`apply_edit`.
+
+Two questions need a host's language parsers: whether text is a placeholder, and which file a step
+names. Pass them to `repair_build` as `BuildChecks`. Without them nothing is called a placeholder,
+and a write must name its file.
+
+`slimx_agent.planning` keeps the earlier names as thin calls into this module.

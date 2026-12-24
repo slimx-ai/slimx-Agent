@@ -59,6 +59,8 @@ CORE_MODULES = (
     "model",
     "native",
     "objective",
+    "planner",
+    "planner.graph",
     "planning",
     "policies",
     "reference",

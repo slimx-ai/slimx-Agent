@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "slimx-agent"
 # One maintained source: slimx_agent/__init__.py::__version__ (see [tool.setuptools.dynamic]).
 dynamic = ["version"]
-description = "SlimX-Agent: portable agent contracts, policies, typed execution engine, planning primitives, and an optional standalone service for the SlimX platform."
+description = "SlimX-Agent: portable agent contracts, policies, typed execution engine, planner, and an optional standalone service for the SlimX platform."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

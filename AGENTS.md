@@ -9,7 +9,7 @@ Rules for coding agents and contributors working in this repository.
     `objective`, `policies`, `engine`, `host_client`, `http_store`, `http_tools`,
     `http_objective`, `delegation`, and `source_text`. They import only the standard library and
     this package at module level.
-  - `planning` may add `pydantic`.
+  - `planner` and `planning` may add `pydantic`.
   - `service` may add the `service` extra.
   - `adapters.claude_code` may add the `claude` extra (`claude-agent-sdk`); `adapters.codex` may
     add the `codex` extra (`openai-codex`, including its official bundled CLI). An adapter keeps
@@ -70,8 +70,10 @@ Rules for coding agents and contributors working in this repository.
   - strict wire parsing, mandates included (unknown fields refused).
 - **Policy semantics are persisted.** Changing what a stored `approval_policy` or a mandate
   field means is a new, versioned contract with a migration plan, never a silent edit.
-- **The portable planning limit stays independent.** `planning.MAX_STEPS` changes only through
-  a shared, versioned limit contract.
+- **The planner sets no step limit.** `PlanRequest.max_proposed_steps` is the caller's explicit
+  limit on a model's own reply. Do not add a default, and never count steps that a repair, a
+  document, a template or a stored plan supplies. A breaking change to `PlanRequest` raises
+  `planner.CONTRACT`.
 - **This package executes no command.** Execution is an action whose effect class the mandate
   governs and whose isolation the host must attest. Do not reintroduce a runner here.
   `tests/test_package.py` scans the package source as a guard against reintroducing a runner by

@@ -24,7 +24,6 @@ from slimx_agent import (
     ToolRegistry,
 )
 from slimx_agent.planning import (
-    MAX_STEPS,
     PlanValidationError,
     build_planner_prompt,
     repair_plan_data,
@@ -292,7 +291,16 @@ CORE_MODULES = (
         ("http_store", set()),
         ("http_tools", set()),
         ("delegation", set()),
-        ("planning", {"pydantic"}),
+        ("planner", set()),
+        ("planner.build", set()),
+        ("planner.check", {"pydantic"}),
+        ("planner.contract", set()),
+        ("planner.files", set()),
+        ("planner.graph", set()),
+        ("planner.prompt", set()),
+        ("planner.references", set()),
+        ("planner.schema", {"pydantic"}),
+        ("planning", set()),
         ("service", {"fastapi", "pydantic"}),
         ("adapters.claude_code", {"claude_agent_sdk"}),
         ("adapters.codex", {"openai_codex"}),
@@ -458,7 +466,7 @@ def test_the_adapter_refuses_to_import_without_its_extra_naming_it(monkeypatch):
 
 
 def test_no_agent_frameworks_anywhere():
-    for module_name in ("contracts", "tools", "runtime", "planning"):
+    for module_name in ("contracts", "tools", "runtime", "planning", "planner.prompt"):
         module = __import__(f"slimx_agent.{module_name}", fromlist=[module_name])
         source = inspect.getsource(module).lower()
         for forbidden in ("langchain", "langgraph", "crewai", "autogen", "openai_agents"):
@@ -516,7 +524,7 @@ def test_planning_validate_and_repair_roundtrip():
     with pytest.raises(PlanValidationError):
         validate_plan({"steps": []})
     with pytest.raises(PlanValidationError):
-        validate_plan({"steps": [{"title": "t", "type": "model_call"}] * (MAX_STEPS + 1)})
+        validate_plan({"steps": [{"title": "t", "type": "model_call"}]})  # no instruction
 
 
 def test_planner_prompt_gates_tools_by_grant():
@@ -530,7 +538,7 @@ def test_planner_prompt_gates_tools_by_grant():
     # Evidence tools are always-on (grant-free), so they are always advertised …
     assert "evidence_query" in bare and "project_inventory" in bare and "document_read" in bare
     # … the host's project grounding is injected only when provided …
-    assert "EXACTLY as listed" not in bare
+    assert "Risk" not in bare
     hinted = build_planner_prompt("Do the thing", evidence_hint="tags: Risk (3 highlights).")
     assert "tags: Risk (3 highlights)." in hinted
     # … and evidence WRITES are gated behind the evidence_write grant.
