@@ -456,7 +456,8 @@ def graph_prompt(request: PlanRequest) -> str:
     )
 
 
-def _rerun_stage(plan: dict[str, Any], only: Sequence[str]) -> dict[str, Any]:
+def rerun_stage(plan: dict[str, Any], only: Sequence[str]) -> dict[str, Any]:
+    """The one stage of a rerun: just these components, in the document's order."""
     ordered = [c["id"] for c in plan["components"] if c["id"] in only]
     return {"id": RERUN, "kind": RERUN, "components": ordered, "status": "pending"}
 
@@ -468,7 +469,7 @@ def derive_steps(plan: dict[str, Any], mode: str, only: Sequence[str] | None = N
     """
     components = {c["id"]: c for c in plan["components"]}
     steps: list[AgentPlanStep] = []
-    derived = [_rerun_stage(plan, only)] if only else stages(plan, mode)["stages"]
+    derived = [rerun_stage(plan, only)] if only else stages(plan, mode)["stages"]
     for stage in derived:
         for cid in stage["components"]:
             against = {i["id"]: i["version"] for i in related_interfaces(plan, cid)}
