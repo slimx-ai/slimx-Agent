@@ -5,7 +5,7 @@ change is listed here with a migration note. The newest release heading must equ
 `slimx_agent.__version__` (`scripts/check_version.py` enforces it). A version is a source
 identity only until a tag or published artifact exists; see [`docs/release.md`](docs/release.md).
 
-## 0.23.0 — unreleased (not tagged or published)
+## 0.23.0
 
 - New `slimx_agent.planner`: one versioned request (`PlanRequest`, contract 1) for the plan rules,
   prompt, reply schema, checks, build repair, research extension, step references and the
@@ -1085,7 +1085,7 @@ plan vocabulary, tiers, grants and reasons are those of 0.21.0.
   prepared effect for the host to discard; `prepared: null` means the host's own records must
   tell. Tree scope admits the directory itself under `dir/**`.
 
-## 0.21.0 — unreleased (not tagged or published)
+## 0.21.0 — tagged `v0.21.0` (no published artifact)
 
 Opens the development line after 0.20.0. ControlRoom consumes 0.20.0 by exact source commit
 (`dc04d360`), so every later behavior change carries this new version instead of altering what

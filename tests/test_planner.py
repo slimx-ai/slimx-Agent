@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import json
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -494,6 +495,36 @@ def test_shared_names_are_checked():
             file_interfaces(bad)
 
 
+def choices(node: Any) -> list[Any]:
+    """Every ``enum`` and ``anyOf`` in a schema."""
+    if isinstance(node, list):
+        return [found for item in node for found in choices(item)]
+    if not isinstance(node, dict):
+        return []
+    here = [node[name] for name in ("enum", "anyOf") if name in node]
+    return here + [found for value in node.values() for found in choices(value)]
+
+
+@pytest.mark.parametrize("shape", ["build", "change"])
+@pytest.mark.parametrize("must_write", [True, False])
+def test_an_enforced_schema_never_offers_a_choice_nothing_can_match(shape, must_write):
+    facts = {"native_schema": True, "build": BuildFacts(must_write_files=must_write)}
+    prompt = planner.render(request(shape, ("write_file",), **facts))
+    only_files = prompt.schema
+    assert "before_files" not in prompt.text and "after_files" not in prompt.text
+    assert isinstance(only_files, dict) and all(choices(only_files))
+    assert only_files["properties"]["steps"]["items"]["properties"]["type"] == {
+        "enum": ["write_file"]
+    }
+    assert not {"before_files", "after_files"} & only_files["properties"].keys()
+
+    prompt = planner.render(request(shape, ("write_file", "model_call"), **facts))
+    mixed = prompt.schema
+    assert ("before_files" in prompt.text) is must_write
+    assert isinstance(mixed, dict) and ["model_call"] in choices(mixed)
+    assert ("before_files" in mixed["properties"]) is must_write
+
+
 # --- a research checkpoint -----------------------------------------------------------------
 
 
@@ -513,6 +544,34 @@ def test_an_extension_keeps_the_good_steps_within_the_callers_allowance():
     kept = planner.extend(raw, allowed_types=("model_call", "research_iterate"), max_steps=3)
     assert [step.title for step in kept] == ["A", "B", "Again"]
     assert planner.extend("noise", allowed_types=("model_call",), max_steps=3) == []
+
+
+@pytest.mark.parametrize(("allowance", "kept"), [(-1, []), (0, []), (1, ["A"]), (2, ["A", "B"])])
+def test_an_extension_never_exceeds_its_allowance_even_when_nothing_is_left(allowance, kept):
+    steps = planner.extend([call("A"), call("B")], allowed_types=TOOLS, max_steps=allowance)
+    assert [step.title for step in steps] == kept
+
+
+def test_the_documented_example_runs_for_a_good_and_a_refused_reply():
+    """``docs/planner.md`` is what a new host copies, so it runs as printed."""
+    page = Path(__file__).parents[1] / "docs" / "planner.md"
+    example = page.read_text(encoding="utf-8").split("```python\n")[1].split("```")[0]
+    page_step = {
+        "title": "Page",
+        "type": "write_file",
+        "instruction": "Write the page",
+        "params": {"path": "index.html"},
+    }
+
+    good: dict[str, Any] = {"host_model_call": lambda text, schema: {"steps": [page_step]}}
+    exec(example, good)  # noqa: S102 (this repository's own document)
+    assert [step.type for step in good["plan"].steps] == ["write_file", "package_artifact"]
+    assert good["feedback"] == ""
+
+    refused: dict[str, Any] = {"host_model_call": lambda text, schema: {"steps": []}}
+    exec(example, refused)  # noqa: S102
+    assert "plan" not in refused
+    assert refused["feedback"] and refused["feedback"] in planner.render(refused["request"]).text
 
 
 # --- the Progressive document --------------------------------------------------------------

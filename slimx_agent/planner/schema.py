@@ -259,7 +259,8 @@ def build_output_schema(
         "additionalProperties": False,
     }
     other = copy.deepcopy(_STEP_SCHEMA)
-    other["properties"]["type"] = {"enum": [t for t in advertised if t != "write_file"]}
+    other_types = [t for t in advertised if t != "write_file"]
+    other["properties"]["type"] = {"enum": other_types}
     other["required"] = ["type", "instruction"]
     properties: dict[str, Any] = {}
     if requirements is not None:
@@ -295,10 +296,12 @@ def build_output_schema(
         }
     # A build with no other step that can create files must name one: ``steps`` then holds only
     # file specifications, and optional evidence, reviews and checks keep their order around them.
-    items = write if require_files else {"anyOf": [write, other]}
+    # A host that offers nothing but ``write_file`` has no such steps, and nothing could match a
+    # choice of no types.
+    items = write if require_files or not other_types else {"anyOf": [write, other]}
     properties["steps"] = {"type": "array", "items": items, "minItems": 1, **count}
     properties["assumptions"] = {"type": "array", "items": {"type": "string"}}
-    if require_files:
+    if require_files and other_types:
         around = {"type": "array", **count, "items": other}
         properties["before_files"] = properties["after_files"] = around
     return {

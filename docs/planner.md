@@ -18,10 +18,12 @@ request = planner.PlanRequest(
 prompt = planner.render(request)  # the text and the reply schema: measure, then send
 reply = host_model_call(prompt.text, prompt.schema)  # the host's own transport
 try:
-    plan = planner.read(request, reply)
-except planner.PlanValidationError as problem:
-    retry = replace(request, context=replace(request.context, feedback=str(problem)))
-plan, problems = planner.repair_build(plan)  # builds only; problems are feedback too
+    plan, problems = planner.repair_build(planner.read(request, reply))  # repair_build: builds only
+    feedback = "; ".join(problems)
+except planner.PlanValidationError as refused:
+    feedback = str(refused)
+if feedback:  # render and send once more, if the host's own retry rule allows it
+    request = replace(request, context=replace(request.context, feedback=feedback))
 ```
 
 ## What each side owns

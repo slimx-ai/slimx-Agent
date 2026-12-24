@@ -90,6 +90,11 @@ def _file_budget_guidance(limit: int | None) -> str:
     return f"Each write_file gets one answer of at most {limit} output tokens. "
 
 
+def _offers_other_steps(request: PlanRequest) -> bool:
+    """Whether the enforced schema has ``before_files`` and ``after_files`` to talk about."""
+    return any(name != "write_file" for name in request.offered_types)
+
+
 def _change_prompt(request: PlanRequest) -> str:
     """Plan a change to a saved application's source.
 
@@ -108,7 +113,7 @@ def _change_prompt(request: PlanRequest) -> str:
     layout = (
         "Put only write_file specifications in steps; a read before them goes in before_files and "
         "package_artifact in after_files. "
-        if request.names_files and facts.must_write_files
+        if request.names_files and facts.must_write_files and _offers_other_steps(request)
         else ""
     )
     target = (
@@ -256,10 +261,15 @@ def _plan_prompt(request: PlanRequest) -> str:
         prompt += facts.stack_guidance
         if native_files:
             prompt += (
-                "Put only write_file specifications in steps. Omit before_files and after_files "
-                "unless the request actually needs a separate evidence read or check. Use matching "
-                "interfaces across files. Include a working local mode and clear setup instructions "
-                "when the external service requires credentials. "
+                "Put only write_file specifications in steps. "
+                + (
+                    "Omit before_files and after_files "
+                    "unless the request actually needs a separate evidence read or check. "
+                    if _offers_other_steps(request)
+                    else ""
+                )
+                + "Use matching interfaces across files. Include a working local mode and clear "
+                "setup instructions when the external service requires credentials. "
             )
         # Extra capabilities keep their catalog guidance when explicitly available.
         for step_type in advertised:

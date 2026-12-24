@@ -197,13 +197,16 @@ def extend(
     """The follow-up steps of a research checkpoint, each salvaged and validated on its own.
 
     One malformed proposal never voids the others. At most ``max_steps`` are kept, the caller's
-    own allowance for one round, with at most one further checkpoint and that one last."""
+    own allowance for one round, with at most one further checkpoint and that one last. An
+    allowance of zero or less keeps none."""
     steps = raw_steps if isinstance(raw_steps, list) else []
     repaired = repair_plan_data({"steps": steps}, reference_keys=reference_keys)
     candidates = repaired["steps"] if isinstance(repaired, dict) else []
     allowed = set(allowed_types)
     out: list[AgentPlanStep] = []
     for raw in candidates:
+        if len(out) >= max_steps:
+            break
         if raw.get("type") not in allowed:
             continue
         try:
@@ -217,8 +220,6 @@ def extend(
         if step.type == "research_iterate" and any(s.type == "research_iterate" for s in out):
             continue
         out.append(step)
-        if len(out) >= max_steps:
-            break
     # The next checkpoint always goes last so the follow-up work runs before the next review.
     out.sort(key=lambda step: step.type == "research_iterate")
     return out
