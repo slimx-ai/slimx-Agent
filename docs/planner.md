@@ -74,3 +74,15 @@ names. Pass them to `repair_build` as `BuildChecks`. Without them nothing is cal
 and a write must name its file.
 
 `slimx_agent.planning` keeps the earlier names as thin calls into this module.
+
+### Evidence batches
+
+A host can offer `apply_annotations` for an explicitly authorized annotation task. Its only
+input is `input_refs.step_outputs` with the positions of earlier `model_call` steps. Each such
+call has a nonempty `params.annotation_window` key assigned by the host. A step copied to a new
+plan must keep its producers. A checkpoint cannot add the write, and a continuation cannot carry
+a previous run's proposals as authority to write.
+
+The planner checks structure. The host must independently verify successful same-run producers,
+the authorized document revision, the material delivered to each call, and the exact batch
+before persisting. The existing `evidence_write` grant and approval policy still apply.

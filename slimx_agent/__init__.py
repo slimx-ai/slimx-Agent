@@ -157,4 +157,4 @@ __all__ = [
 
 # The single maintained version source: pyproject reads it at build time
 # (``[tool.setuptools.dynamic]``), and the health endpoint reports it.
-__version__ = "0.23.0"
+__version__ = "0.24.0"

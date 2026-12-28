@@ -778,3 +778,54 @@ def test_only_steps_that_read_files_take_them_and_control_files_never_count():
     ):
         with pytest.raises(PlanValidationError):
             plan(step)
+
+
+def test_annotation_application_binds_only_earlier_annotation_calls():
+    proposal = call(params={"annotation_window": "page-a"})
+    apply = {
+        "title": "Apply",
+        "type": "apply_annotations",
+        "input_refs": {"step_outputs": ["1"]},
+    }
+    assert plan(proposal, apply).steps[1].input_refs == apply["input_refs"]
+    for bad in [
+        call(),
+        call(params={"annotation_window": " "}),
+        {**proposal, "type": "compare_models"},
+        {**proposal, "type": "create_synthesis"},
+    ]:
+        with pytest.raises(RetryablePlanValidationError, match="annotation model_call"):
+            plan(bad, apply)
+    for refs in [
+        {},
+        {"step_outputs": []},
+        {"step_outputs": ["1"], "carried_step_outputs": ["foreign"]},
+        {"step_outputs": ["1"], "document_ids": ["untrusted"]},
+    ]:
+        with pytest.raises(RetryablePlanValidationError, match="apply_annotations"):
+            plan(proposal, {**apply, "input_refs": refs})
+    with pytest.raises(RetryablePlanValidationError, match="apply_annotations"):
+        plan(proposal, {**apply, "params": {"labels": ["injected"]}})
+    assert not planner.extend(
+        [{"title": "Apply", "type": "apply_annotations"}],
+        allowed_types=["apply_annotations"],
+        max_steps=1,
+    )
+
+
+def test_annotation_prompt_and_copy_do_not_grant_another_attempts_write():
+    tools = ("model_call", "apply_annotations")
+    assert "annotation_window" in planner.render(request(tools=tools)).text
+    assert "annotation_window" not in planner.render(request()).text
+    producer = uuid.uuid4()
+    from types import SimpleNamespace
+
+    apply = SimpleNamespace(
+        type="apply_annotations", input_refs_json={"step_outputs": [str(producer)]}
+    )
+    assert copied_input_refs(apply, {producer: 1}, carry=True) == {"step_outputs": ["1"]}
+    with pytest.raises(ValueError, match="apply_annotations"):
+        copied_input_refs(apply, {}, carry=True)
+    apply.input_refs_json["carried_step_outputs"] = [str(uuid.uuid4())]
+    with pytest.raises(ValueError, match="apply_annotations"):
+        copied_input_refs(apply, {producer: 1}, carry=False)

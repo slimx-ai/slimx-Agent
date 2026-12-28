@@ -23,7 +23,14 @@ CARRIED_STEP_OUTPUTS_REF = "carried_step_outputs"
 STEP_OUTPUT_PRODUCER_TYPES = ("model_call", "compare_models", "create_synthesis")
 # The steps whose request carries the outputs they name (a write_file only in a build run, the one
 # mode that executes it). Synthesis and report steps already read every earlier output.
-STEP_OUTPUT_CONSUMER_TYPES = ("model_call", "compare_models", "write_file")
+STEP_OUTPUT_CONSUMER_TYPES = ("model_call", "compare_models", "write_file", "apply_annotations")
+
+
+def _annotation_call(step: AgentPlanStep) -> bool:
+    # Validate the proposal shape only. The host must prove the key belongs to a frozen
+    # source window and the earlier call actually saw that window before admitting a write.
+    key = (step.params or {}).get("annotation_window")
+    return step.type == "model_call" and isinstance(key, str) and bool(key.strip())
 
 
 def step_output_problems(steps: Sequence[AgentPlanStep]) -> list[str]:
@@ -33,6 +40,14 @@ def step_output_problems(steps: Sequence[AgentPlanStep]) -> list[str]:
     consumers = ", ".join(STEP_OUTPUT_CONSUMER_TYPES)
     for index, step in enumerate(steps, start=1):
         values = (step.input_refs or {}).get(STEP_OUTPUTS_REF) or []
+        if step.type == "apply_annotations" and (
+            not values or set(step.input_refs or {}) != {STEP_OUTPUTS_REF} or step.params
+        ):
+            problems.append(
+                f"Step {index} apply_annotations requires only input_refs.step_outputs "
+                "naming this run's earlier annotation calls, without write parameters."
+            )
+            continue
         if values and step.type not in STEP_OUTPUT_CONSUMER_TYPES:
             problems.append(
                 f"Step {index} {step.title!r} ({step.type}) does not receive earlier outputs; "
@@ -48,6 +63,11 @@ def step_output_problems(steps: Sequence[AgentPlanStep]) -> list[str]:
                 problems.append(
                     f"Step {index} {step.title!r}: input_refs.{STEP_OUTPUTS_REF} entry "
                     f"{value[:60]!r} is not the number of an earlier step ({earlier})."
+                )
+            elif step.type == "apply_annotations" and not _annotation_call(steps[number - 1]):
+                problems.append(
+                    f"Step {index} apply_annotations requires an earlier annotation model_call "
+                    f"with a host-selected annotation_window. Check step {number}."
                 )
             elif steps[number - 1].type not in STEP_OUTPUT_PRODUCER_TYPES:
                 problems.append(
@@ -127,8 +147,14 @@ def copied_input_refs(
             producer = None
         if producer in positions:
             kept.append(str(positions[producer]))
+        elif getattr(row, "type", None) == "apply_annotations":
+            raise ValueError("apply_annotations requires the original producers in this plan")
         elif carry:
             carried.append(str(value))
+    if getattr(row, "type", None) == "apply_annotations" and (
+        refs.get(CARRIED_STEP_OUTPUTS_REF) or not kept
+    ):
+        raise ValueError("apply_annotations cannot carry outputs from another run")
     copied = {
         key: value
         for key, value in refs.items()

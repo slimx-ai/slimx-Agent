@@ -213,7 +213,7 @@ def extend(
             step = AgentPlanStep.model_validate(raw)
         except ValidationError:
             continue
-        if (step.input_refs or {}).get(STEP_OUTPUTS_REF):
+        if step.type == "apply_annotations" or (step.input_refs or {}).get(STEP_OUTPUTS_REF):
             # The checkpoint numbers no steps, so such a reference has nothing to bind to; the
             # step would run without the output it asked for. It is dropped like a malformed one.
             continue

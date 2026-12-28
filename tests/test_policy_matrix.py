@@ -35,6 +35,7 @@ EXPECTED: dict[str, tuple[str, str | None]] = {
     "conversation_search": (A, None),
     "create_note": (R, "evidence_write"),
     "add_tag": (R, "evidence_write"),
+    "apply_annotations": (R, "evidence_write"),
     "create_work_item": (R, "evidence_write"),
     "link_work_item": (R, "evidence_write"),
     "work_items_read": (A, None),
@@ -111,7 +112,7 @@ def _run(grants: object) -> SimpleNamespace:
 
 
 def test_the_reviewed_table_covers_exactly_the_contract_vocabulary():
-    assert len(ALLOWED_STEP_TYPES) == len(set(ALLOWED_STEP_TYPES)) == 41
+    assert len(ALLOWED_STEP_TYPES) == len(set(ALLOWED_STEP_TYPES)) == 42
     assert set(EXPECTED) == set(ALLOWED_STEP_TYPES)
     assert APPROVAL_POLICIES == ("manual", "review_checkpoints", "auto_complete", "every_action")
     assert set(STOP_TABLE) == set(APPROVAL_POLICIES)
@@ -124,6 +125,7 @@ REVIEWED_REASON_WORDS: dict[str, tuple[str, ...]] = {
     "join_runs": ("sub-agents", "model calls"),
     "create_note": ("note", "this project", "reversible"),
     "add_tag": ("label", "this project", "reversible"),
+    "apply_annotations": ("highlights", "labels", "this project", "reversible"),
     "create_work_item": ("task", "this project", "reversible"),
     "link_work_item": ("task", "this project", "reversible"),
     "promote_to_knowledge": ("Knowledge Base", "reversible"),

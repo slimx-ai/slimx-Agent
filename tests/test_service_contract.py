@@ -643,3 +643,14 @@ def test_the_bridge_logs_an_unexpected_drive_failure_and_ends(caplog):
 def test_keepalive_interval_parsing_is_fail_safe(monkeypatch, value, expected):
     monkeypatch.setenv("SLIMX_AGENT_KEEPALIVE_SECONDS", value)
     assert service._keepalive_seconds() == expected
+
+
+def test_annotation_batch_cannot_dispatch_without_a_grant_or_before_review(monkeypatch):
+    for grants in [[], ["evidence_write"]]:
+        host = _one_step_host(
+            "apply_annotations", allowed_tools_json=grants, approval_policy="review_checkpoints"
+        )
+        response = _service(host, monkeypatch).post("/agent/runs/r1/execute", json=execution_body())
+        assert response.status_code == 200
+        assert host.invoked_profiles == []
+        assert host.steps["s1"]["status"] == ("awaiting_approval" if grants else "skipped")

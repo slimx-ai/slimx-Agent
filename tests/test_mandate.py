@@ -67,6 +67,7 @@ LEVEL_DIFFERS_FROM_PLAN_TIER: dict[str, tuple[str, EffectLevel]] = {
     "save_evidence": (actions.AUTO_SAFE, L3),
     "create_note": (actions.REVIEW_RECOMMENDED, L3),
     "add_tag": (actions.REVIEW_RECOMMENDED, L3),
+    "apply_annotations": (actions.REVIEW_RECOMMENDED, L3),
     "create_work_item": (actions.REVIEW_RECOMMENDED, L3),
     "link_work_item": (actions.REVIEW_RECOMMENDED, L3),
     "promote_to_knowledge": (actions.REVIEW_RECOMMENDED, L3),
@@ -88,8 +89,8 @@ def _tier_implies(tier: str, descriptor: ActionDescriptor) -> bool:
     return descriptor.level >= L3 or descriptor.per_use_consent
 
 
-def test_the_plan_vocabulary_is_0_21_0_and_run_command_is_objective_only():
-    assert len(contracts.ALLOWED_STEP_TYPES) == 41
+def test_the_plan_vocabulary_is_0_24_0_and_run_command_is_objective_only():
+    assert len(contracts.ALLOWED_STEP_TYPES) == 42
     assert contracts.ACTION_TYPES == (*contracts.ALLOWED_STEP_TYPES, "run_command")
     assert contracts.OBJECTIVE_ONLY_ACTION_TYPES == ("run_command",)
     assert _get("run_command").plan_tier is None
@@ -116,6 +117,7 @@ def test_shared_writes_and_device_changes_always_ask_in_objective_mode():
         "save_evidence",
         "create_note",
         "add_tag",
+        "apply_annotations",
         "create_work_item",
         "link_work_item",
         "promote_to_knowledge",

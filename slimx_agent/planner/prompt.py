@@ -299,6 +299,12 @@ def _plan_prompt(request: PlanRequest) -> str:
         for step_type in advertised:
             line = guidance[step_type]
             prompt += f"- {step_type}: {line}\n" if line else f"- {step_type}\n"
+    if "apply_annotations" in advertised:
+        prompt += (
+            "For apply_annotations, use only input_refs.step_outputs pointing to earlier "
+            "model_call steps with host-provided params.annotation_window. Never invent "
+            "window keys or supply write parameters.\n"
+        )
     if request.unavailable:
         # Operator remedies stay in the snapshot. The planner cannot perform them.
         prompt += (

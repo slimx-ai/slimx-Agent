@@ -5,6 +5,15 @@ change is listed here with a migration note. The newest release heading must equ
 `slimx_agent.__version__` (`scripts/check_version.py` enforces it). A version is a source
 identity only until a tag or published artifact exists; see [`docs/release.md`](docs/release.md).
 
+## 0.24.0
+
+- Adds one plan action, `apply_annotations`, to the `evidence_write` grant. It is a persistent
+  L3 write with the same plan review tier as `create_note`. Existing actions keep their policies.
+- Migration for hosts that opt into batch annotations: register a handler and bind each proposed
+  window to an authorized source revision. Accept only earlier annotation calls from this run.
+  Resolve and recheck the concrete write set at admission and dispatch. A plan marker by itself
+  grants no authority. Hosts without that handler must not offer this action.
+
 ## 0.23.0
 
 - New `slimx_agent.planner`: one versioned request (`PlanRequest`, contract 1) for the plan rules,

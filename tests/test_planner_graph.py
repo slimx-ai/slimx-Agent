@@ -355,3 +355,14 @@ def test_items_are_added_and_removed():
     removed = apply_edit(added, {"op": "remove", "target": "interfaces", "id": "styles.big"})
     assert isinstance(removed, dict)
     assert removed["interfaces"] == _plan()["interfaces"] and removed["revision"] == 3
+
+
+def test_a_file_in_a_build_graph_cannot_supply_an_annotation_batch():
+    from slimx_agent.planner import AgentPlanStep, graph
+    from slimx_agent.planner.references import step_output_problems
+
+    producer = graph.derive_steps(_plan(), "progressive").steps[0]
+    apply = AgentPlanStep(
+        type="apply_annotations", title="Apply", input_refs={"step_outputs": ["1"]}
+    )
+    assert "annotation model_call" in step_output_problems([producer, apply])[0]
