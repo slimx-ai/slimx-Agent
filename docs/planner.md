@@ -38,6 +38,11 @@ if feedback:  # render and send once more, if the host's own retry rule allows i
 A plan authorizes nothing. Preserved `params` and references are proposals, and the host's
 permission, approval and execution gates apply to them unchanged.
 
+When a run requires iterative research, call `planner.with_research_checkpoint(plan)` and
+validate the returned plan against the offered tools and current readiness. This preserves
+a proposed checkpoint and adds one only when missing. Progressive graph requests carry
+clarifications and corrections in `PlanContext.feedback`. The host decides whether to retry.
+
 ## Rules a host can rely on
 
 - **One request, one prompt.** `render` serves sizing, every attempt and the send. It never cuts

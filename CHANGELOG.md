@@ -7,6 +7,12 @@ identity only until a tag or published artifact exists; see [`docs/release.md`](
 
 ## 0.24.0
 
+- Planning prompts now describe the offered grants, valid step and file references, and which
+  earlier results can reach automatic synthesis. Progressive prompts include supplied feedback.
+  Hosts that record prompt snapshots should review these wording changes.
+- Hosts that require iterative research can call `planner.with_research_checkpoint` before
+  validating a proposal against the offered tools. Existing checkpoints are preserved.
+
 - Adds one plan action, `apply_annotations`, to the `evidence_write` grant. It is a persistent
   L3 write with the same plan review tier as `create_note`. Existing actions keep their policies.
 - Migration for hosts that opt into batch annotations: register a handler and bind each proposed

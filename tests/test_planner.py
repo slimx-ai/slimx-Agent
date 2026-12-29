@@ -581,6 +581,24 @@ def test_an_enforced_schema_never_offers_a_choice_nothing_can_match(shape, must_
 # --- a research checkpoint -----------------------------------------------------------------
 
 
+def test_research_checkpoint_preserves_proposals_and_remains_subject_to_validation():
+    original = AgentPlan.model_validate({"assumptions": ["Local"], "steps": [call("Read")]})
+    repaired = planner.with_research_checkpoint(original)
+    assert len(original.steps) == 1
+    assert repaired.assumptions == original.assumptions
+    assert repaired.steps[:-1] == original.steps
+    checkpoint = repaired.steps[-1]
+    assert checkpoint.type == "research_iterate"
+    assert "research ledger" in checkpoint.instruction
+    assert not checkpoint.requires_approval
+    with pytest.raises(planner.PlanValidationError, match="research_iterate"):
+        planner.validate_plan(repaired.model_dump(), offered=["model_call"])
+    checkpoint.instruction = "Keep this review."
+    assert planner.with_research_checkpoint(repaired) == repaired
+    repaired.steps[0].title = "Changed"
+    assert original.steps[0].title == "Read"
+
+
 def test_an_extension_keeps_the_good_steps_within_the_callers_allowance():
     review = {"title": "Again", "type": "research_iterate", "instruction": "review"}
     raw = [

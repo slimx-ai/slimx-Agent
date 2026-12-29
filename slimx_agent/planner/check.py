@@ -187,6 +187,30 @@ def read(request: PlanRequest, data: object) -> AgentPlan:
     )
 
 
+def with_research_checkpoint(plan: AgentPlan) -> AgentPlan:
+    """Return a copy with a checkpoint if the proposal omitted one.
+
+    The host decides whether the run needs a checkpoint and validates the resulting
+    proposal against the tools offered for that run.
+    """
+    result = plan.model_copy(deep=True)
+    if not any(step.type == "research_iterate" for step in result.steps):
+        result.steps.append(
+            AgentPlanStep(
+                title="Progress checkpoint",
+                type="research_iterate",
+                instruction=(
+                    "Review everything gathered so far against the goal, record findings and "
+                    "open questions on the research ledger, and extend the plan with follow-up "
+                    "steps if material gaps remain."
+                ),
+                expected_output="Updated research ledger; follow-up steps when gaps remain",
+                requires_approval=False,
+            )
+        )
+    return result
+
+
 def extend(
     raw_steps: object,
     *,
