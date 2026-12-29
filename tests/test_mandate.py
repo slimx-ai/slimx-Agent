@@ -26,6 +26,7 @@ from slimx_agent.mandate import (
     Mandate,
     MandateInvalid,
     ResourceScope,
+    describe_mandate,
     evaluate,
     level_gate,
     reason_text,
@@ -67,6 +68,7 @@ LEVEL_DIFFERS_FROM_PLAN_TIER: dict[str, tuple[str, EffectLevel]] = {
     "save_evidence": (actions.AUTO_SAFE, L3),
     "create_note": (actions.REVIEW_RECOMMENDED, L3),
     "add_tag": (actions.REVIEW_RECOMMENDED, L3),
+    "apply_annotations": (actions.REVIEW_RECOMMENDED, L3),
     "create_work_item": (actions.REVIEW_RECOMMENDED, L3),
     "link_work_item": (actions.REVIEW_RECOMMENDED, L3),
     "promote_to_knowledge": (actions.REVIEW_RECOMMENDED, L3),
@@ -88,8 +90,8 @@ def _tier_implies(tier: str, descriptor: ActionDescriptor) -> bool:
     return descriptor.level >= L3 or descriptor.per_use_consent
 
 
-def test_the_plan_vocabulary_is_0_21_0_and_run_command_is_objective_only():
-    assert len(contracts.ALLOWED_STEP_TYPES) == 41
+def test_the_plan_vocabulary_is_0_24_0_and_run_command_is_objective_only():
+    assert len(contracts.ALLOWED_STEP_TYPES) == 42
     assert contracts.ACTION_TYPES == (*contracts.ALLOWED_STEP_TYPES, "run_command")
     assert contracts.OBJECTIVE_ONLY_ACTION_TYPES == ("run_command",)
     assert _get("run_command").plan_tier is None
@@ -116,6 +118,7 @@ def test_shared_writes_and_device_changes_always_ask_in_objective_mode():
         "save_evidence",
         "create_note",
         "add_tag",
+        "apply_annotations",
         "create_work_item",
         "link_work_item",
         "promote_to_knowledge",
@@ -1118,6 +1121,31 @@ def test_every_builtin_keeps_the_properties_under_every_policy(name):
 
 
 # --------------------------------------------------------------------------- the mandate
+
+
+def test_summary_distinguishes_stored_grants_from_an_empty_or_grant_free_offer():
+    mandate = _mandate(grants=frozenset({"code_read", "code_write"}))
+    assert "Grants: code_read, code_write." in describe_mandate(mandate)
+    assert "Grants: none." in describe_mandate(mandate, [])
+    sandbox = describe_mandate(mandate, [_get("write_file")])
+    assert "- write_file (" in sandbox and "Grants: none." in sandbox
+
+
+def test_summary_lists_only_grants_used_by_offered_actions_and_held_by_both_sides():
+    mandate = _mandate(grants=frozenset({"code_read", "code_write"}))
+    before = mandate.digest()
+    offered = [_get("write_file"), _get("run_command")]
+    assert "Grants: code_write." in describe_mandate(mandate, offered, run_grants=mandate.grants)
+    offered.extend([_get("code_read"), _get("web_search")])
+    grants = ["code_read", "web_search"]
+    summary = describe_mandate(mandate, iter(offered), run_grants=iter(grants))
+    assert "Grants: code_read." in summary
+    assert "refused: it needs the code_write grant" in summary
+    assert "refused: it needs the web_search grant" in summary
+    assert describe_mandate(mandate, offered, run_grants=iter(mandate.grants)) == describe_mandate(
+        mandate, offered
+    )
+    assert mandate.digest() == before
 
 
 def test_the_digest_covers_authority_and_not_budgets():

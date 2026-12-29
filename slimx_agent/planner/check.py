@@ -90,7 +90,7 @@ def repair_plan_data(data: object, *, reference_keys: Iterable[str] | None = Non
             # here and the plan says so, instead of the step silently running without it.
             unknown = [key for key in refs if known is not None and key not in known]
             if raw.get("type") in ("create_synthesis", "compose_report"):
-                # These read every earlier output already; naming some of them changes nothing.
+                # The host assembles their context independently of these references.
                 refs = {key: value for key, value in refs.items() if key != STEP_OUTPUTS_REF}
                 raw = repaired[index] = {**raw, "input_refs": refs or None}
             if unknown:
@@ -187,6 +187,30 @@ def read(request: PlanRequest, data: object) -> AgentPlan:
     )
 
 
+def with_research_checkpoint(plan: AgentPlan) -> AgentPlan:
+    """Return a copy with a checkpoint if the proposal omitted one.
+
+    The host decides whether the run needs a checkpoint and validates the resulting
+    proposal against the tools offered for that run.
+    """
+    result = plan.model_copy(deep=True)
+    if not any(step.type == "research_iterate" for step in result.steps):
+        result.steps.append(
+            AgentPlanStep(
+                title="Progress checkpoint",
+                type="research_iterate",
+                instruction=(
+                    "Review everything gathered so far against the goal, record findings and "
+                    "open questions on the research ledger, and extend the plan with follow-up "
+                    "steps if material gaps remain."
+                ),
+                expected_output="Updated research ledger; follow-up steps when gaps remain",
+                requires_approval=False,
+            )
+        )
+    return result
+
+
 def extend(
     raw_steps: object,
     *,
@@ -213,7 +237,7 @@ def extend(
             step = AgentPlanStep.model_validate(raw)
         except ValidationError:
             continue
-        if (step.input_refs or {}).get(STEP_OUTPUTS_REF):
+        if step.type == "apply_annotations" or (step.input_refs or {}).get(STEP_OUTPUTS_REF):
             # The checkpoint numbers no steps, so such a reference has nothing to bind to; the
             # step would run without the output it asked for. It is dropped like a malformed one.
             continue

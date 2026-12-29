@@ -10,11 +10,11 @@ older import paths (ControlRoom does), but it owns no second copy of the vocabul
 extended from it). Each states two things separately:
 
 - its **effect level** — what it really does, which governs objective mode;
-- for the 0.21.0 plan vocabulary, its **legacy plan tier** and plan-gate reason, which govern
+- for the plan vocabulary, its **legacy plan tier** and plan-gate reason, which govern
   plan mode exactly as before.
 
 The step-type tuples below are views derived from the catalog. :data:`ALLOWED_STEP_TYPES` is the
-plan vocabulary, identical to 0.21.0: an objective-only action such as ``run_command`` is not
+plan vocabulary. An objective-only action such as ``run_command`` is not
 part of it, so a model plan cannot contain one and a plan step of that type fails as an
 unsupported type.
 
@@ -206,6 +206,21 @@ _BUILTIN: tuple[ActionDescriptor, ...] = (
         "evidence_write",
         "Adds a label to an existing highlight or comment in this project — additive and "
         "reversible; review what it changes.",
+    ),
+    # The host binds the exact annotation set to the authorized source at admission.
+    # An indirect write cannot accept arbitrary labels, source ids or text as arguments.
+    ActionDescriptor(
+        name="apply_annotations",
+        label="Apply annotations",
+        family="evidence_write",
+        capability=PERSISTENT,
+        level=_L3,
+        idempotency=_MANUAL,
+        plan_tier=_R,
+        grant="evidence_write",
+        reason="Saves reversible highlights and labels in this project. Review the proposed batch.",
+        arguments_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        host_claims=True,
     ),
     _d(
         "create_work_item",
@@ -504,8 +519,7 @@ _BUILTIN: tuple[ActionDescriptor, ...] = (
 BUILTIN_ACTIONS: ActionCatalog = ActionCatalog(GRANTABLE_TOOLS, _BUILTIN)
 
 # --------------------------------------------------------------------------- step-type views
-# The plan vocabulary, derived from the catalog (order = registration order) and identical to
-# 0.21.0. Objective-only actions are listed separately.
+# The plan vocabulary follows registration order. Objective-only actions are listed separately.
 ASSISTED_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("assisted")
 EVIDENCE_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("evidence")
 EVIDENCE_WRITE_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("evidence_write")
@@ -522,7 +536,7 @@ NETOPS_WRITE_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("netops_write"
 PLUGIN_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("plugin")
 RESEARCH_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("research")
 DATA_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.family("data")
-# The plan vocabulary (0.21.0, unchanged): the planner and plan mode accept only these.
+# The planner and plan mode accept only these.
 ALLOWED_STEP_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.plan_names
 # Every built-in action name, and those objective mode alone may dispatch.
 ACTION_TYPES: tuple[str, ...] = BUILTIN_ACTIONS.names

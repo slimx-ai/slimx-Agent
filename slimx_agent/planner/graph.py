@@ -434,6 +434,7 @@ def graph_prompt(request: PlanRequest) -> str:
         attached_documents_section(context.attached_documents) if context.attached_documents else ""
     )
     task = f"{context.brief}\n" if context.brief else ""
+    feedback = f"Planner feedback: {context.feedback}\n" if context.feedback else ""
     return (
         "Plan this software goal as a small graph BEFORE any code is written. Return only JSON "
         "with schema progressive_plan.v1: components (id, name, responsibility, the repo-relative "
@@ -452,6 +453,7 @@ def graph_prompt(request: PlanRequest) -> str:
         f"{thread}"
         f"{documents}"
         f"{task}"
+        f"{feedback}"
         f"Goal: {request.goal}"
     )
 

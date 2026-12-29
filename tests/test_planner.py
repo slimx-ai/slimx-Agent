@@ -124,8 +124,61 @@ def test_the_prompt_names_exactly_the_offered_types():
     text = planner.render(request(tools=("model_call", "web_search"))).text
     assert "- model_call: about model_call." in text
     assert "- web_search: about web_search." in text
+    assert "input_refs.step_outputs may name only earlier text producers (model_call)" in text
+    assert "sees an earlier step's output only" not in text
+    assert "pass generated text to a later step (model_call)" in text
+    assert '1-based positions, e.g. {"step_outputs": ["1"]}' in text
+    assert "compare_models" not in text
+    assert "Use web evidence when the host supplies it in context" in text
+    assert "Never reference web_search in step_outputs" in text
     assert "document_read" not in text
     assert text.endswith("Goal: Make a tide clock")
+
+
+@pytest.mark.parametrize("tools", [("web_search",), ("web_search", "create_synthesis")])
+def test_no_reference_example_without_both_a_producer_and_a_consumer(tools):
+    text = planner.render(request(tools=tools)).text
+    assert "Omit input_refs.step_outputs" in text
+    assert '{"step_outputs": ["1"]}' not in text
+    assert "model_call" not in text and "compare_models" not in text
+
+
+def test_only_earlier_text_producers_supply_step_outputs():
+    tools = ("model_call", "compare_models", "create_synthesis", "web_search")
+    asked = request(tools=tools)
+    text = planner.render(asked).text
+    assert "earlier text producers (model_call, compare_models, create_synthesis)" in text
+    assert "For create_synthesis, omit input_refs.step_outputs." in text
+    assert "Earlier outputs may be compacted or omitted to fit." in text
+    assert "already see every earlier output" not in text
+    reader = call(input_refs={"step_outputs": ["1"]})
+    for kind in tools[:-1]:
+        plan = planner.read(asked, {"steps": [{**call(), "type": kind}, reader]})
+        assert plan.steps[1].input_refs == reader["input_refs"]
+    with pytest.raises(RetryablePlanValidationError, match="has no output text"):
+        planner.read(asked, {"steps": [{**call(), "type": "web_search"}, reader]})
+
+
+@pytest.mark.parametrize("shape", ["build", "change"])
+def test_sandbox_dependencies_use_paths_instead_of_filename_references(shape):
+    asked = request(shape, native_schema=True, build=BuildFacts(must_write_files=True))
+    text = planner.render(asked).text
+    assert "exact path in params.required_input_paths" in text
+    assert "Never put filename lists in input_refs" in text
+    assert "Omit input_refs on write_file steps" in text
+    tools = ("create_synthesis", "write_file")
+    native = planner.render(request(shape, tools, native_schema=True)).text
+    assert '{"step_outputs": ["1"]}' not in native
+    assert "model_call" not in native
+    flexible = planner.render(request(shape, tools)).text
+    assert "pass generated text to a later step (write_file)" in flexible
+    page = write("src/index.html")
+    paths = ["src/index.html"]
+    with pytest.raises(PlanValidationError, match="input_refs"):
+        planner.read(asked, {"steps": [page, {**write("app.js"), "input_refs": paths}]})
+    good = planner.read(asked, {"steps": [page, write("app.js", required_input_paths=paths)]})
+    assert required_input_paths(good.steps[1]) == paths
+    assert good.steps[1].input_refs is None
 
 
 def test_every_context_part_reaches_the_prompt_and_an_absent_one_adds_nothing():
@@ -297,7 +350,7 @@ def test_step_references_follow_their_producer():
     }
     read = planner.read(request(), raw)
     assert read.steps[1].input_refs == {"step_outputs": ["1"]}  # renumbered after the drop
-    assert read.steps[2].input_refs is None  # a synthesis reads every earlier output already
+    assert read.steps[2].input_refs is None  # synthesis context is assembled automatically
     for refs in (["1"], ["2"], ["x"], ["0"]):
         with pytest.raises(RetryablePlanValidationError):
             planner.read(request(), {"steps": [call(input_refs={"step_outputs": refs})]})
@@ -528,6 +581,24 @@ def test_an_enforced_schema_never_offers_a_choice_nothing_can_match(shape, must_
 # --- a research checkpoint -----------------------------------------------------------------
 
 
+def test_research_checkpoint_preserves_proposals_and_remains_subject_to_validation():
+    original = AgentPlan.model_validate({"assumptions": ["Local"], "steps": [call("Read")]})
+    repaired = planner.with_research_checkpoint(original)
+    assert len(original.steps) == 1
+    assert repaired.assumptions == original.assumptions
+    assert repaired.steps[:-1] == original.steps
+    checkpoint = repaired.steps[-1]
+    assert checkpoint.type == "research_iterate"
+    assert "research ledger" in checkpoint.instruction
+    assert not checkpoint.requires_approval
+    with pytest.raises(planner.PlanValidationError, match="research_iterate"):
+        planner.validate_plan(repaired.model_dump(), offered=["model_call"])
+    checkpoint.instruction = "Keep this review."
+    assert planner.with_research_checkpoint(repaired) == repaired
+    repaired.steps[0].title = "Changed"
+    assert original.steps[0].title == "Read"
+
+
 def test_an_extension_keeps_the_good_steps_within_the_callers_allowance():
     review = {"title": "Again", "type": "research_iterate", "instruction": "review"}
     raw = [
@@ -750,6 +821,15 @@ def test_the_checkpoint_prompt_changes_on_the_last_round():
         assert "LAST allowed iteration" in last and closer in last
 
 
+def test_reference_retry_explains_the_limits_of_automatic_context():
+    search = {**call(), "type": "web_search", "input_refs": {"step_outputs": ["1"]}}
+    with pytest.raises(RetryablePlanValidationError) as error:
+        planner.read(request(tools=("model_call", "web_search")), {"steps": [call(), search]})
+    assert "does not receive earlier outputs" in str(error.value)
+    assert "may be compacted or omitted" in str(error.value)
+    assert "already see every earlier output" not in str(error.value)
+
+
 def test_reference_problems_name_the_step_and_the_reason():
     page = write("a.html")
     cases = [
@@ -778,3 +858,54 @@ def test_only_steps_that_read_files_take_them_and_control_files_never_count():
     ):
         with pytest.raises(PlanValidationError):
             plan(step)
+
+
+def test_annotation_application_binds_only_earlier_annotation_calls():
+    proposal = call(params={"annotation_window": "page-a"})
+    apply = {
+        "title": "Apply",
+        "type": "apply_annotations",
+        "input_refs": {"step_outputs": ["1"]},
+    }
+    assert plan(proposal, apply).steps[1].input_refs == apply["input_refs"]
+    for bad in [
+        call(),
+        call(params={"annotation_window": " "}),
+        {**proposal, "type": "compare_models"},
+        {**proposal, "type": "create_synthesis"},
+    ]:
+        with pytest.raises(RetryablePlanValidationError, match="annotation model_call"):
+            plan(bad, apply)
+    for refs in [
+        {},
+        {"step_outputs": []},
+        {"step_outputs": ["1"], "carried_step_outputs": ["foreign"]},
+        {"step_outputs": ["1"], "document_ids": ["untrusted"]},
+    ]:
+        with pytest.raises(RetryablePlanValidationError, match="apply_annotations"):
+            plan(proposal, {**apply, "input_refs": refs})
+    with pytest.raises(RetryablePlanValidationError, match="apply_annotations"):
+        plan(proposal, {**apply, "params": {"labels": ["injected"]}})
+    assert not planner.extend(
+        [{"title": "Apply", "type": "apply_annotations"}],
+        allowed_types=["apply_annotations"],
+        max_steps=1,
+    )
+
+
+def test_annotation_prompt_and_copy_do_not_grant_another_attempts_write():
+    tools = ("model_call", "apply_annotations")
+    assert "annotation_window" in planner.render(request(tools=tools)).text
+    assert "annotation_window" not in planner.render(request()).text
+    producer = uuid.uuid4()
+    from types import SimpleNamespace
+
+    apply = SimpleNamespace(
+        type="apply_annotations", input_refs_json={"step_outputs": [str(producer)]}
+    )
+    assert copied_input_refs(apply, {producer: 1}, carry=True) == {"step_outputs": ["1"]}
+    with pytest.raises(ValueError, match="apply_annotations"):
+        copied_input_refs(apply, {}, carry=True)
+    apply.input_refs_json["carried_step_outputs"] = [str(uuid.uuid4())]
+    with pytest.raises(ValueError, match="apply_annotations"):
+        copied_input_refs(apply, {producer: 1}, carry=False)

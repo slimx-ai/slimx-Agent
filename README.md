@@ -485,7 +485,7 @@ same with any `ModelPort`, and returns a `RunOutcome`.
 - **Descriptors, two separate answers.** Every action objective mode may dispatch is a complete
   `ActionDescriptor` in `contracts.BUILTIN_ACTIONS` or a host catalog extended from it: its real
   effect level (fixed, or derived from its arguments and never above the declared level), grant,
-  idempotency class, resource claims, required claim kinds and argument schema. The 0.21.0 plan
+  idempotency class, resource claims, required claim kinds and argument schema. The plan
   vocabulary additionally carries its legacy plan tier and plan-gate reason, which plan mode
   reads instead of the effect level. An incomplete descriptor, or a schema keyword the subset does
   not enforce, cannot be registered; an objective run dispatches only actions with a descriptor

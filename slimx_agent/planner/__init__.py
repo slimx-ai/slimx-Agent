@@ -14,7 +14,13 @@ on what a model may write in one reply; steps added, derived, copied or stored a
 """
 
 from slimx_agent.planner.build import repair_build
-from slimx_agent.planner.check import extend, read, repair_plan_data, validate_plan
+from slimx_agent.planner.check import (
+    extend,
+    read,
+    repair_plan_data,
+    validate_plan,
+    with_research_checkpoint,
+)
 from slimx_agent.planner.contract import (
     CONTRACT,
     BuildChecks,
@@ -74,4 +80,5 @@ __all__ = [
     "repair_plan_data",
     "reply_schema",
     "validate_plan",
+    "with_research_checkpoint",
 ]

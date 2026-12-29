@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from slimx_agent.planner import PlanRequest, render
+from slimx_agent.planner import PlanContext, PlanRequest, render
 from slimx_agent.planner.graph import (
     PlanRefusal,
     apply_edit,
@@ -265,6 +265,20 @@ def test_a_path_with_a_plain_inner_space_is_accepted():
     assert isinstance(plan, dict) and plan["components"][0]["files"] == ["my controls.js"]
 
 
+def test_graph_prompt_includes_the_current_feedback_without_changing_the_goal():
+    correction = "Keep the chart in chart.js and name its data source."
+    request = PlanRequest(
+        goal="Make a chart.",
+        shape="graph",
+        max_proposed_steps=None,
+        context=PlanContext(brief="Include a table.", feedback=correction),
+    )
+    prompt = render(request)
+    assert prompt.text.count(correction) == 1
+    assert "Include a table." in prompt.text
+    assert prompt.text.endswith("Goal: Make a chart.")
+
+
 def test_the_development_planning_prompt_asks_contracts_for_exact_shared_names():
     prompt = render(PlanRequest(goal="GOAL-TEXT", shape="graph", max_proposed_steps=None)).text
     # The existing lines stay intact; the goal stays last.
@@ -355,3 +369,14 @@ def test_items_are_added_and_removed():
     removed = apply_edit(added, {"op": "remove", "target": "interfaces", "id": "styles.big"})
     assert isinstance(removed, dict)
     assert removed["interfaces"] == _plan()["interfaces"] and removed["revision"] == 3
+
+
+def test_a_file_in_a_build_graph_cannot_supply_an_annotation_batch():
+    from slimx_agent.planner import AgentPlanStep, graph
+    from slimx_agent.planner.references import step_output_problems
+
+    producer = graph.derive_steps(_plan(), "progressive").steps[0]
+    apply = AgentPlanStep(
+        type="apply_annotations", title="Apply", input_refs={"step_outputs": ["1"]}
+    )
+    assert "annotation model_call" in step_output_problems([producer, apply])[0]

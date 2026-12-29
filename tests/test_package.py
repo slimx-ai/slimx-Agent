@@ -187,7 +187,7 @@ def test_evidence_write_step_types_are_grant_gated_review_recommended():
     from slimx_agent import policies
     from slimx_agent.contracts import EVIDENCE_WRITE_STEP_TYPES
 
-    assert EVIDENCE_WRITE_STEP_TYPES == ("create_note", "add_tag")
+    assert EVIDENCE_WRITE_STEP_TYPES == ("create_note", "add_tag", "apply_annotations")
     for step_type in EVIDENCE_WRITE_STEP_TYPES:
         assert step_type in ALLOWED_STEP_TYPES
         step = type("Step", (), {"type": step_type, "requires_approval": False})()
