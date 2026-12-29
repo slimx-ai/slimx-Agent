@@ -124,8 +124,58 @@ def test_the_prompt_names_exactly_the_offered_types():
     text = planner.render(request(tools=("model_call", "web_search"))).text
     assert "- model_call: about model_call." in text
     assert "- web_search: about web_search." in text
+    assert "input_refs.step_outputs may name only earlier text producers (model_call)" in text
+    assert "sees an earlier step's output only" not in text
+    assert "pass generated text to a later step (model_call)" in text
+    assert '1-based positions, e.g. {"step_outputs": ["1"]}' in text
+    assert "compare_models" not in text
+    assert "Use web evidence when the host supplies it in context" in text
+    assert "Never reference web_search in step_outputs" in text
     assert "document_read" not in text
     assert text.endswith("Goal: Make a tide clock")
+
+
+@pytest.mark.parametrize("tools", [("web_search",), ("web_search", "create_synthesis")])
+def test_no_reference_example_without_both_a_producer_and_a_consumer(tools):
+    text = planner.render(request(tools=tools)).text
+    assert "Omit input_refs.step_outputs" in text
+    assert '{"step_outputs": ["1"]}' not in text
+    assert "model_call" not in text and "compare_models" not in text
+
+
+def test_only_earlier_text_producers_supply_step_outputs():
+    tools = ("model_call", "compare_models", "create_synthesis", "web_search")
+    asked = request(tools=tools)
+    text = planner.render(asked).text
+    assert "earlier text producers (model_call, compare_models, create_synthesis)" in text
+    reader = call(input_refs={"step_outputs": ["1"]})
+    for kind in tools[:-1]:
+        plan = planner.read(asked, {"steps": [{**call(), "type": kind}, reader]})
+        assert plan.steps[1].input_refs == reader["input_refs"]
+    with pytest.raises(RetryablePlanValidationError, match="has no output text"):
+        planner.read(asked, {"steps": [{**call(), "type": "web_search"}, reader]})
+
+
+@pytest.mark.parametrize("shape", ["build", "change"])
+def test_sandbox_dependencies_use_paths_instead_of_filename_references(shape):
+    asked = request(shape, native_schema=True, build=BuildFacts(must_write_files=True))
+    text = planner.render(asked).text
+    assert "exact path in params.required_input_paths" in text
+    assert "Never put filename lists in input_refs" in text
+    assert "Omit input_refs on write_file steps" in text
+    tools = ("create_synthesis", "write_file")
+    native = planner.render(request(shape, tools, native_schema=True)).text
+    assert '{"step_outputs": ["1"]}' not in native
+    assert "model_call" not in native
+    flexible = planner.render(request(shape, tools)).text
+    assert "pass generated text to a later step (write_file)" in flexible
+    page = write("src/index.html")
+    paths = ["src/index.html"]
+    with pytest.raises(PlanValidationError, match="input_refs"):
+        planner.read(asked, {"steps": [page, {**write("app.js"), "input_refs": paths}]})
+    good = planner.read(asked, {"steps": [page, write("app.js", required_input_paths=paths)]})
+    assert required_input_paths(good.steps[1]) == paths
+    assert good.steps[1].input_refs is None
 
 
 def test_every_context_part_reaches_the_prompt_and_an_absent_one_adds_nothing():

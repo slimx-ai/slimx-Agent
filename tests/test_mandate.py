@@ -26,6 +26,7 @@ from slimx_agent.mandate import (
     Mandate,
     MandateInvalid,
     ResourceScope,
+    describe_mandate,
     evaluate,
     level_gate,
     reason_text,
@@ -1120,6 +1121,31 @@ def test_every_builtin_keeps_the_properties_under_every_policy(name):
 
 
 # --------------------------------------------------------------------------- the mandate
+
+
+def test_summary_distinguishes_stored_grants_from_an_empty_or_grant_free_offer():
+    mandate = _mandate(grants=frozenset({"code_read", "code_write"}))
+    assert "Grants: code_read, code_write." in describe_mandate(mandate)
+    assert "Grants: none." in describe_mandate(mandate, [])
+    sandbox = describe_mandate(mandate, [_get("write_file")])
+    assert "- write_file (" in sandbox and "Grants: none." in sandbox
+
+
+def test_summary_lists_only_grants_used_by_offered_actions_and_held_by_both_sides():
+    mandate = _mandate(grants=frozenset({"code_read", "code_write"}))
+    before = mandate.digest()
+    offered = [_get("write_file"), _get("run_command")]
+    assert "Grants: code_write." in describe_mandate(mandate, offered, run_grants=mandate.grants)
+    offered.extend([_get("code_read"), _get("web_search")])
+    grants = ["code_read", "web_search"]
+    summary = describe_mandate(mandate, iter(offered), run_grants=iter(grants))
+    assert "Grants: code_read." in summary
+    assert "refused: it needs the code_write grant" in summary
+    assert "refused: it needs the web_search grant" in summary
+    assert describe_mandate(mandate, offered, run_grants=iter(mandate.grants)) == describe_mandate(
+        mandate, offered
+    )
+    assert mandate.digest() == before
 
 
 def test_the_digest_covers_authority_and_not_budgets():

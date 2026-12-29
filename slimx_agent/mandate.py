@@ -483,7 +483,7 @@ def action_rule(
 
 def describe_mandate(
     mandate: Mandate,
-    actions: Iterable[ActionDescriptor] = (),
+    actions: Iterable[ActionDescriptor] | None = None,
     *,
     run_grants: Iterable[str] | None = None,
     enforced_budgets: Iterable[str] = (),
@@ -493,6 +493,8 @@ def describe_mandate(
     actions by this one function, saying only what :func:`evaluate` enforces (each action's rule
     follows :func:`action_rule`). ``enforced_budgets`` names the usage budgets (``tokens``,
     ``cost``) the host can enforce: the others are not listed, because they would not hold.
+    Omit actions to describe the stored grants. An explicit offer lists only grants
+    its descriptors use and both the run and mandate hold.
     Pass the effective mandate (:meth:`Mandate.effective`)."""
     lines = [f"You act under a mandate given by {mandate.actor}."]
     level = mandate.auto_level
@@ -510,16 +512,21 @@ def describe_mandate(
             + "; ".join(f"L{int(each)} {LEVEL_MEANINGS[each]}" for each in EffectLevel)
             + "."
         )
-    described = sorted(actions, key=lambda descriptor: descriptor.name)
+    described = sorted(() if actions is None else actions, key=lambda descriptor: descriptor.name)
+    visible = mandate.grants
+    if actions is not None:
+        # Reuse the same grants for the summary and each rule, even for one-shot inputs.
+        run_grants = mandate.grants if run_grants is None else frozenset(run_grants)
+        visible = (visible & run_grants).intersection(
+            d.grant for d in described if d.grant is not None
+        )
     if described:
         lines.append("Actions:")
         lines.extend(
             f"- {d.name} ({d.label}): {action_rule(d, mandate, run_grants=run_grants)[1]}"
             for d in described
         )
-    lines.append(
-        f"Grants: {_listed(mandate.grants, 'none')}. An action needing another grant is refused."
-    )
+    lines.append(f"Grants: {_listed(visible, 'none')}. An action needing another grant is refused.")
     scope = mandate.scope
     lines.append(
         "Files you may change without asking: "

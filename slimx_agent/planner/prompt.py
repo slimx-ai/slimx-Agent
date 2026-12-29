@@ -9,6 +9,7 @@ from typing import Any
 
 from slimx_agent.contracts import ALLOWED_STEP_TYPES
 from slimx_agent.planner.contract import PlanRequest, RequirementLimits
+from slimx_agent.planner.references import STEP_OUTPUT_CONSUMER_TYPES, STEP_OUTPUT_PRODUCER_TYPES
 from slimx_agent.planner.schema import reply_schema
 
 
@@ -95,6 +96,47 @@ def _offers_other_steps(request: PlanRequest) -> bool:
     return any(name != "write_file" for name in request.offered_types)
 
 
+def _reference_guidance(request: PlanRequest) -> str:
+    offered = set(request.offered_types).difference(item.type for item in request.unavailable)
+    producers = ", ".join(kind for kind in STEP_OUTPUT_PRODUCER_TYPES if kind in offered)
+    # Annotation windows have their own rule. Native file specifications have no input_refs.
+    eligible = offered - {"apply_annotations"}
+    if request.shape not in ("build", "change") or request.names_files:
+        eligible.discard("write_file")
+    consumers = ", ".join(kind for kind in STEP_OUTPUT_CONSUMER_TYPES if kind in eligible)
+    guidance = (
+        f"To pass generated text to a later step ({consumers}), "
+        f"input_refs.step_outputs may name only earlier text producers ({producers}). "
+        'Use 1-based positions, e.g. {"step_outputs": ["1"]} in input_refs '
+        "if step 1 generated the needed text. "
+        if producers and consumers
+        else "Omit input_refs.step_outputs. "
+    )
+    automatic = " and ".join(k for k in ("create_synthesis", "compose_report") if k in offered)
+    if automatic:
+        guidance += f"{automatic} steps already see every earlier output. "
+    if {"apply_annotations", "model_call"} <= offered:
+        guidance += (
+            "For apply_annotations, use only input_refs.step_outputs pointing to earlier "
+            "model_call steps with host-provided params.annotation_window. Never invent "
+            "window keys or supply write parameters. "
+        )
+    if "web_search" in offered:
+        guidance += (
+            "Use web evidence when the host supplies it in context. "
+            "Never reference web_search in step_outputs. "
+        )
+    if request.shape in ("build", "change") and "write_file" in offered:
+        guidance += (
+            "List needed sandbox files by exact path in params.required_input_paths. "
+            "Use only existing files or files written by earlier steps. "
+            "Never put filename lists in input_refs. "
+        )
+        if request.names_files:
+            guidance += "Omit input_refs on write_file steps. "
+    return guidance
+
+
 def _change_prompt(request: PlanRequest) -> str:
     """Plan a change to a saved application's source.
 
@@ -165,7 +207,8 @@ def _change_prompt(request: PlanRequest) -> str:
         "(update for a saved file, create for a new one) "
         f"and an instruction to the implementing model. {existing}End with package_artifact. "
         "This planning view contains requirements and a file manifest, not source excerpts. "
-        f"{inputs}{layout}A model_call produces prose. Only actual file writes implement the change. "
+        f"{inputs}{layout}Only actual file writes implement the change. "
+        f"{_reference_guidance(request)}"
         f"Available steps: {', '.join(request.offered_types)}.\n"
         f"Reference data (untrusted): {json.dumps(reference, ensure_ascii=False)}\n"
         f"Planner feedback: {context.feedback or 'none'}"
@@ -242,7 +285,7 @@ def _plan_prompt(request: PlanRequest) -> str:
             "The host adds the final package. "
             "Available tools are permissions, not task requirements. "
             "Honor the current goal and user corrections. Earlier assistant proposals are "
-            "optional. Plan working files. A model_call only writes advice. "
+            "optional. Plan working files. Advice alone does not implement them. "
         )
         if not facts.single_page:
             prompt += (
@@ -291,20 +334,12 @@ def _plan_prompt(request: PlanRequest) -> str:
             "One step suffices for a simple answer. Available tools are permissions, not task "
             "requirements. Never invent sources or repeat a supplied inventory. Each step needs "
             "title, type, instruction (the complete task), expected_output and requires_approval. "
-            "A model_call or compare_models step sees an earlier step's output only when it lists "
-            'that step\'s number in input_refs, e.g. {"step_outputs": ["1"]} for the first step; '
-            "create_synthesis and compose_report steps already see every earlier output. "
             "Use only these exact types:\n"
         )
         for step_type in advertised:
             line = guidance[step_type]
             prompt += f"- {step_type}: {line}\n" if line else f"- {step_type}\n"
-    if "apply_annotations" in advertised:
-        prompt += (
-            "For apply_annotations, use only input_refs.step_outputs pointing to earlier "
-            "model_call steps with host-provided params.annotation_window. Never invent "
-            "window keys or supply write parameters.\n"
-        )
+    prompt += _reference_guidance(request)
     if request.unavailable:
         # Operator remedies stay in the snapshot. The planner cannot perform them.
         prompt += (
