@@ -22,7 +22,7 @@ CARRIED_STEP_OUTPUTS_REF = "carried_step_outputs"
 # The steps whose successful output is text.
 STEP_OUTPUT_PRODUCER_TYPES = ("model_call", "compare_models", "create_synthesis")
 # The steps whose request carries the outputs they name (a write_file only in a build run, the one
-# mode that executes it). Synthesis and report steps already read every earlier output.
+# mode that executes it). The host supplies synthesis and report context automatically.
 STEP_OUTPUT_CONSUMER_TYPES = ("model_call", "compare_models", "write_file", "apply_annotations")
 
 
@@ -50,9 +50,10 @@ def step_output_problems(steps: Sequence[AgentPlanStep]) -> list[str]:
             continue
         if values and step.type not in STEP_OUTPUT_CONSUMER_TYPES:
             problems.append(
-                f"Step {index} {step.title!r} ({step.type}) does not receive earlier outputs; "
-                f"input_refs.{STEP_OUTPUTS_REF} belongs only on {consumers} steps "
-                "(create_synthesis and compose_report already see every earlier output)."
+                f"Step {index} {step.title!r} ({step.type}) does not receive earlier outputs "
+                f"through input_refs.{STEP_OUTPUTS_REF}. Use this field only on {consumers} steps. "
+                "The host assembles context automatically for create_synthesis and compose_report. "
+                "Earlier outputs may be compacted or omitted to fit."
             )
             continue
         for value in values:

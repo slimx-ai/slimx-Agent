@@ -90,7 +90,7 @@ def repair_plan_data(data: object, *, reference_keys: Iterable[str] | None = Non
             # here and the plan says so, instead of the step silently running without it.
             unknown = [key for key in refs if known is not None and key not in known]
             if raw.get("type") in ("create_synthesis", "compose_report"):
-                # These read every earlier output already; naming some of them changes nothing.
+                # The host assembles their context independently of these references.
                 refs = {key: value for key, value in refs.items() if key != STEP_OUTPUTS_REF}
                 raw = repaired[index] = {**raw, "input_refs": refs or None}
             if unknown:

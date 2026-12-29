@@ -821,6 +821,15 @@ def test_the_checkpoint_prompt_changes_on_the_last_round():
         assert "LAST allowed iteration" in last and closer in last
 
 
+def test_reference_retry_explains_the_limits_of_automatic_context():
+    search = {**call(), "type": "web_search", "input_refs": {"step_outputs": ["1"]}}
+    with pytest.raises(RetryablePlanValidationError) as error:
+        planner.read(request(tools=("model_call", "web_search")), {"steps": [call(), search]})
+    assert "does not receive earlier outputs" in str(error.value)
+    assert "may be compacted or omitted" in str(error.value)
+    assert "already see every earlier output" not in str(error.value)
+
+
 def test_reference_problems_name_the_step_and_the_reason():
     page = write("a.html")
     cases = [
