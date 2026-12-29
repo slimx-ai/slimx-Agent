@@ -114,7 +114,11 @@ def _reference_guidance(request: PlanRequest) -> str:
     )
     automatic = " and ".join(k for k in ("create_synthesis", "compose_report") if k in offered)
     if automatic:
-        guidance += f"{automatic} steps already see every earlier output. "
+        guidance += (
+            f"For {automatic}, omit input_refs.step_outputs. "
+            "The host assembles context automatically. "
+            "Earlier outputs may be compacted or omitted to fit. "
+        )
     if {"apply_annotations", "model_call"} <= offered:
         guidance += (
             "For apply_annotations, use only input_refs.step_outputs pointing to earlier "

@@ -148,6 +148,9 @@ def test_only_earlier_text_producers_supply_step_outputs():
     asked = request(tools=tools)
     text = planner.render(asked).text
     assert "earlier text producers (model_call, compare_models, create_synthesis)" in text
+    assert "For create_synthesis, omit input_refs.step_outputs." in text
+    assert "Earlier outputs may be compacted or omitted to fit." in text
+    assert "already see every earlier output" not in text
     reader = call(input_refs={"step_outputs": ["1"]})
     for kind in tools[:-1]:
         plan = planner.read(asked, {"steps": [{**call(), "type": kind}, reader]})
@@ -347,7 +350,7 @@ def test_step_references_follow_their_producer():
     }
     read = planner.read(request(), raw)
     assert read.steps[1].input_refs == {"step_outputs": ["1"]}  # renumbered after the drop
-    assert read.steps[2].input_refs is None  # a synthesis reads every earlier output already
+    assert read.steps[2].input_refs is None  # synthesis context is assembled automatically
     for refs in (["1"], ["2"], ["x"], ["0"]):
         with pytest.raises(RetryablePlanValidationError):
             planner.read(request(), {"steps": [call(input_refs={"step_outputs": refs})]})
