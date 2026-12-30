@@ -61,7 +61,10 @@ def repair_plan_data(
             or not isinstance(raw.get("type"), str)
             or raw.get("type") not in ALLOWED_STEP_TYPES
         ):
-            notes.append(f"Removed proposed step {position}. It had no supported action type.")
+            # read() reports omissions to the reviewer. Keep the legacy low-level
+            # salvage API's assumptions unchanged when called on its own.
+            if _origins is not None:
+                notes.append(f"Removed proposed step {position}. It had no supported action type.")
             continue
         if _origins is not None:
             _origins.append(position)
@@ -198,7 +201,11 @@ def read(
     if isinstance(raw, list) and limit is not None and len(raw) > limit:
         raise PlanValidationError(f"Plan has too many steps ({len(raw)} > {limit})")
     return validate_plan(
-        repair_plan_data(data, reference_keys=request.reference_keys, _origins=_origins),
+        repair_plan_data(
+            data,
+            reference_keys=request.reference_keys,
+            _origins=[] if _origins is None else _origins,
+        ),
         offered=request.offered_types,
         unavailable=request.unavailable,
         max_proposed_steps=request.max_proposed_steps,
