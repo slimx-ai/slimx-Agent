@@ -589,6 +589,7 @@ class Reading:
     operation: str = ""
     question: str = ""
     options: tuple[str, ...] = ()
+    conflict: bool = False
 
 
 def _words(text: str) -> frozenset[str]:
@@ -608,7 +609,8 @@ _POLITE = re.compile(
 )
 _CHANGE_VERB = (
     r"(?:add|remove|delete|replace|rename|change|fix|move|swap|insert|increase|decrease|reduce|"
-    r"update|modify|edit|improve|enhance|polish|resize|enlarge|ändere|vergrößere|غيّر|غير|كبّر|عدّل|"
+    r"update|modify|edit|improve|enhance|polish|resize|enlarge|ändere|vergrössere|غيّر|كبّر|عدّل|"
+    r"غير(?=\s+\S+.*\s+(?:إلى|الى)\s)|"
     r"(?:make|turn|set)(?= (?:it|the|this|that|these|those|them|my|our|its|each|every|all)\b))"
 )
 _CHANGES = re.compile(rf"^{_CHANGE_VERB}\b")
@@ -657,7 +659,8 @@ _ANSWER_ONLY = re.compile(
     r"لا (?:تعدّل|تعدل|تغيّر|تغير|تحرر)\b)"
 )
 _VETO = re.compile(
-    r"\b(?:do not|don't|never|no|without)\s+(?:\w+\s+)?(?:chang\w*|edit\w*|modif\w*|touch\w*)"
+    r"\b(?:do not|don't|never|no|without)\s+(?:\w+\s+)?"
+    rf"(?:{_CHANGE_VERB}|chang\w*|edit\w*|modif\w*|touch\w*|delet\w*|updat\w*)\b"
     r"(?:\s+(?:(?:the|my|our)\s+)?([\w.-]+))?"
 )
 
@@ -668,6 +671,13 @@ def _vetoes_change(plain: str) -> bool:
     An unrelated exclusion remains in the request, e.g. change a title but leave CSS alone.
     Quoted examples have already been masked.
     """
+    if re.search(
+        r"\b(?:لا (?:تعدّل|تعدل|تغيّر|تغير|تحرر)|nicht (?:ändern|bearbeiten)|"
+        r"(?:ändere|vergrössere)\b[^.!?;\n]*\bnicht|"
+        r"(?:change|edit|modify|delete|update) nothing)\b",
+        plain,
+    ):
+        return True
     for match in _VETO.finditer(plain):
         if re.match(r"\s+(?:except|apart from)\b", plain[match.end() :]):
             continue
@@ -678,6 +688,7 @@ def _vetoes_change(plain: str) -> bool:
             "this",
             "that",
             "anything",
+            "please",
             "them",
             "file",
             "application",
@@ -718,17 +729,22 @@ def read_request(text: str) -> Reading:
         # "Add a larger brush" is about a brush; "make the brush larger" is about its size.
         acts = _ACTS.match(body) and not _THEN_CHANGES.search(body)
         resizes = resizes or (not acts and bool(_SIZES & set(_WORD.findall(body))))
+    if re.search(
+        r"\b(?:if|until|after|when|unless) (?:i|we) (?:confirm|agree|approve|authorize)\b", plain
+    ):
+        return Reading(conflict=True)
     changes = changes or (wishes and not creates)
     if not changes and not creates:
+        # Without a named change, Arabic غير can also negate an adjective.
+        if re.match(r"^\s*غير\b", plain):
+            return Reading("", "?", conflict=True)
         if unread or not (asks or forbids):
             return Reading("", "?" if forbids else "")
         return Reading(ANSWER)
-    if _vetoes_change(plain) or re.search(
-        r"(?:لا (?:تعدّل|تعدل|تغيّر|تغير)|nicht (?:ändern|bearbeiten))\b", plain
-    ):
+    if _vetoes_change(plain):
         return Reading(ANSWER)
-    if asks:
-        return Reading()
+    if asks or re.search(r"\b(?:stay|remain|keep \w+) unchanged\b", plain):
+        return Reading(conflict=True)
     words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", plain)
     about = {word for word in words if word not in _EMPTY and word not in _DEGREES}
     degree = next((word for word in words if word in _DEGREES), "")
@@ -843,6 +859,18 @@ def resolve(
     excluded = (set(memory.excluded) - chosen) | set(request.exclude)
     if memory.target is not None and {memory.target.ref.id, memory.target.task} & excluded:
         memory = replace(memory, target=None, seen=None)
+    if request.answer is not None and memory.target is not None and request.target is None:
+        # A target choice adopted on the previous call would skip the very
+        # clarification a new reply is correcting. Resolve that choice again.
+        change = _question("change", request.text, [memory.target.ref], "", ())
+        selected = known[memory.target.ref]
+        if (
+            selected.editable
+            and not selected.withheld
+            and request.answer.clarification_id != change.id
+            and any(a.clarification_id == request.answer.clarification_id for a in memory.answers)
+        ):
+            memory = replace(memory, target=None, seen=None)
     memory = replace(memory, excluded=tuple(sorted(excluded)))
     asking = _Asking(request, memory, known, excluded)
     clarification = blocker = None
@@ -906,6 +934,11 @@ class _Asking:
     def usable(self, source: Source) -> bool:
         return not source.withheld and not _names(source, self.known) & self.excluded
 
+    def _unresolved(self, question: Clarification, words: str) -> typing.Never:
+        self.operation = ""
+        self.text = f"{self.request.text}\n\n{question.question} {words}"
+        raise _Stop(question)
+
     def _put(self, question: Clarification) -> tuple[Option | None, str]:
         """The member's answer to this question, or stop and ask it."""
         given = [*self.memory.answers, *([self.request.answer] if self.request.answer else [])]
@@ -914,15 +947,16 @@ class _Asking:
                 continue
             option = next((o for o in question.options if o.id == answer.option), None)
             text = answer.text.strip()
+            self.used[question.id] = answer
             if answer.option and option is None:
-                raise _Stop(question)
+                self._unresolved(question, text)
             if option is None and question.refs and question.code != "change" and text:
                 named = _named(text, [self.known[ref] for ref in question.refs])
                 if len(named) == 1:
                     option = Option(str(named[0].ref), named[0].name, named[0].ref)
             if option is not None or (text and question.code == "change"):
-                self.used[question.id] = answer
                 return option, text
+            self._unresolved(question, text)
         raise _Stop(question)
 
     def _choose(self, code: str, text: str, first: Sequence[Source]) -> Source | None:
@@ -934,15 +968,25 @@ class _Asking:
         refs = [source.ref for source in listed]
         question = _question(code, self.request.text, refs, text, options)
         option, words = self._put(question)
-        if words:
-            named = _named(words, listed)
-            if read_request(words).operation == ANSWER or (
-                named and (len(named) != 1 or option is None or named[0].ref != option.ref)
-            ):
-                self.operation = ""
-                self.text = f"{self.request.text}\n\n{words}"
-                raise _Stop(question)
         assert option is not None
+        if words:
+            # A target answer can identify a version. Other text is a new instruction,
+            # a correction or an unresolved choice. Never discard it to infer permission.
+            named = _named(words, listed)
+            if named and (len(named) != 1 or named[0].ref != option.ref):
+                self._unresolved(question, words)
+            selected = self.known[option.ref] if option.ref is not None else None
+            choices = {option.id, option.label}
+            if selected:
+                choices.update((selected.title, selected.label))
+            names = "|".join(re.escape(name) for name in choices if name)
+            if not re.fullmatch(
+                rf"\s*(?:(?:the one (?:called|named)|choose|use|select|pick)\s+)?(?:{names}|yes)\.?\s*",
+                words,
+                re.IGNORECASE,
+            ):
+                self._unresolved(question, words)
+            self.text = f"{self.request.text}\n\n{words}"
         if option.ref is None:
             self.separate = True
             return None
@@ -958,6 +1002,13 @@ class _Asking:
             if _names(source, self.known) & excluded:
                 message = f"{source.name} is excluded, but also chosen or required. Keep one."
                 raise _Stop(Blocker("conflicting_choice", message, (source.ref,)))
+
+    def _conflicting_target(self, words: str, selected: Source) -> bool:
+        named = _named(
+            _QUOTED.sub(" ", words),
+            [s for s in self.known.values() if s.editable or s.kind == "application"],
+        )
+        return any(other.ref != selected.ref for other in named)
 
     def decide(self) -> None:
         request = self.request
@@ -978,9 +1029,12 @@ class _Asking:
             self.operation = CREATE if self.separate else reading.operation or request.operation
             return
         self.target = _target(source, origin)
-        self.operation = reading.operation or request.operation
+        self.operation = "" if reading.conflict else reading.operation or request.operation
         if self.operation == ANSWER:
             return
+        if origin == EXPLICIT and self._conflicting_target(self.text, source):
+            self.operation = ""
+            reading = Reading(conflict=True)
         if reading.question or not self.operation:
             if not self._clarify_change(source, reading):
                 return
@@ -1014,18 +1068,24 @@ class _Asking:
         if words:
             # Preserve the member's words, even on a refusal. A remembered reply goes through
             # this same check. A target selection and a description of a change are distinct.
+            if self._conflicting_target(words, source):
+                self._unresolved(question, words)
             reply = read_request(words)
             stated = reply.operation
+            if option is not None and option.id.isdecimal():
+                if option.label.casefold() != words.rstrip(".").casefold():
+                    self._unresolved(question, words)
+                stated = EDIT
             # A noun phrase can supply the missing subject of a size change.
             if (
                 reading.question in _DEGREES
                 and not stated
                 and not reply.question
-                and re.fullmatch(
-                    r"(?:the|my|our) [\w -]+(?:\.\s+[\w -]+)*\.?", words, re.IGNORECASE
-                )
+                and not reply.conflict
+                and re.fullmatch(r"(?:the|my|our) [\w -]+\.?", words, re.IGNORECASE)
                 and not re.search(
-                    r"\b(?:no|never|not|only|explain|without|nothing|except|unless|if|maybe)\b",
+                    r"\b(?:no|never|not|only|explain|without|nothing|except|unless|if|maybe|"
+                    r"is|are|has|have|was|were|can|could|will|would|should|must|still|pending|unchanged)\b",
                     words,
                     re.IGNORECASE,
                 )
@@ -1038,9 +1098,7 @@ class _Asking:
                 or (said and stated != expected)
                 or (stated == CREATE and said != SEPARATE)
             ):
-                self.text = f"{self.request.text}\n\n{question.question} {words}"
-                self.operation = ""
-                raise _Stop(question)
+                self._unresolved(question, words)
             if stated == ANSWER:
                 self.text = f"{self.request.text}\n\n{question.question} {words}"
                 said = ANSWER
@@ -1068,7 +1126,7 @@ class _Asking:
                 raise _Stop(self._unavailable("target_unavailable", request.target))
             return picked, EXPLICIT
         remembered = known[held.ref] if held is not None else None
-        if remembered is not None and remembered.withheld:
+        if remembered is not None and (remembered.withheld or not remembered.editable):
             if asks:
                 raise _Stop(self._unavailable("target_unavailable", remembered.ref))
             held = remembered = None
