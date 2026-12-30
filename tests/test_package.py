@@ -235,6 +235,7 @@ def _module_level_imports(module_name: str, *, full: bool = False) -> set[str]:
 
 CORE_MODULES = (
     "source_text",
+    "verification",
     "context",
     "actions",
     "contracts",
@@ -258,6 +259,7 @@ CORE_MODULES = (
     [
         ("actions", set()),
         ("source_text", set()),
+        ("verification", set()),
         ("context", set()),
         ("contracts", set()),
         ("mandate", set()),
