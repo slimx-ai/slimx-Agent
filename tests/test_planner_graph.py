@@ -431,3 +431,40 @@ def test_a_file_in_a_build_graph_cannot_supply_an_annotation_batch():
         type="apply_annotations", title="Apply", input_refs={"step_outputs": ["1"]}
     )
     assert "annotation model_call" in step_output_problems([producer, apply])[0]
+
+
+def test_check_only_requires_an_explicit_rerun_existing_files_and_an_offered_check():
+    from slimx_agent.planner.graph import admit
+    from slimx_agent.planner.schema import PlanValidationError
+
+    plan = _plan()
+    check = derive_steps(plan, "progressive", [])
+    offered = ("package_artifact",)
+    with pytest.raises(PlanValidationError):
+        admit(check, offered=offered, existing_paths=["state.js"])
+    for existing in ([], ["other.js"]):
+        with pytest.raises(PlanValidationError):
+            admit(
+                check,
+                offered=offered,
+                existing_paths=existing,
+                required_paths=["state.js"],
+                check_only=True,
+            )
+    with pytest.raises(PlanValidationError):
+        admit(check, offered=("write_file",), existing_paths=["state.js"], check_only=True)
+    with pytest.raises(PlanValidationError):
+        admit(
+            derive_steps(plan, "progressive", ["state"]),
+            offered=(*offered, "write_file"),
+            existing_paths=["state.js"],
+            check_only=True,
+        )
+    accepted = admit(
+        check,
+        offered=offered,
+        existing_paths=["state.js"],
+        required_paths=["state.js"],
+        check_only=True,
+    )
+    assert accepted == check

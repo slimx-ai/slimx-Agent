@@ -571,16 +571,29 @@ def admit(
     required_paths: Sequence[str] = (),
     existing_paths: Sequence[str] = (),
     checks: BuildChecks | None = None,
+    check_only: bool = False,
 ) -> AgentPlan:
     """``derived`` after the ordinary checks, with its own order and stage checks kept.
 
-    The build repair runs for its guarantees only. A problem refuses the plan, and so does a file
+    A host that verified an existing bundle may explicitly request a check-only rerun.
+    It still requires a single offered, available check and all requested files present.
+    For generation the build repair runs for its guarantees only. A problem refuses the plan, and so does a file
     the member asked for that no component owns: the repair would add a write nobody reviewed.
     The document's file list stands otherwise, at any size, with or without a page. Each write
     takes the file operation the repair assigns.
     """
     blocked = tuple(unavailable)
     checked = validate_plan(derived.model_dump(), offered=offered, unavailable=blocked)
+    if check_only:
+        if (
+            len(checked.steps) != 1
+            or checked.steps[0].type != "package_artifact"
+            or (checked.steps[0].params or {}).get(STAGE_KEY) != {"stage": RERUN}
+            or not existing_paths
+            or not set(required_paths).issubset(existing_paths)
+        ):
+            raise PlanValidationError("development check needs an existing, complete rerun source")
+        return checked
     repaired, problems = repair_build(
         checked,
         checks=checks,
