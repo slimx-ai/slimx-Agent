@@ -129,6 +129,7 @@ from slimx_agent.objective import (
     UntrustedText,
     Usage,
     decision_problem,
+    empty_workspace_listing,
     empty_workspace_search,
     usage_problem,
 )
@@ -730,6 +731,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # The digests of every action that ran in this run (any signature): a reflection turn
         # that proposes only those again pauses at once, without running them.
         self.ran_digests: set[str] = set()
+        # Empty listings the decider has seen, by action digest: whether the world has held still
+        # since before the read, as far as the host could tell. Any observed change, guidance and
+        # a new drive end the hold; without fingerprints there is no entry (``_repeats``).
+        self.empty_listings: dict[str, bool] = {}
         self.proposed: dict[str, tuple[str, str]] = {}
         self.retried: set[str] = set()
         self.retried_this_drive: set[str] = set()
@@ -775,7 +780,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return
         self.strategy = hashlib.sha256(identity.encode()).hexdigest()
         steps = self.reader.get_steps(run.id)
-        status = {str(s.id): s.status for s in steps}
+        by_id = {str(s.id): s for s in steps}
         for event in self.reader.drained_events(run.id, 0):
             payload = event.get("payload_json") or event.get("payload") or {}
             if not isinstance(payload, dict):
@@ -821,7 +826,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     self.pending_finish = (payload["decision_id"], payload["summary"])
                     continue
                 self.open_attempt = ""
-                self._restore_decision(payload, status)
+                self._restore_decision(payload, by_id)
                 sequence = event.get("sequence")
                 # A re-verification is not a decision: what settled before it is still new to the
                 # decider.
@@ -932,7 +937,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         )
         self.ran.clear()
 
-    def _restore_decision(self, payload: dict[str, Any], status: dict[str, str]) -> None:
+    def _restore_decision(self, payload: dict[str, Any], steps: Mapping[str, StepT]) -> None:
         if payload.get("world_changed") is True:
             self._reset_stall()
         verdict = payload.get("verdict")
@@ -973,9 +978,17 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     if not isinstance(digest, str):
                         continue
                     self.proposed[str(action_id)] = (signature, digest)
-                    if status.get(str(action_id)) in ("completed", "failed"):
+                    step = steps.get(str(action_id))
+                    if step is not None and step.status in ("completed", "failed"):
                         self.ran.add(f"{signature}|{digest}")
                         self.ran_digests.add(digest)
+                        # As when it ran: a later result replaces what an earlier one said.
+                        self.empty_listings.pop(digest, None)
+                        refs = getattr(step, "output_refs", None)
+                        if isinstance(payload.get("world_fingerprint"), str) and (
+                            empty_workspace_listing(self.catalog.get(step.type), step.status, refs)
+                        ):
+                            self.empty_listings[digest] = False
         unchanged = payload.get("unchanged")
         self.unchanged = unchanged if isinstance(unchanged, int) else 0
         # The reflection state as the drive had it: progress or guidance clears it, a reflection
@@ -1090,10 +1103,21 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.ran.clear()
         self.ran_digests.clear()
 
+    def _sample_world(self, run: RunT) -> bool:
+        """Take a fresh fingerprint; whether it is known to differ from the last one."""
+        before, self.world = self.world, self._world(run)
+        if before is None or self.world is None:
+            self.empty_listings.clear()
+            return False
+        if before != self.world:
+            self._release_listings()
+        return before != self.world
+
+    def _release_listings(self) -> None:
+        self.empty_listings = dict.fromkeys(self.empty_listings, False)
+
     def _refresh_world(self, run: RunT) -> bool:
-        current = self._world(run)
-        changed = self.world is not None and current is not None and current != self.world
-        self.world = current
+        changed = self._sample_world(run)
         if changed:
             self._reset_stall()
             self.world_changed = True
@@ -1106,6 +1130,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         if self.world_changed:
             payload["world_changed"] = True
         return payload
+
+    def _repeats(self, digests: Sequence[str], ran: Callable[[str], bool]) -> bool:
+        """Whether every proposed action repeats one that ran. World evidence decides for an
+        empty listing, whatever the progress signature did; ``ran`` decides for the rest."""
+        return bool(digests) and all(
+            ran(digest) if self.world is None else self.empty_listings.get(digest, ran(digest))
+            for digest in digests
+        )
 
     def _derived_signature(self, run: RunT, steps: Sequence[StepT]) -> str:
         """The set of distinct settled actions: type, arguments, outcome, output references
@@ -1417,6 +1449,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             unchanged = 0
             reflection = ""
             self.reflected = False
+            self._release_listings()
         else:
             unchanged = (
                 self.unchanged + 1
@@ -1532,12 +1565,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         if self._refresh_world(run):
             unchanged, reflection = 0, ""
         digests = [action_digest(a.type, policies.step_arguments(a)) for a in decision.actions]
-        keys = {f"{signature}|{digest}" for digest in digests}
-        repeated = not guidance and bool(keys) and keys <= self.ran
+        repeated = not guidance and self._repeats(digests, lambda d: f"{signature}|{d}" in self.ran)
         # A reflection turn answered only with actions that already ran (whatever changed in
         # between) is a repeat too: the reflection was the stall's one more chance.
         repeated = repeated or (
-            bool(reflection) and bool(digests) and set(digests) <= self.ran_digests
+            bool(reflection) and self._repeats(digests, self.ran_digests.__contains__)
         )
         payload: dict[str, object] = {
             "decision_id": decision.decision_id,
@@ -1797,11 +1829,10 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._unknown_outcome(run, step, descriptor, arguments)
         if ran.status == "awaiting_approval":
             return _Control.STOP
-        if ran.status in ("completed", "failed"):
-            proposed = self.proposed.get(str(ran.id))
-            if proposed is not None:
-                self.ran.add(f"{proposed[0]}|{proposed[1]}")
-                self.ran_digests.add(proposed[1])
+        proposed = self.proposed.get(str(ran.id))
+        if proposed is not None and ran.status in ("completed", "failed"):
+            self.ran.add(f"{proposed[0]}|{proposed[1]}")
+            self.ran_digests.add(proposed[1])
         if ran.status in ("completed", "failed", "skipped"):
             self.generation.pop(str(ran.id), None)
             refs = getattr(ran, "output_refs", None)
@@ -1811,7 +1842,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             self._call("observe", lambda: self.host.observe(run, ran, observation))
             # Changes during an action are its outcome, not external progress. Remember the
             # resulting world without resetting the outcome-based stall counters.
-            self.world = self._world(run)
+            known = self.world is not None
+            changed = self._sample_world(run)
+            if proposed is not None and known and self.world is not None:
+                self.empty_listings.pop(proposed[1], None)
+                if empty_workspace_listing(descriptor, ran.status, observation.output_refs):
+                    self.empty_listings[proposed[1]] = not changed
         return _Control.CONTINUE
 
     def _unknown_outcome(

@@ -47,13 +47,14 @@ class UnavailableStep:
 
 @dataclass(frozen=True)
 class RequirementLimits:
-    """The bounds of a requirement list the model is asked for. The host owns their values."""
+    """The bounds of a requirement list the model is asked for. The host owns their values, and
+    ``None`` is no bound: the reply is then limited by the call's own output alone."""
 
-    max_items: int
-    min_chars: int
-    max_chars: int
-    max_left_out: int
-    left_out_max_chars: int
+    max_items: int | None = None
+    min_chars: int = 1
+    max_chars: int | None = None
+    max_left_out: int | None = None
+    left_out_max_chars: int | None = None
 
 
 @dataclass(frozen=True)

@@ -210,6 +210,10 @@ _STEP_SCHEMA: dict[str, Any] = {
 }
 
 
+def _bounds(**limits: int | None) -> dict[str, int]:
+    return {name: limit for name, limit in limits.items() if limit is not None}
+
+
 def build_output_schema(
     advertised: tuple[str, ...] | list[str],
     *,
@@ -227,7 +231,7 @@ def build_output_schema(
 
     interfaces = {"type": "array", "items": {"type": "string", "pattern": INTERFACE_NAME}}
     text = {"type": "string", "minLength": 1}
-    count = {} if max_proposed_steps is None else {"maxItems": max_proposed_steps}
+    count = _bounds(maxItems=max_proposed_steps)
     write = {
         "type": "object",
         "properties": {
@@ -270,28 +274,35 @@ def build_output_schema(
         # written after the steps or skipped. The marks and ``not_included`` may be empty. At
         # least one requirement is asked for; the host still accepts a plan whose requirements
         # all prove unusable.
-        numbers = {"type": "integer", "minimum": 1, "maximum": requirements.max_items}
+        items_bound = _bounds(maxItems=requirements.max_items)
         properties = {
             "requirements": {
                 "type": "array",
                 "minItems": 1,
-                "maxItems": requirements.max_items,
+                **items_bound,
                 "items": {
                     "type": "string",
                     "minLength": requirements.min_chars,
-                    "maxLength": requirements.max_chars,
+                    **_bounds(maxLength=requirements.max_chars),
                 },
             },
             # Numbers, not texts: a copy of a requirement could differ from it, a number cannot.
             "kept_after_reload": {
                 "type": "array",
-                "maxItems": requirements.max_items,
-                "items": numbers,
+                **items_bound,
+                "items": {
+                    "type": "integer",
+                    "minimum": 1,
+                    **_bounds(maximum=requirements.max_items),
+                },
             },
             "not_included": {
                 "type": "array",
-                "maxItems": requirements.max_left_out,
-                "items": {"type": "string", "maxLength": requirements.left_out_max_chars},
+                **_bounds(maxItems=requirements.max_left_out),
+                "items": {
+                    "type": "string",
+                    **_bounds(maxLength=requirements.left_out_max_chars),
+                },
             },
         }
     # A build with no other step that can create files must name one: ``steps`` then holds only

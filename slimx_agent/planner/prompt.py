@@ -44,15 +44,16 @@ def _requirements_guidance(limits: RequirementLimits) -> str:
     will not get is stated instead of being silently assumed or omitted. An empty list is asked
     for in place of a placeholder, so no word for "nothing" has to be recognised in the user's
     language."""
+    count = "" if limits.max_items is None else f"1 to {limits.max_items} "
+    left_out = "the" if limits.max_left_out is None else f"up to {limits.max_left_out}"
     return (
-        f"Before the steps, fill `requirements`: the 1 to {limits.max_items} things a person must "
+        f"Before the steps, fill `requirements`: the {count}things a person must "
         "be able to do with this application for it to be what was asked. Write each as one short "
         "sentence in the user's words about something they do and what they then see. Include what "
         "the request states and only what it cannot work without; do not add controls, settings, "
         "export formats or other features the request did not ask for, and leave out optional "
         "extras, styling and technology. A small request has few requirements. In `not_included`, "
-        "name up to "
-        f"{limits.max_left_out} things a user might expect that this plan deliberately leaves out, "
+        f"name {left_out} things a user might expect that this plan deliberately leaves out, "
         "such as keeping entered data after the page is reloaded; if the plan does keep data, "
         "write that as a requirement instead, and put its number (1 for the first requirement) in "
         "`kept_after_reload`, which stays empty when no requirement says entered data is kept. If "

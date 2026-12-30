@@ -20,6 +20,7 @@ from slimx_agent.actions import (
     ResourceClaims,
     action_digest,
 )
+from slimx_agent.capabilities.workspace import LIST_FILES
 from slimx_agent.mandate import Budgets, Mandate, MandateInvalid, ResourceScope, Verdict
 from slimx_agent.objective import (
     ACT,
@@ -260,14 +261,8 @@ def _registry(**handlers: Any) -> ToolRegistry[Any, Any, Any, Any]:
     def ok(ctx, run, step, profile):
         return {"ref": step.id}
 
-    for name in (
-        "model_call",
-        "write_file",
-        "run_command",
-        "web_search",
-        "mcp_call",
-        "apply_patch_sandbox",
-    ):
+    names = ("model_call", "write_file", "run_command", "web_search", "mcp_call")
+    for name in dict.fromkeys([*names, "apply_patch_sandbox", *handlers]):
         registry.register(name, handlers.get(name, ok))
     return registry
 
@@ -295,6 +290,7 @@ def _setup(script, **host_overrides):
 
 
 WRITE = ("write_file", {"path": "src/app.py", "content": "print(1)"})
+LISTING = ("list_files", {"path": ".", "depth": 1})
 
 
 def test_decide_act_observe_finish_completes_the_run():
@@ -1910,7 +1906,7 @@ def test_cancellation_during_a_decision_never_resurrects_or_finishes_the_run(rep
     assert store.steps == []
 
 
-@pytest.mark.parametrize("action", [WRITE, ("model_call", {})])
+@pytest.mark.parametrize("action", [WRITE, ("model_call", {}), LISTING])
 @pytest.mark.parametrize("fixed", [False, True])
 def test_interrupted_repeat_is_closed_before_dispatch(tmp_path, action, fixed):
     from slimx_agent.reference import JsonlRunStore
@@ -1918,11 +1914,12 @@ def test_interrupted_repeat_is_closed_before_dispatch(tmp_path, action, fixed):
     journal = tmp_path / "journal"
     store = JsonlRunStore(journal)
     store.create_run("r", allowed_tools_json=ALL_GRANTS)
-    rejected, entries = [], []
+    rejected, entries, reflections = [], [], []
 
     class Strategy:
         def decide(self, run, context):
             key = f"d{context.iteration}"
+            reflections.append(context.reflection)
             if rejected:
                 return Decision(FINISH, key)
             step = store.add_step(run.id, *action, decision_id=key)
@@ -1932,16 +1929,23 @@ def test_interrupted_repeat_is_closed_before_dispatch(tmp_path, action, fixed):
         def progress_signature(self, run):
             return ProgressSignature("fixed", frozenset(), "work") if fixed else None
 
+        def world_fingerprint(self, run):
+            return "A"
+
+    def handle(ctx, run, step, profile):
+        entries.append(step.id)
+        return {"entries": 0} if step.type == "list_files" else {}
+
     def drive():
-        registry = _registry(**{action[0]: lambda ctx, run, step, p: entries.append(step.id) or {}})
         list(
             engine.execute_run_events(
                 store,
-                registry,
+                _registry(**{action[0]: handle}),
                 store.runs()[0],
                 profile=None,
                 decider=Strategy(),
                 host=Progress(store),
+                catalog=_host_catalog(LIST_FILES),
             )
         )
 
@@ -1962,6 +1966,231 @@ def test_interrupted_repeat_is_closed_before_dispatch(tmp_path, action, fixed):
     assert store.runs()[0].status == "completed"
     assert rejected and set(entries).isdisjoint(rejected)
     assert store.get_step(rejected[0]).status == "skipped"
+    assert reflections.count("repeated_action") == 1 and reflections[-1] == "repeated_action"
+    if action == LISTING:
+        assert len(entries) == 1
+
+
+class Folder:
+    """An empty workspace a test can change, and every listing that was actually dispatched."""
+
+    def __init__(self, script, *, fixed):
+        self.store, self.host, self.decider = _setup(script)
+        self.world: str | None = "A"
+        self.calls: list[tuple[int, int]] = []
+        self.after_read = lambda: None
+        self.host.frozen_signature = fixed
+        if not fixed:
+            self.host.progress_signature = lambda run: None
+        self.host.world_fingerprint = lambda run: self.world
+        self.host.observation_text = lambda run, step: str((step.output_refs or {}).get("entries"))
+
+    def drive(self, **handlers):
+        def listing(ctx, run, step, profile):
+            entries = int(self.world not in ("A", None))
+            self.calls.append((step.arguments["depth"], entries))
+            self.after_read()
+            return {"entries": entries, "observation": step.id}
+
+        _drive(
+            self.store,
+            self.host,
+            self.decider,
+            _registry(list_files=listing, **handlers),
+            catalog=_host_catalog(LIST_FILES),
+        )
+
+
+def _listing(depth=1, path="."):
+    return ("list_files", {"path": path, "depth": depth})
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_an_empty_listing_is_not_repeated_while_the_workspace_holds_still(fixed):
+    folder = Folder([("act", [_listing(d)]) for d in (2, 1, 1, 1)], fixed=fixed)
+    folder.drive()
+    assert [depth for depth, _ in folder.calls] == [2, 1]
+    assert [c.reflection for c in folder.decider.contexts] == ["", "", "", "repeated_action"]
+    assert _paused_on(folder.store)["reason_code"] == "repeated_action"
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("arrives", ["during the read", "before the next decision"])
+def test_a_file_that_arrives_around_an_empty_listing_is_found(fixed, arrives):
+    folder = Folder([], fixed=fixed)
+
+    def change():
+        folder.world = "B"
+
+    def second(context):
+        folder.decider.script.insert(0, ("act", [_listing()]))
+        if arrives == "before the next decision":
+            change()
+        return folder.decider.decide(None, context)
+
+    if arrives == "during the read":
+        folder.after_read = change
+    folder.decider.script = [("act", [_listing()]), second, ("blocked",)]
+    folder.drive()
+    assert folder.calls == [(1, 0), (1, 1)]
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_a_listing_overtaken_by_a_change_can_run_again_after_a_resume(fixed):
+    folder = Folder([("act", [_listing()]), ("act", [WRITE])], fixed=fixed)
+    folder.after_read = lambda: setattr(folder, "world", "B")
+    folder.host.mandate_value = _mandate(budgets=Budgets(max_decisions=2))
+    folder.drive()
+    assert _paused_on(folder.store)["reason_code"] == "budget_exhausted"
+    folder.host.mandate_value = _mandate()
+    folder.decider.script = [("act", [_listing()])]
+    folder.drive()
+    assert folder.calls == [(1, 0), (1, 1)]
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_a_new_drive_may_list_once_more_and_then_holds_again(fixed):
+    folder = Folder([("act", [_listing(2)]), ("act", [_listing()])], fixed=fixed)
+    folder.host.mandate_value = _mandate(budgets=Budgets(max_decisions=2))
+    folder.drive()
+    assert _paused_on(folder.store)["reason_code"] == "budget_exhausted"
+    folder.host.mandate_value = _mandate()
+    folder.decider.script = [("act", [_listing()]), ("act", [_listing()]), ("blocked",)]
+    folder.drive()
+    assert [depth for depth, _ in folder.calls] == [2, 1, 1]
+    assert folder.store.steps[-1].status == "skipped"
+
+
+@pytest.mark.parametrize("other", [_listing(2), _listing(path="src")])
+def test_another_depth_or_path_is_a_new_listing(other):
+    folder = Folder([("act", [_listing()]), ("act", [other]), ("blocked",)], fixed=True)
+    folder.drive()
+    assert len(folder.calls) == 2
+
+
+@pytest.mark.parametrize("missing", ["before", "after", "at the decision", "always"])
+def test_a_missing_fingerprint_keeps_the_outcome_rule(missing):
+    folder = Folder([("act", [_listing()])] * 3, fixed=False)
+
+    def world(run):
+        decisions = len(folder.decider.contexts)
+        gone = {
+            "before": decisions <= 1 and not folder.calls,
+            "after": len(folder.calls) == 1 and decisions == 1,
+            "at the decision": decisions == 2 and len(folder.calls) == 1,
+            "always": True,
+        }[missing]
+        return None if gone else "A"
+
+    folder.host.world_fingerprint = world
+    folder.drive()
+    assert len(folder.calls) == 2  # as without the seam: the derived signature moved once
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_guidance_lets_an_empty_listing_run_again(fixed):
+    folder = Folder([("act", [_listing()])] * 3 + [("blocked",)], fixed=fixed)
+    folder.after_read = lambda: folder.host.guidance.extend(
+        [Guidance("g1", "look again")] if len(folder.calls) == 1 else []
+    )
+    folder.drive()
+    assert len(folder.calls) == 2
+    assert folder.decider.contexts[-1].reflection == "repeated_action"
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_guidance_still_frees_the_listing_when_the_drive_is_cut_after_it(fixed):
+    folder = Folder([("act", [_listing()]), ("act", [WRITE])], fixed=fixed)
+    folder.after_read = lambda: folder.host.guidance.append(Guidance("g1", "write, then look"))
+
+    def cut(ctx, run, step, profile):
+        raise LeaseLost()
+
+    with pytest.raises(LeaseLost):
+        folder.drive(write_file=cut)
+    folder.after_read = lambda: None
+    folder.store.steps[-1].status = "completed"  # the host resolved the interrupted write
+    folder.decider.script = [("act", [_listing()]), ("blocked",)]
+    folder.drive()
+    assert len(folder.calls) == 2
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_a_batch_with_a_new_action_beside_a_known_listing_keeps_it(fixed):
+    folder = Folder(
+        [("act", [_listing()]), ("act", [_listing(), WRITE]), ("blocked",)], fixed=fixed
+    )
+    folder.drive()
+    assert folder.store.steps[-1].type == "write_file"
+    assert folder.store.steps[-1].status == "completed"
+    assert all(not c.reflection for c in folder.decider.contexts)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("seen", ["by a decision", "by an action"])
+def test_a_change_that_was_undone_still_ends_the_hold(fixed, seen):
+    folder = Folder([("act", [_listing()]), ("act", [WRITE]), ("act", [WRITE])], fixed=fixed)
+    folder.decider.script[2] = ("act", [("run_command", {"argv": ["pytest"]})])
+    folder.decider.script += [("act", [_listing()]), ("blocked",)]
+    worlds = iter("BA")
+
+    def move(*_args):
+        folder.world = next(worlds)
+        return {"ref": folder.world}
+
+    if seen == "by an action":
+        folder.drive(write_file=move, run_command=move)
+    else:
+        play = folder.decider.decide
+        folder.decider.decide = lambda run, context: (
+            move() if context.iteration in (2, 3) else None,
+            play(run, context),
+        )[1]
+        folder.drive()
+    assert folder.calls == [(1, 0), (1, 0)]
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_later_listing_with_entries_replaces_the_empty_one_on_resume(cut):
+    folder = Folder([("act", [_listing()]), ("act", [_listing()])], fixed=True)
+    folder.after_read = lambda: setattr(folder, "world", "B")
+    observe = folder.host.observe
+
+    def lose(run, step, observation):
+        observe(run, step, observation)
+        if cut and len(folder.calls) == 2:
+            raise LeaseLost()
+
+    folder.host.observe = lose
+    if cut:
+        with pytest.raises(LeaseLost):
+            folder.drive()
+        folder.host.observe = observe
+    folder.decider.script += [("act", [_listing()]), ("blocked",)]
+    folder.drive()
+    assert folder.calls == [(1, 0), (1, 1)]
+    assert folder.store.steps[-1].status == "skipped"
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_a_write_that_changes_the_workspace_allows_a_fresh_listing(fixed):
+    folder = Folder([("act", [_listing()]), ("act", [WRITE]), ("act", [_listing()])], fixed=fixed)
+
+    def write(ctx, run, step, profile):
+        folder.world = "B"
+        return {"path": "src/app.py"}
+
+    folder.drive(write_file=write)
+    assert folder.calls == [(1, 0), (1, 1)]
+
+
+def test_a_new_action_beside_a_known_listing_still_needs_its_grant():
+    search = ("web_search", {"query": "x"})
+    folder = Folder([("act", [_listing()]), ("act", [_listing(), search])], fixed=True)
+    folder.store.run.allowed_tools_json = []
+    folder.drive()
+    assert folder.store.steps[-1].status == "skipped"
+    assert folder.store.payloads(contracts.MANDATE_REFUSED)[0]["type"] == "web_search"
 
 
 @pytest.mark.parametrize("cut", [contracts.DECISION_MADE, contracts.GUIDANCE_APPLIED])

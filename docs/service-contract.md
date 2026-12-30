@@ -407,22 +407,17 @@ progress: the person interrupted the process).
 **Stalls and the reflection turn.** Before a `no_progress` or `repeated_action` pause the
 decider gets one reflection turn: the next decision context carries `reflection` naming the
 stall, and the decision is recorded with it (`agent.decision.made` `reflection`). A decision
-whose actions all already ran under the same progress signature is not run unless fresh host
-fingerprints show an outside change: each action is skipped with `agent.step.skipped`
-(`reason_code: "repeated_action"`), before the reflection and at the pause alike, and the
-decision is recorded with `repeated: true`. If the reflection decision changes nothing (its
-signature is unchanged again, or it proposes only actions that already ran in this run, a
-revert included), the run pauses unless fresh host evidence shows an outside change. A stall
-gets one reflection, counted as a decision (and, for
-the native strategy, as model calls); progress, guidance or a detected outside workspace change
-resets it. A resumed drive restores
-it from the decision log, a reflection owed when the drive stopped included (it is given
-first). A resume of a stalled run gets no new allowance: a stall of writes, edits or commands
-that had its reflection pauses again (`no_progress`) before the decider is asked, unless
-guidance was given or the host detected an outside workspace change; a drive is a new epoch for
-reads only, so a read stall gets one new
-reflection per resume, as a new stall ended by the stall rule within a few decisions. An action
-the mandate asks about parks at
+whose actions all already ran under the same progress signature is not run: each action is
+skipped with `agent.step.skipped` (`reason_code: "repeated_action"`), before the reflection and
+at the pause alike, and the decision is recorded with `repeated: true`. If the reflection
+decision changes nothing (its signature is unchanged again, or it proposes only actions that
+already ran in this run, a revert included), the run pauses. A stall gets one reflection,
+counted as a decision (and, for the native strategy, as model calls); progress, guidance or an
+outside workspace change shown by the host's fingerprint resets it. A resumed drive restores it
+from the decision log and gives an owed reflection first. A stall of writes, edits or commands
+that had its reflection pauses again (`no_progress`) before the decider is asked; a drive is a
+new epoch for reads only, so a read stall gets one new reflection per resume. An action the
+mandate asks about parks at
 `awaiting_approval` with `agent.mandate.asked`, which records the mandate and action digests; a
 member's approval binds to them, and an approval or admission whose digests no longer match —
 the mandate changed, the arguments changed, or an indirect write's resolved claims changed — is
@@ -458,7 +453,10 @@ seams have no wire form; the HTTP host above keeps its callbacks.
 - **`world_fingerprint(run) -> str | None`** (optional, in process only) supplies fresh host
   evidence before a decision, after its model reply and after settled actions. An outside
   change resets repeat and reflection state; changes during actions only update the baseline,
-  so metadata-only command loops still stall. The engine persists the last fingerprint in
+  so metadata-only command loops still stall. A completed `list_files` with an exact `entries: 0`
+  is a repeat while every fingerprint since before that listing is the same, even when other
+  actions moved the progress signature; any change seen, a missing fingerprint, guidance or a new
+  drive ends that. A mixed decision still runs whole. The engine persists the last fingerprint in
   `agent.decision.made` and `agent.run.paused` as `world_fingerprint` (string or null), and
   records a reset as `world_changed: true` on the decision or a pause before it, so a model
   budget refusal cannot lose the reset on resume. Missing seams, old events or

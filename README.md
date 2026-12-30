@@ -12,6 +12,7 @@ The portable agent core of the SlimX platform:
 - a **reference host** and the `slimx-agent` command line, to run an objective on a directory
   without a host application;
 - the **planner**: plan schema, prompt, checks and repairs ([docs/planner.md](docs/planner.md));
+- the **context policy** (`slimx_agent.context`), below;
 - a provider-independent **delegation** contract for external agent harnesses, with truthful
   control and observation labels;
 - an optional **standalone service** that runs the same engine in its own container.
@@ -58,6 +59,15 @@ apply files the mandate never admitted, including protected ones.
 repairs behind one versioned request. The host decides what is offered and ready, sends the prompt
 and stores the result. There is no default step limit: a limit on what a model may write is the
 caller's explicit choice. See [the planner](docs/planner.md).
+
+**Context ownership.** `slimx_agent.context` decides, without a model call, which version a request
+is about and whether the change is clear (`resolve`), and which sources fit one call (`assemble`,
+`select_context`). What it cannot read or place it asks about; it never edits on a guess and never
+substitutes another version. The host lists the sources a member may use and counts the real
+request (`fits`). Every `assemble` asks the host again, so a revoked source, and anything
+remembered from it, stays out of the next call. Resolving grants nothing: writes, spending and
+dispatch stay with the host and its mandate. Requests are read in English only; a host that knows
+the operation passes it.
 
 ## One engine, two placements
 
@@ -318,7 +328,9 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   member. A decision whose actions all already ran under the same progress signature is not run
   unless fresh host fingerprints show an outside change: its actions are skipped
   (`repeated_action`), before the reflection and at the pause alike, so a resume never runs
-  them. If nothing changes in the reflection turn, the run pauses. It is one turn per stall,
+  them. An empty `list_files` result counts as already run while the fingerprint shows that the
+  workspace has not changed since before that listing, whatever else the run did meanwhile.
+  If nothing changes in the reflection turn, the run pauses. It is one turn per stall,
   counted as a decision and a model call, so a stall costs at most one more call than without
   it; a reflection owed when a drive stopped is given on resume unless fresh host evidence
   resets the stall.
@@ -330,19 +342,13 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   decisions. The run's budgets (actions, decisions, model calls) count across resumes.
   A completed workspace `search_files` result with an exact integer `matches: 0` is the same
   outcome when only its literal pattern changes within the same path/glob scope and read epoch.
-  Query echoes do not add information. Different scopes, nonempty results and fresh epochs remain
-  distinct; failures and ambiguous counts retain their ordinary semantics. Zero hits are not proof
-  that required source or an executable is absent, or that every requested absence check is useless.
-  For deliberate absence investigations, retain scoped findings with their observation references
-  through an offered recording action, or batch independent reads within the existing limits.
-  A host without a finding action may use an existing authorized write when appropriate, or report
-  partial findings and the blocker; findings remain unverified. The native menu prefers offered
+  Different scopes, nonempty results, failures and fresh epochs remain distinct. Zero hits do not
+  prove that something is absent: record scoped findings through an offered action, or batch
+  independent reads. The native menu prefers offered
   alternatives after empty-search stalls or an unsuccessful command; explicitly described tools
   retain declaration priority. Its advice uses recorded outcomes, points to project inspection and
   available capabilities, and never invents an installed toolchain. File changes are labelled as changes,
-  not verification of the objective; the host still owns acceptance. No extra stall counter or
-  action cap is added. Old checkpoints remain readable; historical empty outcomes now participate
-  in this normalization, which can change subsequent stall timing without changing action identity.
+  not verification of the objective; the host still owns acceptance.
 - **Written results.** A host that needs the full answer can pass `save_result` to
   `NativeDecider`. It receives the run, decision ID and complete proposed finish text.
   Stage this privately and idempotently under the current lease. Publish only after acceptance
