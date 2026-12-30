@@ -49,3 +49,11 @@ def test_invalid_or_incomplete_identity_is_refused():
     for status, ref in [("passed", ""), ("settled", "id"), ("failed", None)]:
         with pytest.raises(ValueError):
             VerificationEvidence(CLAIM.digest, status, ref)
+
+
+def test_documented_example_runs_offline(capsys):
+    from examples.evidence_report import demonstrate
+
+    demonstrate()
+    rendered = capsys.readouterr().out
+    assert "Held report. Saved notes." in rendered and "Verified report 43" in rendered
