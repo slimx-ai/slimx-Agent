@@ -400,6 +400,14 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
                     on_run_end(current, "completed")
                 yield from drain()
                 return
+        if objective is not None and not objective._matches_publication(steps):
+            objective._pause(
+                current or run,
+                PAUSE_DECIDER_FAILED,
+                "Saved actions differ from the ordered decision journal. Restore the complete batch.",
+            )
+            yield from drain()
+            return
         if step is None:
             if objective is None:
                 break  # the fixed plan decider: every planned row is done — complete the run
@@ -764,7 +772,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # since before the read, as far as the host could tell. Any observed change, guidance and
         # a new drive end the hold; without fingerprints there is no entry (``_repeats``).
         self.empty_listings: dict[str, bool] = {}
+        # Dict insertion order is the publication order. A proposal ID belongs to one
+        # decision only. A durable settlement must never become pending again.
         self.proposed: dict[str, tuple[str, str]] = {}
+        self.settled: dict[str, str] = {}
+        self.published_batch = False
         self.retried: set[str] = set()
         self.retried_this_drive: set[str] = set()
         self.bindings: dict[str, tuple[str, str]] = {}
@@ -888,6 +900,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             elif kind == contracts.STEP_STARTED:
                 self.generation[str(step_id)] = _GENERATION_STARTED
             elif kind in (contracts.STEP_COMPLETED, contracts.STEP_FAILED):
+                self.settled[str(step_id)] = _SETTLED_EVENTS[kind]
                 self.generation.pop(str(step_id), None)
             elif kind in (contracts.STEP_SKIPPED, contracts.MANDATE_REFUSED):
                 reason = payload.get("reason_code")
@@ -905,8 +918,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 if all(isinstance(part, str) for part in bound):
                     self.bindings[str(step_id)] = (str(bound[0]), str(bound[1]))
 
-        if any(not self._bound_row(row) for row in steps if str(row.id) in self.proposed):
-            self.recovery_error = "Saved action dependencies differ from the journal."
+        if self.recovery_error:
+            return
+        if not self._matches_publication(steps, recovery=True):
+            self.recovery_error = "Saved actions differ from the ordered decision journal. Restore the complete batch."
+            return
         # This drive is an epoch of its own: the world may have changed since the last one.
         self._advance_epochs(run, steps)
         self.epoch += 1
@@ -975,6 +991,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         verdict = payload.get("verdict")
         self.finish_verdict = verdict if isinstance(verdict, str) else ""
         if payload.get("reverified") is True:
+            if payload.get("kind") != FINISH or any(
+                key in payload
+                for key in ("action_ids", "action_digests", "action_types", "dependencies_v1")
+            ):
+                self.recovery_error = (
+                    "Invalid finish verification record. Restore the decision journal."
+                )
+                return
             # The host's verdict on a finish the engine asked again: not a decision.
             if payload.get("deferred") is True:
                 self.deferred_finishes += 1
@@ -1001,33 +1025,62 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         guided = payload.get("guidance_applied") is True
         if guided:
             self.ran.clear()
+        self.published_batch = payload.get("kind") == ACT and "attempt_id" in payload
         signature = payload.get("signature")
         if isinstance(signature, str):
             self.last_signature = signature
+        if self.published_batch or any(
+            key in payload
+            for key in ("action_ids", "action_digests", "action_types", "dependencies_v1")
+        ):
             ids, digests = payload.get("action_ids"), payload.get("action_digests")
-            if isinstance(ids, list) and isinstance(digests, list):
-                if "dependencies_v1" in payload:
-                    try:
-                        edges = dependencies.decode(ids, payload["dependencies_v1"])
-                    except ValueError:
-                        self.recovery_error = "Incomplete dependency journal."
-                        return
-                    self.prerequisites.update(zip(ids, edges, strict=True))
-                for action_id, digest in zip(ids, digests, strict=False):
-                    if not isinstance(digest, str):
-                        continue
-                    self.proposed[str(action_id)] = (signature, digest)
-                    step = steps.get(str(action_id))
-                    if step is not None and step.status in ("completed", "failed"):
-                        self.ran.add(f"{signature}|{digest}")
-                        self.ran_digests.add(digest)
-                        # As when it ran: a later result replaces what an earlier one said.
-                        self.empty_listings.pop(digest, None)
-                        refs = getattr(step, "output_refs", None)
-                        if isinstance(payload.get("world_fingerprint"), str) and (
-                            empty_workspace_listing(self.catalog.get(step.type), step.status, refs)
-                        ):
-                            self.empty_listings[digest] = False
+            types = payload.get("action_types")
+            if (
+                not isinstance(signature, str)
+                or not isinstance(ids, list)
+                or not isinstance(digests, list)
+                or len(ids) != len(digests)
+                or any(not isinstance(key, str) or not key or key in self.proposed for key in ids)
+                or len(set(ids)) != len(ids)
+                or any(not isinstance(value, str) or not value for value in digests)
+                or (ids and payload.get("kind", ACT) != ACT)
+                or (
+                    "action_types" in payload
+                    and (
+                        not isinstance(types, list)
+                        or len(types) != len(ids)
+                        or any(
+                            not isinstance(label, str)
+                            or (key in steps and label != steps[key].type)
+                            for key, label in zip(ids, types, strict=True)
+                        )
+                    )
+                )
+            ):
+                self.recovery_error = (
+                    "Invalid action publication. Restore the complete decision journal."
+                )
+                return
+            if "dependencies_v1" in payload:
+                try:
+                    edges = dependencies.decode(ids, payload["dependencies_v1"])
+                except ValueError:
+                    self.recovery_error = "Incomplete dependency journal."
+                    return
+                self.prerequisites.update(zip(ids, edges, strict=True))
+            for action_id, digest in zip(ids, digests, strict=True):
+                self.proposed[str(action_id)] = (signature, digest)
+                step = steps.get(str(action_id))
+                if step is not None and step.status in ("completed", "failed"):
+                    self.ran.add(f"{signature}|{digest}")
+                    self.ran_digests.add(digest)
+                    # As when it ran: a later result replaces what an earlier one said.
+                    self.empty_listings.pop(digest, None)
+                    refs = getattr(step, "output_refs", None)
+                    if isinstance(payload.get("world_fingerprint"), str) and (
+                        empty_workspace_listing(self.catalog.get(step.type), step.status, refs)
+                    ):
+                        self.empty_listings[digest] = False
         unchanged = payload.get("unchanged")
         self.unchanged = unchanged if isinstance(unchanged, int) else 0
         # The reflection state as the drive had it: progress or guidance clears it, a reflection
@@ -1458,7 +1511,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         )
 
     def _finish_accepted(self, run: RunT) -> _Control:
-        pending = [s for s in self.reader.get_steps(run.id) if s.status not in _SETTLED_OBJECTIVE]
+        steps = self.reader.get_steps(run.id)
+        if not self._matches_publication(steps):
+            return self._pause(
+                run, PAUSE_DECIDER_FAILED, "The published batch changed before completion."
+            )
+        pending = [s for s in steps if s.status not in _SETTLED_OBJECTIVE]
         return self._open_actions(run, pending) if pending else _Control.COMPLETE
 
     def _decide(self, run: RunT, steps: Sequence[StepT], drive_started: float) -> _Control:
@@ -1672,13 +1730,15 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         else:
             self.finish_verdict = ""
         self.store.append_event(run.id, contracts.DECISION_MADE, payload=payload)
+        self.published_batch = decision.kind == ACT
+        self.open_attempt = ""
         self.world_changed = False
         self.decided_through = self.reader.next_sequence(run.id) - 1
         if guidance:
             self._acknowledge(run, decision.decision_id, [item.id for item in guidance])
         self.last_signature = signature
         self.unchanged = unchanged
-        for action, digest in zip(decision.actions, digests, strict=False):
+        for action, digest in zip(decision.actions, digests, strict=True):
             self.proposed[str(action.id)] = (signature, digest)
         if decision.kind == ACT:
             self.rejected_finishes = self.deferred_finishes = 0
@@ -1808,14 +1868,59 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         except _HostCallbackFailed as failed:
             return self._host_error(run, failed)
 
+    def _matches_publication(self, steps: Sequence[StepT], *, recovery: bool = False) -> bool:
+        """Check the ordered journal against the queue in both directions.
+
+        A missing row is excused only by its own durable terminal or skip event.
+        Old hosts can have independent untagged work, and verification may queue
+        host actions. Neither can stand in for a missing published proposal.
+        """
+        if not self.proposed and not self.published_batch:
+            return True
+        rows = {str(step.id): step for step in steps}
+        if len(rows) != len(steps):
+            return False
+        if (
+            self.published_batch
+            and not self.open_attempt
+            and any(
+                key not in self.proposed
+                and key not in self.closed
+                and step.status not in _SETTLED_OBJECTIVE
+                and getattr(step, "origin", None) not in ("host", "check")
+                for key, step in rows.items()
+            )
+        ):
+            return False
+        if [key for key in rows if key in self.proposed] != [
+            key for key in self.proposed if key in rows
+        ]:
+            return False
+        for key in self.proposed:
+            if key in self.closed or key in self.unrun:
+                continue
+            row = rows.get(key)
+            if key in self.settled:
+                # Check persisted evidence once at recovery. Do not repeatedly hash
+                # every completed output while draining a long queue.
+                if row is not None and (
+                    row.status != self.settled[key] or (recovery and not self._bound_row(row))
+                ):
+                    return False
+                continue
+            if row is None or not self._bound_row(row):
+                return False
+        return True
+
     def _bound_row(self, row: StepT) -> bool:
         key = str(row.id)
         required = self.prerequisites.get(key)
-        if required is None:
-            return getattr(row, "requires_v1", None) is None
-        return getattr(row, "requires_v1", None) == list(required) and self.proposed.get(
-            key, ("", "")
-        )[1] == action_digest(row.type, policies.step_arguments(row))
+        if getattr(row, "requires_v1", None) != (None if required is None else list(required)):
+            return False
+        published = self.proposed.get(key)
+        return published is None or published[1] == action_digest(
+            row.type, policies.step_arguments(row)
+        )
 
     def _prerequisite_digest(
         self, run: RunT, step: StepT, steps: Sequence[StepT], mandate: Mandate, digest: str
@@ -1949,6 +2054,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             self.ran.add(f"{proposed[0]}|{proposed[1]}")
             self.ran_digests.add(proposed[1])
         if ran.status in ("completed", "failed", "skipped"):
+            self.settled[str(ran.id)] = ran.status
             self.generation.pop(str(ran.id), None)
             refs = getattr(ran, "output_refs", None)
             observation = Observation(

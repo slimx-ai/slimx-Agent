@@ -2467,3 +2467,201 @@ def test_a_dependency_is_rechecked_after_the_producer_settles(change):
         assert calls == ["evidence", "other"] and store.steps[1].status == "skipped"
     else:
         assert calls == ["evidence"] and store.run.status == "paused"
+
+
+def _cut_after_publication(store, host, decider):
+    append = store.append_event
+
+    def cut(run_id, kind, **kwargs):
+        event = append(run_id, kind, **kwargs)
+        if kind == contracts.DECISION_MADE:
+            raise LeaseLost()
+        return event
+
+    store.append_event = cut
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    store.append_event = append
+    assert not host.admitted
+    return store.payloads(contracts.DECISION_MADE)[0]
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "none",
+        "missing_middle",
+        "missing_all",
+        "swapped",
+        "duplicate_row",
+        "extra_row",
+        "short_digests",
+        "long_digests",
+        "wrong_digest",
+        "non_string_digest",
+        "duplicate_id",
+        "unhashable_id",
+        "short_types",
+        "wrong_type",
+        "lost_signature",
+        "wrong_edge",
+        "lost_edge",
+        "changed_last",
+        "short_ids",
+    ],
+)
+def test_interrupted_publication_must_match_the_whole_persisted_batch(cut):
+    store, host, decider = _setup([])
+    host.prerequisite_version = lambda run, producer: "v1"
+    decider.script = [_with_prerequisite(store), ("finish",)]
+    payload = _cut_after_publication(store, host, decider)
+    if cut == "missing_middle":
+        store.steps.pop(1)
+    if cut == "missing_all":
+        store.steps.clear()
+    if cut == "swapped":
+        store.steps[:2] = reversed(store.steps[:2])
+    if cut == "duplicate_row":
+        store.steps.insert(1, store.steps[0])
+    if cut == "extra_row":
+        store.steps.append(Step("extra", "model_call"))
+    if cut == "short_digests":
+        payload["action_digests"].pop()
+    if cut == "long_digests":
+        payload["action_digests"].append("extra")
+    if cut == "wrong_digest":
+        payload["action_digests"][2] = "changed"
+    if cut == "non_string_digest":
+        payload["action_digests"][2] = None
+    if cut == "duplicate_id":
+        payload["action_ids"][2] = "report"
+    if cut == "unhashable_id":
+        payload["action_ids"][2] = []
+    if cut == "short_types":
+        payload["action_types"].pop()
+    if cut == "wrong_type":
+        payload["action_types"][2] = "read_file"
+    if cut == "lost_signature":
+        del payload["signature"]
+    if cut == "wrong_edge":
+        payload["dependencies_v1"][2] = ["evidence"]
+    if cut == "lost_edge":
+        store.steps[1].requires_v1 = []
+    if cut == "changed_last":
+        store.steps[2].arguments["content"] = "wrong bytes"
+    if cut == "short_ids":
+        payload["action_ids"].pop()
+    _drive(store, host, decider)
+    if cut == "none":
+        assert [step for step, _ in host.admitted] == ["evidence", "report", "other"]
+        assert store.run.status == "completed" and host.finish_calls == 1
+    else:
+        assert not host.admitted and not host.finish_calls and len(decider.contexts) == 1
+        assert contracts.STEP_STARTED not in store.types()
+        assert _paused_on(store)["reason_code"] == "decider_failed"
+        assert store.run.status == "paused"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy",
+        "superseded",
+        "completed",
+        "reopened",
+        "drift",
+        "swap",
+        "missing",
+        "duplicate_journal",
+    ],
+)
+def test_plain_batches_recover_without_replaying_settled_or_superseded_work(case):
+    store, host, decider = _setup(
+        [("act", [("model_call", {"n": i}) for i in range(3)]), ("finish",)]
+    )
+    payload = _cut_after_publication(store, host, decider)
+    assert "dependencies_v1" not in payload
+    if case == "legacy":
+        store.events.pop(0)
+        del payload["attempt_id"], payload["action_types"]
+    if case == "superseded":
+        store.append_event(
+            "r",
+            contracts.STEP_SKIPPED,
+            step_id="a1",
+            payload={"reason_code": "superseded_by_guidance"},
+        )
+        store.steps.pop(0)
+    if case in ("completed", "reopened"):
+        store.append_event(
+            "r", contracts.STEP_COMPLETED, step_id="a1", payload={"type": "model_call"}
+        )
+        if case == "completed":
+            store.steps[0].status = "completed"
+    if case == "drift":
+        store.steps[2].arguments = {"n": 7}
+    if case == "swap":
+        store.steps[:2] = reversed(store.steps[:2])
+    if case == "missing":
+        store.steps.pop()
+    if case == "duplicate_journal":
+        store.append_event("r", contracts.DECISION_MADE, payload={**payload, "attempt_id": ""})
+    _drive(store, host, decider)
+    if case in ("legacy", "superseded", "completed"):
+        expected = ["a1", "a2", "a3"] if case == "legacy" else ["a2", "a3"]
+        assert [key for key, _ in host.admitted] == expected
+        assert host.finish_calls == 1 and store.run.status == "completed"
+    else:
+        assert not host.admitted and not host.finish_calls and store.run.status == "paused"
+
+
+@pytest.mark.parametrize(
+    "cut", ["after_preflight", "reverify", "settled_drift", "archived", "repair", "finish_drift"]
+)
+def test_recovery_rechecks_a_fresh_snapshot_before_dispatch_and_completion(cut):
+    store, host, decider = _setup(
+        [("act", [("model_call", {"n": 1}), ("model_call", {"n": 2})]), ("finish",)]
+    )
+    payload = _cut_after_publication(store, host, decider)
+    if cut == "after_preflight":
+        read = store.get_steps
+
+        def lose_after_read(run_id):
+            snapshot = read(run_id)
+            store.steps.clear()
+            return snapshot
+
+        store.get_steps = lose_after_read
+    if cut == "reverify":
+        payload["reverified"] = True
+    if cut in ("settled_drift", "archived"):
+        store.append_event(
+            "r", contracts.STEP_COMPLETED, step_id="a1", payload={"type": "model_call"}
+        )
+        if cut == "archived":
+            store.steps.pop(0)
+        else:
+            store.steps[0].status = "completed"
+            store.steps[0].arguments = {"n": 9}
+    if cut == "repair":
+        missing = store.steps.pop(0)
+        _drive(store, host, decider)
+        assert not host.admitted and store.run.status == "paused"
+        store.steps.insert(0, missing)
+        store.run.status = "planned"
+    if cut == "finish_drift":
+
+        def verify(run, decision):
+            store.steps.reverse()
+            return FinishVerdict(True)
+
+        host.verify_finish = verify
+    _drive(store, host, decider)
+    if cut in ("repair", "archived"):
+        expected = ["a1", "a2"] if cut == "repair" else ["a2"]
+        assert [key for key, _ in host.admitted] == expected
+        assert store.run.status == "completed"
+    else:
+        if cut != "finish_drift":
+            assert not host.admitted and not host.finish_calls
+        assert store.run.status == "paused" and contracts.RUN_COMPLETED not in store.types()

@@ -863,3 +863,65 @@ def test_http_host_cannot_certify_missing_or_no_longer_settled_producer():
     assert remote.prerequisite_version(run, producer) is None
     host.add_step("r1", "a", "run_command", verified_input_version_v1="old")
     assert remote.prerequisite_version(run, producer) is None
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "missing",
+        "swapped",
+        "duplicate",
+        "short_digests",
+        "wrong_digest",
+        "stripped_edge",
+        "wrong_edge",
+    ],
+)
+def test_http_lost_publication_ack_validates_every_row_before_admission(fault):
+    from _fake_host import LossyClient
+
+    host = _objective_host()
+    actions = []
+    edges = [[], ["evidence"], []]
+    for key, required in zip(("evidence", "report", "other"), edges, strict=True):
+        action = _action(key, "write_file", {"path": f"src/{key}", "content": key})
+        action.update(requires_v1=required, verified_input_version_v1="file@v1")
+        actions.append(action)
+    host.decisions = [
+        {"kind": "act", "decision_id": "d1", "actions": actions, "dependencies_v1": edges},
+        {"kind": "finish", "decision_id": "d2"},
+    ]
+    lossy = LossyClient(host.transport(), method="POST", path_suffix="/events", nth=2)
+    first = TestClient(create_app(host_client=HostClient(client=lossy)))
+    path = "/agent/runs/r1/execute"
+    interrupted = first.post(path, json=execution_body())
+    assert interrupted.status_code == 502
+    assert host.event_types("r1") == [contracts.DECISION_STARTED, contracts.DECISION_MADE]
+    assert not host.admitted
+    payload = host.events["r1"][-1]["payload_json"]
+    order = host.step_order["r1"]
+    if fault == "missing":
+        order.pop(1)
+    if fault == "swapped":
+        order[:2] = reversed(order[:2])
+    if fault == "duplicate":
+        order.append("evidence")
+    if fault == "short_digests":
+        payload["action_digests"].pop()
+    if fault == "wrong_digest":
+        payload["action_digests"][2] = "wrong"
+    if fault == "stripped_edge":
+        host.steps["report"]["requires_v1"] = []
+    if fault == "wrong_edge":
+        payload["dependencies_v1"][2] = ["report"]
+    resumed = _service(host).post(path, json=execution_body(2))
+    assert resumed.status_code == 200, resumed.text
+    calls = [url.split("/")[-2] for _, url in host.callback_log if url.endswith("/invoke")]
+    if fault == "none":
+        assert calls == ["evidence", "report", "other"] and resumed.json()["status"] == "completed"
+    else:
+        assert not calls and not host.admitted and len(host.decide_bodies) == 1
+        assert not any(url.endswith("/finish") for _, url in host.callback_log)
+        assert resumed.json()["status"] == "paused"
+        assert host.events["r1"][-1]["payload_json"]["reason_code"] == "decider_failed"

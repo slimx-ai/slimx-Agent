@@ -315,6 +315,16 @@ A compatible sink advertises `supports_dependencies_v1 = True` and binds each
 The reference host verifies file reads and writes. Other inputs require a host
 that can attest their current versions. Legacy ordered batches are unchanged.
 
+**Recovery after publication.** Keep each decision's ordered step IDs, argument
+digests and prerequisite lists together in the journal. Return the same step
+order on every read. A missing, extra, duplicate, reordered or changed pending
+proposal pauses the run before admission or finish, including when the host
+persisted the publication but its acknowledgement was lost. Restore the
+complete batch from the host's authoritative records and resume. A terminal
+event or explicit skip accounts for the corresponding retired action. It cannot
+substitute for a missing pending action. Keep separately queued verification
+steps marked with origin `host` or `check` when interleaving them with proposals.
+
 **Deferred finish.** A `/finish` answer with `deferred: true` says verification is queued (the
 host added the actions it needs to check the finish): the finish is neither accepted nor
 rejected, does not count toward the three rejected finishes, and the loop continues. Three
