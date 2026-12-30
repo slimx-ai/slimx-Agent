@@ -66,8 +66,21 @@ is about and whether the change is clear (`resolve`), and which sources fit one 
 substitutes another version. The host lists the sources a member may use and counts the real
 request (`fits`). Every `assemble` asks the host again, so a revoked source, and anything
 remembered from it, stays out of the next call. Resolving grants nothing: writes, spending and
-dispatch stay with the host and its mandate. Requests are read in English only; a host that knows
-the operation passes it.
+dispatch stay with the host and its mandate. The reader recognizes a limited set of explicit
+English, Arabic and German forms. A caller that knows the operation can supply it. An answer-only
+caller stays read-only. A reply is bound to the exact question, request and selected versions.
+
+For a selected page and “Make it bigger.” the change question has these outcomes.
+
+| Reply | Decision | Version use |
+| --- | --- | --- |
+| Answer option, “No, only explain it.” or “لا تعدّل، فقط اشرح” | Answer | Evidence |
+| “Enlarge the title font.” | Edit | Working copy |
+| A change option with “No, only explain it.” or an unclear reply | Ask again | Evidence |
+
+The original words stay in the request. Quoted examples confer no permission. A prohibition on
+the change takes precedence, while a separate restriction such as leaving the footer alone stays
+with an affirmative title change.
 
 ## One engine, two placements
 

@@ -759,3 +759,67 @@ def test_a_new_listing_cannot_loosen_a_frozen_decision():
 
 def test_a_target_is_never_a_working_copy_by_default():
     assert Target(SNAKE.ref, "snake", "Snake", "v1", "inferred").use == "evidence"
+
+
+@pytest.mark.parametrize(
+    "option,words,status,operation",
+    [
+        ("answer", "", "ready", "answer"),
+        ("", "No, only explain it.", "ready", "answer"),
+        ("", "لا تعدّل، فقط اشرح", "ready", "answer"),
+        ("", "Bitte nur erklären.", "ready", "answer"),
+        ("", "Enlarge the title font.", "ready", "edit"),
+        ("", "Make the title blue, leave the footer alone.", "ready", "edit"),
+        ("", "The drawing canvas", "ready", "edit"),
+        ("1", "No, only explain it.", "clarify", ""),
+        ("answer", "Enlarge the title font.", "clarify", ""),
+        ("", "perhaps", "clarify", ""),
+        ("", "How do I change it?", "ready", "answer"),
+        ("", "“Enlarge the title font.”", "clarify", ""),
+        ("", "No, only explain it. Change it too.", "clarify", ""),
+    ],
+)
+def test_change_reply_is_scoped_to_the_question_and_does_not_grant_an_edit(
+    option, words, status, operation
+):
+    request = ContextRequest("Make it bigger.", "edit", target=SNAKE.ref)
+    question = resolve(request, [SNAKE]).clarification
+    answered = replace(request, answer=Answer(question.id, option, words))
+    result = resolve(answered, [SNAKE])
+    assert (result.status, result.operation) == (status, operation)
+    assert result.target.ref == SNAKE.ref
+    assert result.target.use == ("working_copy" if operation == "edit" else "evidence")
+    assert result.request.startswith(request.text) and words in result.request
+    saved = Memory.load(json.loads(json.dumps(result.memory.dump())))
+    again = resolve(request, [SNAKE], memory=saved)
+    assert (again.operation, again.status, again.target) == (operation, status, result.target)
+    assert resolve(answered, [app("Snake", "v2")], memory=saved).status == "blocked"
+    assert resolve(answered, [replace(SNAKE, editable=False)], memory=saved).status == "blocked"
+    if status == "ready":
+        provider = Host((replace(SNAKE, withheld="revoked"), "PRIVATE"))
+        assert assemble(again, provider, fits=room(999)).status == "blocked"
+        assert not provider.reads
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Change the title to blue. Do not edit it.", "answer"),
+        ("Change the title to blue, but don't change the title.", "answer"),
+        ("غيّر لون العنوان إلى الأزرق.", "edit"),
+        ("Ändere die Titelfarbe zu Blau.", "edit"),
+        ("Change لون العنوان to blue.", "edit"),
+        ("Wie ändere ich die Titelfarbe?", "answer"),
+        ("لا تعدّل، فقط اشرح", "answer"),
+        ("غيّر لون العنوان. Do not edit it.", "answer"),
+        ("Explain “Change the title to blue.”", "answer"),
+        ('Make the title say "Do not edit it".', "edit"),
+    ],
+)
+def test_only_an_unopposed_change_can_select_a_working_copy(text, expected):
+    request = ContextRequest(text, target=SNAKE.ref)
+    result = resolve(request, [SNAKE])
+    assert (result.status, result.request, result.operation) == ("ready", text, expected)
+    assert result.target.use == ("working_copy" if expected == "edit" else "evidence")
+    readonly = resolve(replace(request, operation="answer"), [SNAKE])
+    assert readonly.operation == "answer" and readonly.target.use == "evidence"

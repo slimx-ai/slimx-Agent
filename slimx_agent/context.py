@@ -608,7 +608,7 @@ _POLITE = re.compile(
 )
 _CHANGE_VERB = (
     r"(?:add|remove|delete|replace|rename|change|fix|move|swap|insert|increase|decrease|reduce|"
-    r"update|modify|edit|improve|enhance|polish|resize|"
+    r"update|modify|edit|improve|enhance|polish|resize|enlarge|ändere|vergrößere|غيّر|غير|كبّر|عدّل|"
     r"(?:make|turn|set)(?= (?:it|the|this|that|these|those|them|my|our|its|each|every|all)\b))"
 )
 _CHANGES = re.compile(rf"^{_CHANGE_VERB}\b")
@@ -625,7 +625,7 @@ _CREATES = re.compile(
 )
 _ASKS = re.compile(
     r"^(?:what|why|how|when(?= (?:is|are|was|were|do|does|did|will|can|should)\b)|where|who|which|"
-    r"whose|explain|describe|summari[sz]e|compare|review|tell me|show me|"
+    r"wie|warum|erkläre|كيف|لماذا|اشرح|فقط اشرح|whose|explain|describe|summari[sz]e|compare|review|tell me|show me|"
     r"i (?:want|would like|need) to (?:know|understand))\b"
 )
 # "When you can, could you …?" asks for work; "Review it to fix …" asks for more than a review.
@@ -651,8 +651,49 @@ _EMPTY = _words(
 )
 
 
+_ANSWER_ONLY = re.compile(
+    r"^(?:no,\s*(?:only |just )?(?:explain|describe|answer)\b|"
+    r"(?:bitte )?nur (?:erklären|antworten)\b|(?:bitte )?nicht (?:ändern|bearbeiten)\b|"
+    r"لا (?:تعدّل|تعدل|تغيّر|تغير|تحرر)\b)"
+)
+_VETO = re.compile(
+    r"\b(?:do not|don't|never|no|without)\s+(?:\w+\s+)?(?:chang\w*|edit\w*|modif\w*|touch\w*)"
+    r"(?:\s+(?:(?:the|my|our)\s+)?([\w.-]+))?"
+)
+
+
+def _vetoes_change(plain: str) -> bool:
+    """A global veto or the same named object defeats a positive instruction.
+
+    An unrelated exclusion remains in the request, e.g. change a title but leave CSS alone.
+    Quoted examples have already been masked.
+    """
+    for match in _VETO.finditer(plain):
+        if re.match(r"\s+(?:except|apart from)\b", plain[match.end() :]):
+            continue
+        subject = (match[1] or "").rstrip(".")
+        if subject in {
+            "",
+            "it",
+            "this",
+            "that",
+            "anything",
+            "them",
+            "file",
+            "application",
+            "page",
+            "code",
+            "any",
+        }:
+            return True
+        rest = plain[: match.start()] + " " + plain[match.end() :]
+        if re.search(rf"(?<!\w){re.escape(subject)}(?!\w)", rest):
+            return True
+    return False
+
+
 def read_request(text: str) -> Reading:
-    """The operation a request states outright, or an empty one. English forms only."""
+    """The operation a request states outright, or an empty one. Only high-confidence forms are recognized."""
     plain = _QUOTED.sub(" quoted ", text.replace("’", "'")).casefold()
     asks = creates = changes = wishes = forbids = unread = resizes = False
     for clause in _CLAUSE.finditer(plain):
@@ -662,7 +703,9 @@ def read_request(text: str) -> Reading:
             continue
         # "Can you …?" asks for work; "How should it change?" wishes for nothing.
         question = any(mark in clause.group(2) for mark in "?؟？") and body == said
-        question = (question or bool(_ASKS.match(body))) and not _REVIEWS_FOR.search(body)
+        question = (
+            question or bool(_ASKS.match(body) or _ANSWER_ONLY.match(body))
+        ) and not _REVIEWS_FOR.search(body)
         create = bool(_CREATES.match(body))
         change = bool(_THEN_CHANGES.search(body) or (_CHANGES.match(body) and not question))
         # "You should not edit it" forbids; "The header should not change" asks for a change.
@@ -679,6 +722,10 @@ def read_request(text: str) -> Reading:
     if not changes and not creates:
         if unread or not (asks or forbids):
             return Reading("", "?" if forbids else "")
+        return Reading(ANSWER)
+    if _vetoes_change(plain) or re.search(
+        r"(?:لا (?:تعدّل|تعدل|تغيّر|تغير)|nicht (?:ändern|bearbeiten))\b", plain
+    ):
         return Reading(ANSWER)
     if asks:
         return Reading()
@@ -867,6 +914,8 @@ class _Asking:
                 continue
             option = next((o for o in question.options if o.id == answer.option), None)
             text = answer.text.strip()
+            if answer.option and option is None:
+                raise _Stop(question)
             if option is None and question.refs and question.code != "change" and text:
                 named = _named(text, [self.known[ref] for ref in question.refs])
                 if len(named) == 1:
@@ -883,7 +932,16 @@ class _Asking:
         options = [Option(str(source.ref), source.name, source.ref) for source in listed]
         options.append(Option(SEPARATE, "Start separately"))
         refs = [source.ref for source in listed]
-        option, _ = self._put(_question(code, self.request.text, refs, text, options))
+        question = _question(code, self.request.text, refs, text, options)
+        option, words = self._put(question)
+        if words:
+            named = _named(words, listed)
+            if read_request(words).operation == ANSWER or (
+                named and (len(named) != 1 or option is None or named[0].ref != option.ref)
+            ):
+                self.operation = ""
+                self.text = f"{self.request.text}\n\n{words}"
+                raise _Stop(question)
         assert option is not None
         if option.ref is None:
             self.separate = True
@@ -953,6 +1011,39 @@ class _Asking:
         option, words = self._put(question)
         self.target = _target(source, CONFIRMED)
         said = option.id if option is not None else ""
+        if words:
+            # Preserve the member's words, even on a refusal. A remembered reply goes through
+            # this same check. A target selection and a description of a change are distinct.
+            reply = read_request(words)
+            stated = reply.operation
+            # A noun phrase can supply the missing subject of a size change.
+            if (
+                reading.question in _DEGREES
+                and not stated
+                and not reply.question
+                and re.fullmatch(
+                    r"(?:the|my|our) [\w -]+(?:\.\s+[\w -]+)*\.?", words, re.IGNORECASE
+                )
+                and not re.search(
+                    r"\b(?:no|never|not|only|explain|without|nothing|except|unless|if|maybe)\b",
+                    words,
+                    re.IGNORECASE,
+                )
+            ):
+                stated = EDIT
+            expected = {ANSWER: ANSWER, SEPARATE: CREATE}.get(said, EDIT)
+            if (
+                reply.question
+                or stated not in (EDIT, ANSWER, CREATE)
+                or (said and stated != expected)
+                or (stated == CREATE and said != SEPARATE)
+            ):
+                self.text = f"{self.request.text}\n\n{question.question} {words}"
+                self.operation = ""
+                raise _Stop(question)
+            if stated == ANSWER:
+                self.text = f"{self.request.text}\n\n{question.question} {words}"
+                said = ANSWER
         if said == ANSWER:
             self.operation = ANSWER
             return False
