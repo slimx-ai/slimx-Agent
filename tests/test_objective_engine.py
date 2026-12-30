@@ -2442,3 +2442,28 @@ def test_changed_proof_never_authorizes_a_consumer(cut):
         assert calls == ["other"]
         assert store.steps[0].status == store.steps[1].status == "skipped"
         assert store.payloads(contracts.STEP_SKIPPED)[-1]["reason_code"] == "prerequisite_unmet"
+
+
+@pytest.mark.parametrize("change", ["grant", "requires"])
+def test_a_dependency_is_rechecked_after_the_producer_settles(change):
+    store, host, decider = _setup([])
+    host.prerequisite_version = lambda run, producer: "v1"
+    decider.script = [_with_prerequisite(store, gated=True), ("finish",)]
+    calls = []
+
+    def produce(ctx, run, step, profile):
+        if change == "grant":
+            run.allowed_tools_json = []
+        else:
+            store.steps[1].requires_v1 = []
+        calls.append(step.id)
+        return {"version": "v1"}
+
+    def consume(ctx, run, step, profile):
+        calls.append(step.id)
+
+    _drive(store, host, decider, _registry(run_command=produce, write_file=consume))
+    if change == "grant":
+        assert calls == ["evidence", "other"] and store.steps[1].status == "skipped"
+    else:
+        assert calls == ["evidence"] and store.run.status == "paused"

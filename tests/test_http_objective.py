@@ -852,3 +852,14 @@ def test_objective_dependencies_over_http(outcome):
             host.decide_bodies[-1]["context"]["observations"][1]["reason_code"]
             == "prerequisite_unmet"
         )
+
+
+def test_http_host_cannot_certify_missing_or_no_longer_settled_producer():
+    from slimx_agent.http_store import StepSnapshot
+
+    host = _objective_host()
+    remote, run = _remote(host)
+    producer = StepSnapshot.from_wire(_action("a", "run_command", {"argv": ["pytest"]}))
+    assert remote.prerequisite_version(run, producer) is None
+    host.add_step("r1", "a", "run_command", verified_input_version_v1="old")
+    assert remote.prerequisite_version(run, producer) is None

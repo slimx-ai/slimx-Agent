@@ -1407,3 +1407,64 @@ def test_unrepresentable_prerequisites_are_rejected_before_publication(tmp_path,
     outcome = run_objective("Report the evidence.", workspace=tmp_path, model=model)
     assert not (tmp_path / "a").exists() and outcome.actions == 0
     assert len(model.requests) == 2
+
+
+def test_prerequisite_credit_requires_complete_matching_live_bytes(tmp_path):
+    store = InMemoryRunStore()
+    host = ReferenceHost(
+        store,
+        reference_mandate("Report"),
+        FileObservations(tmp_path / "o"),
+        workspace=Workspace(tmp_path),
+    )
+    run = store.create_run()
+    step = store.add_step(run.id, "write_file", {"path": "input", "content": "42"})
+    assert host.prerequisite_version(run, step) is None
+    store.set_step_state(step.id, "completed", output_refs={"bytes": 2})
+    assert host.prerequisite_version(run, step) is None
+    path = tmp_path / "input"
+    path.write_text("42")
+    version = host.prerequisite_version(run, step)
+    assert version
+    path.write_text("43")
+    assert host.prerequisite_version(run, step) is None
+    path.write_text("42")
+    read = store.add_step(run.id, "read_file", {"path": "input"})
+    store.set_step_state(
+        read.id, "completed", output_refs={"bytes": 2, "sha256": version, "coverage": "partial"}
+    )
+    assert host.prerequisite_version(run, read) is None
+    assert host.prerequisite_version(run, store.add_step(run.id, "run_command", {})) is None
+
+
+def test_changed_fixture_cannot_relabel_a_queued_check(tmp_path, greet, monkeypatch):
+    from slimx_agent.objective import LeaseLost
+
+    (greet / "greet.py").write_text('def greet(name): return "Hello, " + name + "!"\n')
+    model = ScriptedModel([finish("actions")], MODES["actions"])
+    args = {
+        "workspace": greet,
+        "model": model,
+        "state_dir": tmp_path / "state",
+        "runner": _runner(),
+        "check": CHECK,
+    }
+    verify = ReferenceHost.verify_finish
+
+    def interrupt(*args):
+        assert verify(*args).deferred
+        raise LeaseLost()
+
+    with pytest.raises(ValueError, match="nonempty check"):
+        run_objective(OBJECTIVE, **args, check_revision=" ")
+    with monkeypatch.context() as patch:
+        patch.setattr(ReferenceHost, "verify_finish", interrupt)
+        with pytest.raises(LeaseLost):
+            run_objective(OBJECTIVE, **args, check_revision="A")
+    with pytest.raises(ValueError, match="supply the current"):
+        run_objective(OBJECTIVE, **args, resume=True)
+    outcome = run_objective(OBJECTIVE, **args, resume=True, check_revision="B")
+    assert outcome.verified and len(model.requests) == 1
+    first, second = JsonlRunStore(tmp_path / "state" / "journal.jsonl").get_steps(outcome.run_id)
+    assert first.status == "failed" and second.status == "completed"
+    assert first.meta["claim_digest"] != second.meta["claim_digest"]
