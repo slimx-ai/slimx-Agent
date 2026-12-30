@@ -1046,6 +1046,16 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         signature = payload.get("signature")
         if isinstance(signature, str):
             self.last_signature = signature
+        elif (
+            payload.get("kind") == ACT
+            and payload.get("repeated") is True
+            and "signature" not in payload
+            and "attempt_id" not in payload
+            and "dependencies_v1" not in payload
+        ):
+            # Older hosts journaled rejected repeats without a signature. Their
+            # IDs can only close the matching rows, never authorize dispatch.
+            signature = ""
         if self.published_batch or any(
             key in payload
             for key in ("action_ids", "action_digests", "action_types", "dependencies_v1")

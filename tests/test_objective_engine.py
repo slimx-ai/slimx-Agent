@@ -2236,7 +2236,8 @@ def test_partial_or_mismatched_batch_is_never_published():
     assert decider.contexts[-1].iteration == 2
 
 
-def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held():
+@pytest.mark.parametrize("signature", [{"signature": "same"}, {}])
+def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held(signature):
     store, host, decider = _setup([("finish",)])
     store.steps.extend(
         [Step("legacy", "model_call"), Step("repeat", "model_call"), Step("orphan", "model_call")]
@@ -2252,7 +2253,7 @@ def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held():
             "kind": ACT,
             "action_ids": ["repeat"],
             "repeated": True,
-            "signature": "same",
+            **signature,
             "action_digests": [action_digest("model_call", {})],
         },
     )
@@ -2573,6 +2574,7 @@ def test_interrupted_publication_must_match_the_whole_persisted_batch(cut):
         "swap",
         "missing",
         "duplicate_journal",
+        "missing_signature",
     ],
 )
 def test_plain_batches_recover_without_replaying_settled_or_superseded_work(case):
@@ -2604,6 +2606,8 @@ def test_plain_batches_recover_without_replaying_settled_or_superseded_work(case
         store.steps[:2] = reversed(store.steps[:2])
     if case == "missing":
         store.steps.pop()
+    if case == "missing_signature":
+        del payload["signature"]
     if case == "duplicate_journal":
         store.append_event("r", contracts.DECISION_MADE, payload={**payload, "attempt_id": ""})
     _drive(store, host, decider)
