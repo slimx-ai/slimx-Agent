@@ -2,8 +2,8 @@
 
 Notable changes to `slimx-agent`. Before 1.0, a minor release may change behavior; every such
 change is listed here with a migration note. The newest release heading must equal
-`slimx_agent.__version__` (`scripts/check_version.py` enforces it). A version is a source
-identity only until a tag or published artifact exists; see [`docs/release.md`](docs/release.md).
+`slimx_agent.__version__` (`scripts/check_version.py` enforces it). A stack tag identifies the source a host selected.
+See [release identity](docs/release.md) for the `v<version>` tag that marks an Agent release.
 
 ## 0.24.0
 

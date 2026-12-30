@@ -494,16 +494,15 @@ seams have no wire form; the HTTP host above keeps its callbacks.
   cannot fit even alone in their available section are named and released. A log entry may
   retain `unshown_text` (at most twice `observation_chars`) when no readable store reference
   exists; it is removed after acknowledgment and bounded by the rolling log. Older checkpoints
-  default to no fallback excerpt, with no format-version change. Every request is assembled
-  against one budget (the
-  model's context less its output reserve) that counts the messages and the declared tool
-  schemas, at `chars_per_token` characters per token with every character outside ASCII counted
-  as a whole token: the mandatory parts (rules, reply format, the objective and mandate summary
-  down to fixed floors, the notes, one action) come first, and when they alone do not fit no
-  request is made and the decider raises `DeciderBudgetExhausted("context", ...)`; the rest is
-  granted in priority order. A later turn cut to fit closes an observation block the cut leaves
-  open. An action the model describes, or names in a call it gets wrong, is declared as a tool
-  on the following requests (a bounded, most-recent set).
+  default to no fallback excerpt, with no format-version change.
+
+  Reserve output before fitting messages and tool schemas. Use the host's `request_fits`
+  when supplied. The portable estimate uses `chars_per_token` and counts each non-ASCII
+  character as a token. Keep the rules, reply format, full objective and mandate summary,
+  accepted guidance, required notes and room for one action. If these cannot fit, raise
+  `DeciderBudgetExhausted("context", ...)` before sending. Add optional material in priority
+  order and close any observation block cut short. The next requests declare a bounded set
+  of recently described or incorrectly called actions as tools.
 - **Capability packs** (`slimx_agent.capabilities`) are descriptors plus handlers a host can
   register: `workspace` (list, read, search, write, edit; every path confined to one directory
   by walking directory descriptors without following links, exact spelling only, regular
