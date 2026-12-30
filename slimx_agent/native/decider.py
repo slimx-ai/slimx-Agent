@@ -1995,25 +1995,29 @@ def _fit(
         # Feedback stays visible even when earlier optional evidence must yield.
         suffix = "\n\n" + closing if index == 1 and closing else ""
         low, high = 0, len(original.text)
-        best: str | None = None
+        best: ModelMessage | None = None
         while low <= high:
             mid = (low + high) // 2
             cut = _cut(original.text, mid, fence, 1.0)
+            if cut is None:
+                # Smaller cuts cannot hold the disclosure marks either.
+                low = mid + 1
+                continue
             fitted[index] = ModelMessage(
                 original.role,
                 "(Earlier context excerpted to fit; use retained references where available.)\n"
-                + (cut or "")
+                + cut
                 + suffix,
             )
             if fits():
-                best = fitted[index].text
+                best = fitted[index]
                 low = mid + 1
             else:
                 high = mid - 1
-        fitted[index] = ModelMessage(
-            original.role,
-            best if best is not None else "(Earlier context omitted to fit.)" + suffix,
-        )
+        if best is not None:
+            fitted[index] = best
+            return fitted
+        fitted[index] = ModelMessage(original.role, "(Earlier context omitted to fit.)" + suffix)
         if fits():
             return fitted
     raise DeciderBudgetExhausted(

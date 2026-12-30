@@ -53,6 +53,32 @@ def test_one_fit_per_unchanged_request_at_assembly_and_completion(native):
     assert seen == [model.requests[0], model.requests[0]]
 
 
+@pytest.mark.parametrize("limit", [480, 210, 170])
+def test_later_turn_fitter_checks_each_rendered_candidate_once(limit):
+    from slimx_agent.model import ModelMessage
+    from slimx_agent.native.decider import _fit
+
+    messages = [
+        ModelMessage("system", "Required"),
+        ModelMessage("user", "context " * 64),
+        ModelMessage("assistant", "read"),
+        ModelMessage("user", "Observation " * 8),
+    ]
+    tested = []
+
+    def accepts(candidate):
+        signature = tuple(message.text for message in candidate)
+        tested.append(signature)
+        return sum(map(len, signature)) <= limit
+
+    result = _fit(messages, limit, accepts=accepts, fence="read", closing="Keep this")
+    assert len(tested) == len(set(tested))
+    assert tuple(message.text for message in result) in tested
+    assert sum(len(message.text) for message in result) <= limit
+    assert result[0] == messages[0] and result[1].text.endswith("Keep this")
+    assert result[-1] == messages[-1]
+
+
 def test_host_can_refuse_an_immutable_first_request_after_assembly():
     checks = iter((True, False))
     decider, model, _, _ = fixture(request_fits=lambda _: next(checks))
