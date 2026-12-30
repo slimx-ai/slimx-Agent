@@ -91,3 +91,15 @@ a previous run's proposals as authority to write.
 The planner checks structure. The host must independently verify successful same-run producers,
 the authorized document revision, the material delivered to each call, and the exact batch
 before persisting. The existing `evidence_write` grant and approval policy still apply.
+
+### Scheduling component plans
+
+For newly derived Contract and Progressive plans, providers precede consumers. A cycle
+forms one group. When several groups are ready the earliest declared member wins, and
+members within a group run in declaration order. The schedule lists all cycle members
+under `cyclic`, including self-dependencies. This can change the order of new cyclic plans.
+Continue an approved run from its stored steps to preserve its reviewed sequence.
+
+A selective rerun filters the full order, including dependencies through unchanged files.
+Given storage → state → controls, selecting controls and storage writes storage first.
+Passing `only=[]` requests just the assembled check. Omitting `only` builds the full plan.

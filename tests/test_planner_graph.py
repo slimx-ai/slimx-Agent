@@ -11,7 +11,10 @@ from slimx_agent.planner import PlanContext, PlanRequest, render
 from slimx_agent.planner.graph import (
     PlanRefusal,
     apply_edit,
+    component_order,
+    derive_steps,
     normalize_plan,
+    rerun_stage,
     review_hints,
     stages,
 )
@@ -169,13 +172,61 @@ def test_cycle_is_broken_by_declared_order_and_reported():
     assert isinstance(plan, dict)
     result = stages(plan, "progressive")
     assert result["cyclic"] == ["controls", "state", "storage"]
-    # styles is ready first; the cycle is broken at the first declared member (controls)
-    assert [s["components"][0] for s in result["stages"][1:]] == [
-        "styles",
-        "controls",
-        "storage",
-        "state",
-    ]
+    # All three members are one ready group, ahead of the later independent styles.
+    assert result["stages"][0]["components"] == ["controls", "state", "storage", "styles"]
+
+
+@pytest.mark.parametrize(("mode", "count"), [("contract", 5), ("progressive", 13)])
+def test_consumer_outside_cycle_waits_for_both_providers(mode, count):
+    plan = _plan()
+    plan["components"][2]["depends_on"] = ["state"]
+    expected = ["state", "storage", "controls", "styles"]
+    schedule = stages(plan, mode)
+    assert schedule["cyclic"] == ["state", "storage"]
+    assert schedule["stages"][0]["components"] == expected
+    assert len(derive_steps(plan, mode).steps) == count
+    assert rerun_stage(plan, ["controls", "storage"])["components"] == ["storage", "controls"]
+
+
+def test_selective_rerun_keeps_transitive_order_and_empty_means_check_only():
+    plan = _plan()
+    steps = derive_steps(plan, "progressive", ["controls", "storage"]).steps
+    assert [(s.params or {}).get("path") for s in steps] == ["storage.js", "controls.js", None]
+    checks = derive_steps(plan, "progressive", []).steps
+    assert [s.type for s in checks] == ["package_artifact"]
+
+
+def test_collapsed_edges_and_priority_across_independent_cycles_and_a_diamond():
+    deps = {
+        "end": ["join", "last"],
+        "join": ["left", "right", "a", "b"],
+        "left": ["a"],
+        "right": ["b"],
+        "a": ["b"],
+        "x": ["y"],
+        "b": ["a"],
+        "y": ["x"],
+        "last": ["last"],
+        "other": [],
+    }
+    plan = {"components": [{"id": k, "depends_on": v} for k, v in deps.items()]}
+    expected = ["a", "b", "left", "right", "join", "x", "y", "last", "end", "other"]
+    for _ in range(2):
+        order, cyclic = component_order(plan)
+        assert cyclic == ["a", "x", "b", "y", "last"]
+        assert order == expected
+        for consumer, providers in deps.items():
+            for provider in providers:
+                if consumer not in cyclic:
+                    assert order.index(provider) < order.index(consumer)
+
+
+def test_dependency_chain_longer_than_python_recursion_limit():
+    ids = [f"n{i}" for i in range(3000)]
+    plan = {
+        "components": [{"id": cid, "depends_on": ids[i + 1 : i + 2]} for i, cid in enumerate(ids)]
+    }
+    assert component_order(plan) == (ids[::-1], [])
 
 
 def test_edit_bumps_revision_and_exactly_the_right_interface_version():
