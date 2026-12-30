@@ -1358,3 +1358,52 @@ def test_interrupt_after_check_before_commit_keeps_exact_credit(
     assert result.verified and result.decisions == len(model.requests) == 1
     assert result.actions == (1 if change == "none" else 2)
     assert result.to_json()["verification"]["evidence"]["status"] == "passed"
+
+
+@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize("mode", ["json", "actions"])
+def test_proposal_edges_survive_the_journal_and_select_external_ids(tmp_path, valid, mode):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    if valid:
+        (root / "input.txt").write_text("42")
+    actions = [
+        {"name": "read_file", "arguments": {"path": "input.txt"}},
+        {
+            "name": "write_file",
+            "arguments": {"path": "report.txt", "content": "42"},
+            "requires": [1],
+        },
+        {"name": "write_file", "arguments": {"path": "other.txt", "content": "independent"}},
+    ]
+    reply = (
+        ModelReply(json.dumps({"actions": actions, "notes": "remember this"}))
+        if mode == "json"
+        else ModelReply(
+            "",
+            tuple(
+                ActionCall(a["name"], a["arguments"], requires=tuple(a.get("requires", [])))
+                for a in actions
+            ),
+        )
+    )
+    model = ScriptedModel([reply, finish(mode)], MODES[mode])
+    result = run_objective(
+        "Report the evidence.", workspace=root, model=model, state_dir=tmp_path / "state"
+    )
+    assert result.status == "completed"
+    assert (root / "other.txt").exists()
+    assert (root / "report.txt").exists() == valid
+    steps = JsonlRunStore(tmp_path / "state" / "journal.jsonl").get_steps(result.run_id)
+    assert steps[1].requires_v1 == [steps[0].id]
+    assert steps[1].status == ("completed" if valid else "skipped")
+
+
+@pytest.mark.parametrize("requires", [[True], [2], [1, 1], [0], ["1"], "bad"])
+def test_unrepresentable_prerequisites_are_rejected_before_publication(tmp_path, requires):
+    action = {"name": "write_file", "arguments": {"path": "a", "content": "x"}}
+    reply = ModelReply(json.dumps({"actions": [action, {**action, "requires": requires}]}))
+    model = ScriptedModel([reply, finish("json")], MODES["json"])
+    outcome = run_objective("Report the evidence.", workspace=tmp_path, model=model)
+    assert not (tmp_path / "a").exists() and outcome.actions == 0
+    assert len(model.requests) == 2

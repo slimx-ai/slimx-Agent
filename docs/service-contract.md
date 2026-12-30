@@ -277,6 +277,25 @@ pauses the run with `unpersisted_actions` before anything is recorded or dispatc
 the `ProposalSink` port is that owner: a decider proposes `Proposal(type, arguments, title,
 rationale)` and returns exactly the steps the sink created.
 
+**Success dependencies (optional, version 1).** On `/decide`, the engine advertises
+`X-SlimX-Agent-Dependencies: 1`. A capable host may reply with `dependencies_v1`,
+an array ordered like `actions`, containing one list of earlier step IDs per action.
+For example, `[[], ["collect"], []]` requires the first step named `collect` for the
+second and leaves the third independent. Persist the corresponding `requires_v1`
+array on **every** step snapshot before returning. Without engine support, split the
+proposal at the dependency and wait for the outcome. Never drop a required edge.
+
+Only a completed producer with a current result qualifies. A host supporting this
+operation must return `verified_input_version_v1` on the producer's fresh step read
+only while the original result, current input bytes and access still match. Bind that
+version to the admitted effect and compare it atomically at invocation. Missing
+proof causes a `prerequisite_unmet` skip. An uncertain invocation still pauses.
+In process, expose `prerequisite_version(run, producer)` with the same guarantee.
+A compatible sink advertises `supports_dependencies_v1 = True` and binds each
+`Proposal.requires` tuple of one-based earlier external positions to persistent IDs.
+The reference host verifies file reads and writes. Other inputs require a host
+that can attest their current versions. Legacy ordered batches are unchanged.
+
 **Deferred finish.** A `/finish` answer with `deferred: true` says verification is queued (the
 host added the actions it needs to check the finish): the finish is neither accepted nor
 rejected, does not count toward the three rejected finishes, and the loop continues. Three

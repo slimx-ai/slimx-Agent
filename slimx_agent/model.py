@@ -121,6 +121,7 @@ class ActionCall:
     name: str
     arguments: Mapping[str, Any] = field(default_factory=dict)
     call_id: str = ""
+    requires: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

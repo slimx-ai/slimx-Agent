@@ -56,6 +56,10 @@ class StepRecord:
     decision_id: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def requires_v1(self) -> object:
+        return self.meta.get("requires_v1")
+
 
 class InMemoryRunStore:
     """A :class:`~slimx_agent.store.RunStore` in memory, with the helpers a host needs to create

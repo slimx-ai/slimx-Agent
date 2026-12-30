@@ -37,6 +37,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Final
 
+from slimx_agent import dependencies
 from slimx_agent.actions import (
     PERSISTENT,
     READ,
@@ -618,6 +619,7 @@ class NativeDecider[RunT, StepT]:
                     call.name,
                     dict(call.arguments),
                     title=_title(call),
+                    requires=call.requires,
                     rationale=clip(rationale, MAX_RATIONALE_CHARS),
                 )
                 for call in calls
@@ -638,7 +640,18 @@ class NativeDecider[RunT, StepT]:
                     **({"path": path} if isinstance(path, str) else {}),
                     **self._command_identity(proposal),
                 }
-            return Decision(ACT, decision_id, steps, rationale=clip(rationale, MAX_RATIONALE_CHARS))
+            edges = None
+            if any(p.requires for p in proposals):
+                edges = dependencies.bind(
+                    [str(getattr(row, "id", "")) for row in steps], [p.requires for p in proposals]
+                )
+            return Decision(
+                ACT,
+                decision_id,
+                steps,
+                rationale=clip(rationale, MAX_RATIONALE_CHARS),
+                dependencies_v1=edges,
+            )
         raise DecisionFailed(f"no decision within {self._settings.max_model_turns} model turns")
 
     def _complete(
@@ -690,7 +703,7 @@ class NativeDecider[RunT, StepT]:
                 reason = arguments.pop(REASON_ARGUMENT, None)
                 if isinstance(reason, str) and reason.strip():
                     reasons.append(f"{call.name}: {reason.strip()}")
-                call = ActionCall(call.name, arguments, call.call_id)
+                call = ActionCall(call.name, arguments, call.call_id, call.requires)
             calls.append(call)
         for call in calls:
             spec = internal.get(call.name)
@@ -710,6 +723,17 @@ class NativeDecider[RunT, StepT]:
         names = [call.name for call in calls]
         terminal = [name for name in names if name in (FINISH_ACTION, ASK_MEMBER)]
         external = [name for name in names if name not in INTERNAL_ACTIONS]
+        if any(c.requires for c in calls):
+            if not getattr(self._sink, "supports_dependencies_v1", False):
+                raise ReplyProblem("this host needs prerequisites in a separate prior turn")
+            if any(c.name in INTERNAL_ACTIONS and c.requires for c in calls):
+                raise ReplyProblem("internal actions cannot carry dependencies")
+            try:
+                dependencies.validate_positions(
+                    [c.requires for c in calls if c.name not in INTERNAL_ACTIONS]
+                )
+            except ValueError as exc:
+                raise ReplyProblem(str(exc)) from exc
         if len(terminal) > 1 or (terminal and external):
             raise ReplyProblem("finish or ask_member must be the only call in a reply")
         if mode == MODE_FENCED:
@@ -1486,7 +1510,12 @@ class NativeDecider[RunT, StepT]:
             "## Objective",
             _MANDATE_HEADING,
             "## Reply format",
-            _FORMATS[mode],
+            _FORMATS[mode]
+            + (
+                'Use "requires":[1] on a dependent action to require success of the first external action. '
+                if mode == MODE_JSON and getattr(self._sink, "supports_dependencies_v1", False)
+                else ""
+            ),
             "## Actions",
             tools,
             _NOTES_HEADING,
@@ -1577,7 +1606,12 @@ class NativeDecider[RunT, StepT]:
             clip(summary, mandate_chars),
             *guidance,
             "## Reply format",
-            _FORMATS[mode],
+            _FORMATS[mode]
+            + (
+                'Use "requires":[1] on a dependent action to require success of the first external action. '
+                if mode == MODE_JSON and getattr(self._sink, "supports_dependencies_v1", False)
+                else ""
+            ),
             "## Actions",
             tools,
         ]

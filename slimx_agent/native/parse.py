@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 
 from slimx_agent.model import ActionCall, ModelReply
@@ -41,7 +41,11 @@ REPLY_SCHEMA: Mapping[str, Any] = {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}},
+                "properties": {
+                    "name": {"type": "string"},
+                    "arguments": {"type": "object"},
+                    "requires": {"type": "array", "items": {"type": "integer"}},
+                },
                 "required": ["name", "arguments"],
             },
         },
@@ -85,7 +89,10 @@ def parse_reply(mode: str, reply: ModelReply) -> ParsedReply:
                     "no action was called; call an action, finish, or ask_member (a reply "
                     "without a call is read only when it is exactly one JSON object)"
                 ) from None
-        calls = tuple(_checked_call(call.name, call.arguments) for call in reply.action_calls)
+        calls = tuple(
+            replace(_checked_call(call.name, call.arguments), requires=call.requires)
+            for call in reply.action_calls
+        )
         return ParsedReply(reply.text.strip(), calls)
     text = reply.text
     if mode == MODE_FENCED:
@@ -148,7 +155,14 @@ def _from_json(text: str) -> ParsedReply:
     for item in actions:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
             raise ReplyProblem("each action needs a string 'name' and an 'arguments' object")
-        calls.append(_checked_call(item["name"], item.get("arguments", {})))
+        requires = item.get("requires", [])
+        if set(item) - {"name", "arguments", "requires"} or not isinstance(requires, list):
+            raise ReplyProblem("expected name, arguments and optional requires array")
+        calls.append(
+            replace(
+                _checked_call(item["name"], item.get("arguments", {})), requires=tuple(requires)
+            )
+        )
     for field_name, internal, key in (
         ("finish", FINISH_ACTION, "summary"),
         ("ask", ASK_MEMBER, "question"),

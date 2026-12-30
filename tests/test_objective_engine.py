@@ -2329,3 +2329,116 @@ def test_incomplete_or_reordered_batch_has_no_effects(order):
     _drive(store, host, decider)
     assert _paused_on(store)["reason_code"] == "unpersisted_actions"
     assert not host.admitted and not store.payloads(contracts.DECISION_MADE)
+
+
+def _with_prerequisite(store, *, strip=False, gated=False):
+    def propose(context):
+        rows = [
+            Step(key, "write_file", arguments={"path": f"src/{key}", "content": key})
+            for key in ["evidence", "report", "other"]
+        ]
+        if gated:
+            rows[0] = Step("evidence", "run_command", arguments={"argv": ["pytest"]})
+        for row, required in zip(rows, [[], ["evidence"], []], strict=True):
+            row.requires_v1 = required if not strip else []
+        store.steps.extend(rows)
+        return Decision(ACT, "d1", tuple(rows), dependencies_v1=((), ("evidence",), ()))
+
+    return propose
+
+
+@pytest.mark.parametrize(
+    "outcome", ["failed", "success", "changed", "unknown", "stripped", "crash"]
+)
+def test_requirement_survives_failure_replay_and_prior_approval(outcome):
+    store, host, decider = _setup([])
+    host.prerequisite_version = lambda run, producer: None if outcome == "changed" else "v1"
+    decider.script = [_with_prerequisite(store, strip=outcome == "stripped"), ("finish",)]
+    calls = []
+
+    def write(ctx, run, step, profile):
+        calls.append(step.id)
+        if step.id == "evidence":
+            if outcome in ("failed", "crash"):
+                raise StepExecutionError("could not write")
+            if outcome == "unknown":
+                raise StepOutcomeUnknown("lost receipt")
+        return {"version": "v1"}
+
+    registry = _registry(write_file=write)
+    if outcome == "crash":
+        settle = store.set_step_state
+
+        def lose_after_skip(key, status, **kwargs):
+            if key == "report" and status == "skipped":
+                raise LeaseLost()
+            return settle(key, status, **kwargs)
+
+        store.set_step_state = lose_after_skip
+        with pytest.raises(LeaseLost):
+            _drive(store, host, decider, registry)
+        store.set_step_state = settle
+        store.get_step("report").status = "approved"
+    _drive(store, host, decider, registry)
+    if outcome == "stripped":
+        assert not calls and store.run.status == "paused"
+    elif outcome == "unknown":
+        assert calls == ["evidence"] and store.run.status == "paused"
+    elif outcome == "success":
+        assert calls == ["evidence", "report", "other"]
+    else:
+        assert calls == ["evidence", "other"]
+        assert store.get_step("report").status == "skipped"
+        assert store.types().count(contracts.STEP_SKIPPED) == 1
+        assert contracts.MANDATE_REFUSED not in store.types()
+        assert store.payloads(contracts.STEP_SKIPPED)[0]["reason_code"] == "prerequisite_unmet"
+        assert decider.contexts[-1].observations[1].reason_code == "prerequisite_unmet"
+
+
+@pytest.mark.parametrize(
+    "cut", ["strip_row", "strip_event", "revoke", "change_at_admit", "refused"]
+)
+def test_changed_proof_never_authorizes_a_consumer(cut):
+    store, host, decider = _setup([])
+    host.prerequisite_version = lambda run, producer: "v1"
+    decider.script = [_with_prerequisite(store, gated=True), ("finish",)]
+    calls = []
+
+    def write(ctx, run, step, profile):
+        calls.append(step.id)
+        return {"version": "v1"}
+
+    registry = _registry(write_file=write, run_command=write)
+    if cut == "refused":
+        store.run.allowed_tools_json = []
+    if cut == "change_at_admit":
+        versions = iter(["v1", "v2"])
+        host.prerequisite_version = lambda run, producer: next(versions)
+    else:
+        original = store.append_event
+
+        def cut_after_publish(run_id, kind, **kw):
+            event = original(run_id, kind, **kw)
+            if kind == contracts.DECISION_MADE:
+                raise LeaseLost()
+            return event
+
+        store.append_event = cut_after_publish
+        with pytest.raises(LeaseLost):
+            _drive(store, host, decider, registry)
+        store.append_event = original
+        if cut == "strip_row":
+            store.steps[1].requires_v1 = []
+        if cut == "strip_event":
+            store.payloads(contracts.DECISION_MADE)[0]["dependencies_v1"] = [[], [], []]
+        if cut == "revoke":
+            store.run.allowed_tools_json = []
+    _drive(store, host, decider, registry)
+    if cut == "change_at_admit":
+        assert calls == ["evidence", "other"]
+    elif cut.startswith("strip"):
+        assert not calls and store.run.status == "paused"
+    else:
+        assert calls == ["other"]
+        assert store.steps[0].status == store.steps[1].status == "skipped"
+        assert store.payloads(contracts.STEP_SKIPPED)[-1]["reason_code"] == "prerequisite_unmet"

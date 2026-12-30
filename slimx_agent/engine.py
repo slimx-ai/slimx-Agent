@@ -59,7 +59,7 @@ from dataclasses import replace
 from enum import Enum
 from typing import Any, Final
 
-from slimx_agent import contracts, policies
+from slimx_agent import contracts, dependencies, policies
 from slimx_agent.actions import (
     MODEL,
     READ,
@@ -768,6 +768,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self.retried: set[str] = set()
         self.retried_this_drive: set[str] = set()
         self.bindings: dict[str, tuple[str, str]] = {}
+        self.prerequisites: dict[str, tuple[str, ...]] = {}
         self.superseded: list[HostId] = []
         # Steps guidance superseded: never evaluated or dispatched again, whatever status a host
         # later writes on them.
@@ -904,6 +905,8 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 if all(isinstance(part, str) for part in bound):
                     self.bindings[str(step_id)] = (str(bound[0]), str(bound[1]))
 
+        if any(not self._bound_row(row) for row in steps if str(row.id) in self.proposed):
+            self.recovery_error = "Saved action dependencies differ from the journal."
         # This drive is an epoch of its own: the world may have changed since the last one.
         self._advance_epochs(run, steps)
         self.epoch += 1
@@ -1003,6 +1006,13 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             self.last_signature = signature
             ids, digests = payload.get("action_ids"), payload.get("action_digests")
             if isinstance(ids, list) and isinstance(digests, list):
+                if "dependencies_v1" in payload:
+                    try:
+                        edges = dependencies.decode(ids, payload["dependencies_v1"])
+                    except ValueError:
+                        self.recovery_error = "Incomplete dependency journal."
+                        return
+                    self.prerequisites.update(zip(ids, edges, strict=True))
                 for action_id, digest in zip(ids, digests, strict=False):
                     if not isinstance(digest, str):
                         continue
@@ -1580,7 +1590,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         ]
         if held and not decision.actions:
             return self._open_actions(run, held)
-        if not self._newly_persisted(held, decision.actions):
+        edges = getattr(decision, "dependencies_v1", None)
+        if (
+            not self._newly_persisted(held, decision.actions)
+            or not dependencies.matches(held, edges)
+            or not dependencies.matches(decision.actions, edges)
+        ):
             # Every proposed action must be a new pending row the host persisted (a proposal
             # sink's work), never an existing step or one the store does not hold.
             return self._pause(
@@ -1614,6 +1629,11 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             "guidance_applied": bool(guidance),
             **self._world_payload(),
         }
+        if edges is not None:
+            payload["dependencies_v1"] = [list(row) for row in edges]
+            self.prerequisites.update(
+                zip((str(a.id) for a in decision.actions), edges, strict=True)
+            )
         if guidance:
             payload["guidance_ids"] = [item.id for item in guidance]
         if reflection:
@@ -1788,6 +1808,51 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         except _HostCallbackFailed as failed:
             return self._host_error(run, failed)
 
+    def _bound_row(self, row: StepT) -> bool:
+        key = str(row.id)
+        required = self.prerequisites.get(key)
+        if required is None:
+            return getattr(row, "requires_v1", None) is None
+        return getattr(row, "requires_v1", None) == list(required) and self.proposed.get(
+            key, ("", "")
+        )[1] == action_digest(row.type, policies.step_arguments(row))
+
+    def _prerequisite_digest(
+        self, run: RunT, step: StepT, steps: Sequence[StepT], mandate: Mandate, digest: str
+    ) -> str | None:
+        required = self.prerequisites.get(str(step.id))
+        if not required:
+            return digest
+        current = getattr(self.host, "prerequisite_version", None)
+        by_id = {str(row.id): row for row in steps}
+        inputs = {}
+        for key in required:
+            producer = by_id.get(key)
+            if (
+                producer is None
+                or producer.status != "completed"
+                or key in self.closed
+                or not self._bound_row(producer)
+                or current is None
+            ):
+                return None
+            descriptor = self.catalog.get(producer.type)
+            if descriptor is None or (
+                descriptor.grant is not None
+                and (
+                    descriptor.grant not in policies.granted_tools(run)
+                    or descriptor.grant not in mandate.grants
+                )
+            ):
+                return None
+            version = self._call(
+                "prerequisite_version", _bound(_checked_text, current, run, producer)
+            )
+            if not isinstance(version, str) or not version.strip():
+                return None
+            inputs[key] = (self.proposed[key][1], version)
+        return action_digest("requires_v1", {"action": digest, "inputs": inputs})
+
     def _act(
         self, run: RunT, step: StepT, steps: Sequence[StepT], drive_started: float
     ) -> _Control:
@@ -1823,6 +1888,21 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         )
         if verdict.decision == REFUSE:
             return self._refuse(run, step, verdict.reason_code)
+        if not self._bound_row(step):
+            return self._pause(run, PAUSE_UNPERSISTED_ACTIONS, "A dependency binding changed.")
+        original = verdict.action_digest
+        bound = self._prerequisite_digest(run, step, steps, mandate, original)
+        if bound is None:
+            self._close(
+                run,
+                step,
+                "prerequisite_unmet",
+                "A required action failed, was skipped or is no longer current.",
+                requires=list(self.prerequisites[str(step.id)]),
+            )
+            return _Control.CONTINUE
+        if original != bound:
+            verdict = replace(verdict, action_digest=bound)
         limit = _action_limit(mandate.budgets, steps, drive_started, self.drive_actions)
         if limit is None and descriptor.capability == MODEL:
             # A host may queue model-backed verification. It is new model work, even when
@@ -1842,6 +1922,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 return self._ask(run, step, verdict)
             if not self._admit(run, step, verdict, record_state=False):
                 return _Control.STOP
+        if (
+            original != bound
+            and self._prerequisite_digest(run, step, steps, mandate, original) != bound
+        ):
+            self._close(run, step, "prerequisite_unmet", "A required input changed at admission.")
+            return _Control.CONTINUE
         self.host.check_lease()
         self.drive_actions += 1
         self.generation[str(step.id)] = _GENERATION_STARTED
@@ -1960,7 +2046,12 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         key = str(step.id)
         if key in self.unrun:
             self._not_run(run, [step])
-        elif self.closed[key] in ("", PAUSE_DECISION_UNOBSERVED, SUPERSEDED_BY_GUIDANCE):
+        elif self.closed[key] in (
+            "",
+            PAUSE_DECISION_UNOBSERVED,
+            SUPERSEDED_BY_GUIDANCE,
+            "prerequisite_unmet",
+        ):
             # The skip event landed, but the row update did not. No mandate refusal occurred.
             self.store.set_step_state(step.id, "skipped", error=None)
         else:

@@ -32,6 +32,7 @@ from slimx_agent.actions import (
     action_digest,  # noqa: F401 - re-exported for hosts
     finite_number,
 )
+from slimx_agent.dependencies import Edges
 from slimx_agent.mandate import Mandate, Verdict
 from slimx_agent.store import HostId, OutputRefs
 
@@ -318,6 +319,7 @@ class Proposal:
     arguments: Mapping[str, Any] = field(default_factory=dict)
     title: str = ""
     rationale: str = ""
+    requires: tuple[int, ...] = ()
 
 
 class ProposalSink[RunT, StepT](Protocol):
@@ -394,6 +396,7 @@ class Decision[StepT]:
     independent: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
     rationale: str = ""
+    dependencies_v1: Edges | None = None
 
     def __post_init__(self) -> None:
         problem = decision_problem(self.kind, self.actions)

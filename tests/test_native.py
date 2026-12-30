@@ -1185,3 +1185,12 @@ def test_the_base_host_defaults_are_inert():
     assert host.admit(None, None, None) is None  # type: ignore[arg-type]
     assert host.observe(None, None, None) is None  # type: ignore[arg-type]
     assert host.check_lease() is None
+
+
+def test_a_legacy_sink_receives_no_unrepresentable_batch():
+    action = {"name": WRITE[0], "arguments": WRITE[1]}
+    reply = _json(actions=[action, {**action, "requires": [1]}])
+    store, host, model, decider, registry, _ = _native([reply, _json(finish="done")], JSON)
+    _drive(store, host, decider, registry)
+    assert len(model.requests) == 2 and not store.steps
+    assert any("separate prior turn" in m.text for m in model.requests[1].messages)

@@ -78,9 +78,12 @@ class ObjectiveFakeHost(FakeHost):
                 raise HTTPException(status_code=answer, detail="decider unavailable")
             for action in answer.get("actions", []) if isinstance(answer, dict) else []:
                 if isinstance(action, dict) and action.get("id") not in host.steps:
-                    host.add_step(
+                    row = host.add_step(
                         run_id, action["id"], action["type"], arguments=action.get("arguments")
                     )
+                    if "requires_v1" in action:
+                        row["requires_v1"] = action["requires_v1"]
+                        row["verified_input_version_v1"] = action.get("verified_input_version_v1")
             return answer
 
         @api.get("/internal/agent-host/runs/{run_id}/guidance")
@@ -796,3 +799,56 @@ def test_step_snapshots_carry_arguments_and_runs_their_drive_mode_strictly():
     host.runs["r1"]["drive_mode"] = 3
     with pytest.raises(HostProtocolError):
         store.get_run("r1")
+
+
+@pytest.mark.parametrize(
+    "outcome", ["failed", "success", "changed", "unknown", "stripped", "invalid"]
+)
+def test_objective_dependencies_over_http(outcome):
+    host = _objective_host()
+    actions = [
+        _action(key, "write_file", {"path": f"src/{key}", "content": key})
+        for key in ["evidence", "report", "other"]
+    ]
+    edges = [[], ["evidence"], []]
+    for action, required in zip(actions, edges, strict=True):
+        action["requires_v1"] = required
+    if outcome == "stripped":
+        del actions[1]["requires_v1"]
+    if outcome == "invalid":
+        edges[1].append("report")
+    if outcome != "changed":
+        actions[0]["verified_input_version_v1"] = "file@v1"
+    host.decisions = [
+        {"kind": "act", "decision_id": "d1", "actions": actions, "dependencies_v1": edges},
+        {"kind": "finish", "decision_id": "d2"},
+    ]
+    replies = iter(
+        [
+            {"outcome": outcome, "error": "failed"}
+            if outcome in ("failed", "unknown")
+            else {"outcome": "completed"},
+            {"outcome": "completed"},
+            {"outcome": "completed"},
+        ]
+    )
+    host.behaviors["write_file"] = lambda: next(replies)
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.status_code == 200
+    calls = [path.split("/")[-2] for method, path in host.callback_log if path.endswith("/invoke")]
+    assert any(h.get("x-slimx-agent-dependencies") == "1" for _, h in host.callback_requests)
+    if outcome in ("stripped", "invalid"):
+        assert not calls and response.json()["status"] == "paused"
+    elif outcome == "unknown":
+        assert calls == ["evidence"] and response.json()["status"] == "paused"
+    elif outcome == "success":
+        assert calls == ["evidence", "report", "other"]
+    else:
+        assert calls == ["evidence", "other"]
+        assert host.steps["report"]["status"] == "skipped"
+        assert host.event_types("r1").count(contracts.STEP_SKIPPED) == 1
+        assert contracts.MANDATE_REFUSED not in host.event_types("r1")
+        assert (
+            host.decide_bodies[-1]["context"]["observations"][1]["reason_code"]
+            == "prerequisite_unmet"
+        )

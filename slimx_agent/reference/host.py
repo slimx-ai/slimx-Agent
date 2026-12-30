@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from slimx_agent import contracts
+from slimx_agent import contracts, dependencies
 from slimx_agent.actions import WRITE, ActionDescriptor, EffectLevel, Idempotency
 from slimx_agent.capabilities.base import ObservationSink, Pack
 from slimx_agent.capabilities.command import (
@@ -39,7 +39,7 @@ from slimx_agent.capabilities.command import (
     run_observed,
     runs_isolated,
 )
-from slimx_agent.capabilities.workspace import SKIPPED_DIRECTORIES, Workspace
+from slimx_agent.capabilities.workspace import SKIPPED_DIRECTORIES, Workspace, WorkspaceError
 from slimx_agent.mandate import Mandate
 from slimx_agent.native.ports import OBSERVATION_REF, ObservationReader, WorkspaceView
 from slimx_agent.objective import (
@@ -233,22 +233,31 @@ class StoreSink:
     """A :class:`~slimx_agent.objective.ProposalSink` that persists proposals as new pending
     steps in a reference store, in order."""
 
+    supports_dependencies_v1 = True
+
     def __init__(self, store: InMemoryRunStore) -> None:
         self._store = store
 
     def propose(
         self, run: RunRecord, decision_id: str, proposals: Sequence[Proposal], /
     ) -> list[StepRecord]:
-        return [
-            self._store.add_step(
-                run.id,
-                proposal.type,
-                proposal.arguments,
-                title=proposal.title,
-                decision_id=decision_id,
+        positions = [item.requires for item in proposals]
+        dependencies.validate_positions(positions)
+        bound = any(positions)
+        steps: list[StepRecord] = []
+        for proposal in proposals:
+            required = [steps[index - 1].id for index in proposal.requires]
+            steps.append(
+                self._store.add_step(
+                    run.id,
+                    proposal.type,
+                    proposal.arguments,
+                    title=proposal.title,
+                    decision_id=decision_id,
+                    meta={"requires_v1": required} if bound else None,
+                )
             )
-            for proposal in proposals
-        ]
+        return steps
 
 
 @dataclass(frozen=True)
@@ -394,6 +403,31 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         """A replay-safe action whose outcome was lost (a process stopped mid-action) runs again
         as a new attempt."""
         return self._store.set_step_state(step.id, "pending")
+
+    def prerequisite_version(self, run: RunRecord, producer: StepRecord, /) -> str | None:
+        """Only certify an input whose current bytes match the completed operation."""
+        if producer.type not in ("write_file", "read_file"):
+            return None
+        refs = producer.output_refs or {}
+        path = producer.arguments.get("path")
+        size = refs.get("bytes")
+        if not isinstance(path, str) or type(size) is not int or size < 0:
+            return None
+        expected = refs.get("sha256")
+        if producer.type == "read_file" and (
+            not expected or refs.get("coverage", "complete") != "complete"
+        ):
+            return None
+        try:
+            data, actual = self._workspace.read(path, size)
+        except (WorkspaceError, OSError):
+            return None
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        if producer.type == "write_file":
+            expected = (
+                "sha256:" + hashlib.sha256(producer.arguments["content"].encode()).hexdigest()
+            )
+        return digest if actual == size and digest == expected else None
 
     def claim(self) -> VerificationClaim:
         return VerificationClaim(

@@ -259,6 +259,8 @@ class HostClient:
         # A fresh mapping each time, so neither httpx nor an injected test/client adapter can
         # mutate the wrapper's immutable-by-convention request context.
         kwargs["headers"] = {**self._request_headers, PROTOCOL_HEADER: str(PROTOCOL_VERSION)}
+        if path.endswith("/decide"):
+            kwargs["headers"]["X-SlimX-Agent-Dependencies"] = "1"
         try:
             response = self._client.request(method, f"{_BASE_PATH}{path}", **kwargs)
         except Exception as exc:

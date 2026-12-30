@@ -89,6 +89,10 @@ class StepSnapshot:
         )
 
     @property
+    def requires_v1(self) -> object:
+        return self.raw.get("requires_v1")
+
+    @property
     def origin(self) -> object:
         """Legacy proposal provenance, when the host recorded it."""
         return self.raw.get("origin")
