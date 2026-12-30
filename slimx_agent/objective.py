@@ -154,17 +154,34 @@ def empty_workspace_search(
     it never proves that a file, requirement or executable is absent. Other read contracts,
     failed/skipped searches and malformed counts keep their ordinary outcome semantics.
     """
+    return _empty_read("search_files", "matches", descriptor, status, refs)
+
+
+def empty_workspace_listing(
+    descriptor: ActionDescriptor | None, status: str, refs: Mapping[str, Any] | None
+) -> bool:
+    """The workspace listing contract reported no entries, under the same strict reading."""
+    return _empty_read("list_files", "entries", descriptor, status, refs)
+
+
+def _empty_read(
+    name: str,
+    count: str,
+    descriptor: ActionDescriptor | None,
+    status: str,
+    refs: Mapping[str, Any] | None,
+) -> bool:
     return (
         descriptor is not None
-        and descriptor.name == "search_files"
+        and descriptor.name == name
         and descriptor.family == "workspace"
         and descriptor.capability == READ
         and descriptor.level == EffectLevel.L0
         and descriptor.derive is None
         and status == "completed"
-        and refs is not None
-        and type(refs.get("matches")) is int
-        and refs["matches"] == 0
+        and isinstance(refs, Mapping)
+        and type(refs.get(count)) is int
+        and refs[count] == 0
     )
 
 
@@ -427,7 +444,9 @@ class ObjectiveHost[RunT, StepT](Protocol):
     ``world_fingerprint(run) -> str | None`` lets an in-process host invalidate stale stall
     state when its world changes outside an action. It is sampled before a decision, after
     the decider returns, and after settled actions; action-caused changes alone do not reset
-    progress. Missing or unavailable fingerprints keep the existing outcome-based rule.
+    progress. It also says how long an empty ``list_files`` result stands: the same listing is
+    a repeat until a change is seen (across the read included), guidance or a new drive.
+    Missing or unavailable fingerprints keep the existing outcome-based rule.
     ``available_actions(run) -> Mapping[str, str | None]`` withholds actions from the decider
     (name to reason; ``None`` or an absent name means available), and
     ``observation_text(run, step) -> str | None`` is the transcript source: the host's bounded,
