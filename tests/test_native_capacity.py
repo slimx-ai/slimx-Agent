@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from test_native import ScriptedModel, _json
+from test_native import ScriptedModel, _calls, _json
 
 from slimx_agent.actions import ActionCatalog
 from slimx_agent.capabilities.workspace import READ_FILE, WRITE_FILE
@@ -38,6 +38,27 @@ def context(**kw):
 
 def text(request):
     return "\n".join(message.text for message in request.messages)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_one_fit_per_unchanged_request_at_assembly_and_completion(native):
+    seen = []
+    decider, model, _, _ = fixture(
+        capabilities=replace(LARGE, native_actions=native),
+        replies=[_calls(("finish", {"summary": "done"})) if native else _json(finish="done")],
+        request_fits=lambda request: seen.append(request) or True,
+    )
+    decider.decide(None, context())
+    assert len(model.requests) == 1
+    assert seen == [model.requests[0], model.requests[0]]
+
+
+def test_host_can_refuse_an_immutable_first_request_after_assembly():
+    checks = iter((True, False))
+    decider, model, _, _ = fixture(request_fits=lambda _: next(checks))
+    with pytest.raises(DeciderBudgetExhausted, match="no longer fits"):
+        decider.decide(None, context())
+    assert model.requests == []
 
 
 def test_complete_retained_source_when_it_fits():

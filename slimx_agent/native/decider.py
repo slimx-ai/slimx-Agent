@@ -1972,21 +1972,25 @@ def _fit(
             return accepts(fitted)
         return sum(weighted_size(m.text, chars_per_token) for m in fitted) <= limit
 
-    if len(fitted) == 2 and not fits():
+    # Completion gets a fresh verdict even after a successful assembly. Only
+    # another candidate needs another (potentially expensive) host measurement.
+    if fits():
+        return fitted
+    if len(fitted) == 2:
         raise DeciderBudgetExhausted("context", "The assembled request no longer fits.")
-    dropped = False
-    while not fits() and len(fitted) > 4:
-        del fitted[2:4]
-        dropped = True
-    if dropped:
+    if len(fitted) > 4:
+        while len(fitted) > 4:
+            del fitted[2:4]
+            if len(fitted) > 4 and fits():
+                break
         last = fitted[-1]
         fitted[-1] = ModelMessage(
             last.role,
             "(Earlier turns of this decision were dropped to fit.)\n" + last.text,
         )
-    for index in dict.fromkeys((1, len(fitted) - 1)):
         if fits():
-            break
+            return fitted
+    for index in dict.fromkeys((1, len(fitted) - 1)):
         original = fitted[index]
         # Feedback stays visible even when earlier optional evidence must yield.
         suffix = "\n\n" + closing if index == 1 and closing else ""
@@ -2010,12 +2014,12 @@ def _fit(
             original.role,
             best if best is not None else "(Earlier context omitted to fit.)" + suffix,
         )
-    if not fits():
-        raise DeciderBudgetExhausted(
-            "context",
-            "The required instructions and next turn do not fit the model's context.",
-        )
-    return fitted
+        if fits():
+            return fitted
+    raise DeciderBudgetExhausted(
+        "context",
+        "The required instructions and next turn do not fit the model's context.",
+    )
 
 
 _CUT: Final = "…"
