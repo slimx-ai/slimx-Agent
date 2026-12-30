@@ -305,6 +305,7 @@ CORE_MODULES = (
         ("planner.graph", set()),
         ("planner.prompt", set()),
         ("planner.references", set()),
+        ("planner.review", set()),
         ("planner.schema", {"pydantic"}),
         ("planning", set()),
         ("service", {"fastapi", "pydantic"}),

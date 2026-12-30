@@ -950,3 +950,107 @@ def test_annotation_prompt_and_copy_do_not_grant_another_attempts_write():
     apply.input_refs_json["carried_step_outputs"] = [str(uuid.uuid4())]
     with pytest.raises(ValueError, match="apply_annotations"):
         copied_input_refs(apply, {producer: 1}, carry=False)
+
+
+def test_review_tracks_implicit_obligations_through_drops_and_insertions():
+    proposal = {
+        "steps": [
+            {"type": "check_price", "title": "do not copy this", "prompt": "confidential"},
+            call("sensitive source"),
+            write("math.js", content="secret bytes"),
+            call("Explain", input_refs={"step_outputs": ["2"]}),
+        ]
+    }
+    expected = {"price": [1], "calculation": [2]}
+    with pytest.raises(planner.MissingEvidence) as exc:
+        planner.read_review(
+            request("build"), proposal, requirement_producers=expected, delivery="browser"
+        )
+    assert exc.value.missing == ("price",)
+    changes = exc.value.changes
+    assert (
+        changes[0].original,
+        changes[0].final,
+        changes[0].step_type,
+        changes[0].requirements,
+    ) == (1, None, "check_price", ("price",))
+    assert changes[1].final == 1 and changes[1].requirements == ("calculation",)
+    assert any(item.operation == "insert" and item.path == "index.html" for item in changes)
+    assert not any(
+        token in repr(changes) for token in ("sensitive", "secret", "confidential", "do not copy")
+    )
+    recovered = planner.read_review(
+        request("build"),
+        proposal,
+        requirement_producers=expected,
+        independently_verified=frozenset({"price"}),
+        delivery="browser",
+    )
+    assert recovered.plan.steps[3].input_refs == {"step_outputs": ["1"]}
+    assert recovered.plan.steps[0].title == "sensitive source"
+    assert recovered.producers == {"price": (), "calculation": (1,)}
+    proposal["steps"][-1]["input_refs"]["step_outputs"] = ["1"]
+    with pytest.raises(RetryablePlanValidationError, match="removed"):
+        planner.read_review(request("build"), proposal, delivery="browser")
+
+
+def test_legacy_repair_names_the_dropped_position_without_repeating_the_prompt():
+    value = planner.read(request(), {"steps": [{"type": "invented", "title": "private"}, call()]})
+    assert "1" in value.assumptions[-1] and "private" not in repr(value.assumptions)
+
+
+def test_review_distinguishes_library_page_and_graph_using_accepted_delivery():
+    raw = {"steps": [write("math.js")]}
+    for delivery, expected in [
+        ("library", ["math.js"]),
+        ("graph", ["math.js"]),
+        ("browser", ["math.js", "index.html"]),
+    ]:
+        reviewed = planner.read_review(
+            request("build", max_proposed_steps=1), raw, delivery=delivery
+        )
+        assert files(reviewed.plan) == expected
+        assert reviewed.plan.steps[-1].type == "package_artifact"
+    with pytest.raises(PlanValidationError, match="unadvertised"):
+        planner.read_review(request("build", tools=("write_file",)), raw, delivery="browser")
+    with pytest.raises(PlanValidationError, match="unadvertised"):
+        planner.read_review(
+            request(), {"steps": [{"type": "web_search", "title": "Search"}, call()]}
+        )
+    with pytest.raises(PlanValidationError, match="too many steps"):
+        planner.read_review(request(max_proposed_steps=274), {"steps": [call()] * 275})
+    assert len(planner.read_review(request(), {"steps": [call()] * 275}).plan.steps) == 275
+
+
+def test_review_does_not_transfer_an_annotation_to_the_wrong_step():
+    data = {
+        "steps": [
+            {"type": "made_up"},
+            call(params={"annotation_window": "selected"}),
+            {"type": "apply_annotations", "title": "Apply", "input_refs": {"step_outputs": ["2"]}},
+        ]
+    }
+    scope = request(tools=("model_call", "apply_annotations"))
+    reviewed = planner.read_review(scope, data)
+    assert reviewed.changes[-1].references == (1,)
+    assert reviewed.plan.steps[-1].input_refs == {"step_outputs": ["1"]}
+    with pytest.raises(ValueError, match="positions"):
+        planner.read_review(scope, data, requirement_producers={"source": [False]})
+    with pytest.raises(PlanValidationError, match="too many steps"):
+        planner.read_review(request(max_proposed_steps=2), data)
+
+
+def test_build_removal_invalidates_an_implicit_evidence_producer():
+    with pytest.raises(planner.MissingEvidence) as exc:
+        planner.read_review(
+            request("build"),
+            {"steps": [write("build.zip"), write("main.js")]},
+            requirement_producers={"report": [1]},
+        )
+    assert exc.value.changes[0].reason == "build_repair"
+    with pytest.raises(RetryablePlanValidationError, match="deliverable"):
+        planner.read_review(request("build"), {"steps": [call()]})
+    with pytest.raises(ValueError, match="delivery"):
+        planner.repair_build(plan(write("main.js")), delivery="typo")
+    with pytest.raises(PlanValidationError, match="at least"):
+        planner.read_review(request("build"), {"steps": []})

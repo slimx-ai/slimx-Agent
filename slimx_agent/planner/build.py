@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping, Sequence
+from typing import Literal
 
 from slimx_agent.planner.contract import BuildChecks
 from slimx_agent.planner.files import build_step_problem, file_interfaces, required_input_paths
 from slimx_agent.planner.references import rebind_step_outputs
 from slimx_agent.planner.schema import AgentPlan, AgentPlanStep, RetryablePlanValidationError
 from slimx_agent.tools import StepExecutionError
+
+type Delivery = Literal["browser", "library", "graph"]
 
 # Step types that create or change the deliverable's files. A build plan without one of these
 # cannot produce software, whatever its titles say.
@@ -158,6 +161,8 @@ def repair_build(
     initial_file_specs: bool = False,
     provided: Mapping[str, str] | None = None,
     add_page: bool = True,
+    delivery: Delivery | None = None,
+    _origins: list[int | None] | None = None,
 ) -> tuple[AgentPlan, list[str]]:
     """Deterministic build-plan repairs plus the problems that still need a new proposal.
 
@@ -183,6 +188,8 @@ def repair_build(
     shared names an existing file offers the writes (a file the member keeps).
     ``add_page=False`` adds no page: a reviewed Progressive document owns its file list.
     """
+    if delivery not in (None, "library", "browser", "graph"):
+        raise ValueError("unrecognized delivery")
     checks = checks or BuildChecks()
     plan = plan.model_copy(deep=True)  # the caller's plan stays as it was
     steps = list(plan.steps)
@@ -270,11 +277,17 @@ def repair_build(
     ]
     if (
         add_page
-        and not named_source
         and not saved_workflow
-        and any(path.endswith((".css", ".js", ".mjs")) for path in lower_paths)
         and not any(path.endswith((".html", ".htm")) for path in lower_paths)
-        and not any(path.rsplit("/", 1)[-1] == "package.json" for path in lower_paths)
+        and (
+            delivery == "browser"
+            or (
+                delivery is None
+                and not named_source
+                and any(path.endswith((".css", ".js", ".mjs")) for path in lower_paths)
+                and not any(path.rsplit("/", 1)[-1] == "package.json" for path in lower_paths)
+            )
+        )
     ):
         # A build is a browser app unless the goal says otherwise (the build prompt's own rule),
         # and its stylesheets and scripts need a page to open. A package.json marks a Node build,
@@ -418,6 +431,10 @@ def repair_build(
             # These exact-action tools discover their file set later. Their required inputs
             # remain authoritative at execution; planning cannot invent a staging manifest.
             staged_at_execution = True
+    if _origins is not None:
+        # Keep the exact same producer identities as positional reference repair.
+        original = {id(step): pos for step, pos in zip(plan.steps, _origins, strict=True)}
+        _origins[:] = [original.get(id(step)) for step in steps]
     problems.extend(rebind_step_outputs(plan.steps, steps))
     plan.steps = steps
     return plan, problems

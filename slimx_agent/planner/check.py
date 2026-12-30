@@ -21,7 +21,12 @@ from slimx_agent.planner.schema import (
 from slimx_agent.tools import StepExecutionError
 
 
-def repair_plan_data(data: object, *, reference_keys: Iterable[str] | None = None) -> object:
+def repair_plan_data(
+    data: object,
+    *,
+    reference_keys: Iterable[str] | None = None,
+    _origins: list[int | None] | None = None,
+) -> object:
     """Best-effort salvage of a small model's plan *before* strict validation: drop steps whose
     ``type`` isn't in the allowlist (rather than fail the whole plan — or, worse, run a mislabeled
     step) and fill an obviously-missing title. Non-dict input or a non-list ``steps`` is returned
@@ -49,9 +54,17 @@ def repair_plan_data(data: object, *, reference_keys: Iterable[str] | None = Non
     repaired: list[dict[str, Any]] = []
     # The planner numbers steps as it wrote them; a dropped step must not shift later references.
     kept: dict[int, int] = {}
+    notes: list[str] = []
     for position, raw in enumerate(steps, start=1):
-        if not isinstance(raw, dict) or raw.get("type") not in ALLOWED_STEP_TYPES:
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("type"), str)
+            or raw.get("type") not in ALLOWED_STEP_TYPES
+        ):
+            notes.append(f"Removed proposed step {position}. It had no supported action type.")
             continue
+        if _origins is not None:
+            _origins.append(position)
         kept[position] = len(repaired) + 1
         # Models (large ones included) often put the step text under an alias key instead of
         # `instruction` (and the step name under `name`). Adopt the first non-empty alias so a
@@ -81,7 +94,6 @@ def repair_plan_data(data: object, *, reference_keys: Iterable[str] | None = Non
             raw = {**raw, "params": params}
         repaired.append(raw)
     known = None if reference_keys is None else {*reference_keys, STEP_OUTPUTS_REF}
-    notes: list[str] = []
     for index, raw in enumerate(repaired):
         refs = raw.get("input_refs")
         if isinstance(refs, dict):
@@ -176,11 +188,17 @@ def validate_plan(
     return plan
 
 
-def read(request: PlanRequest, data: object) -> AgentPlan:
+def read(
+    request: PlanRequest, data: object, *, _origins: list[int | None] | None = None
+) -> AgentPlan:
     """The plan in a model's reply to ``request``, or a :class:`PlanValidationError` whose text is
     the feedback for another attempt. The model's own steps are counted here and nowhere else."""
+    raw = data.get("steps") if isinstance(data, dict) else None
+    limit = request.max_proposed_steps
+    if isinstance(raw, list) and limit is not None and len(raw) > limit:
+        raise PlanValidationError(f"Plan has too many steps ({len(raw)} > {limit})")
     return validate_plan(
-        repair_plan_data(data, reference_keys=request.reference_keys),
+        repair_plan_data(data, reference_keys=request.reference_keys, _origins=_origins),
         offered=request.offered_types,
         unavailable=request.unavailable,
         max_proposed_steps=request.max_proposed_steps,
