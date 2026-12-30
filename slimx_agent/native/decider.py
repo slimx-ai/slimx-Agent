@@ -1451,34 +1451,57 @@ class NativeDecider[RunT, StepT]:
             if state.mode == MODE_ACTIONS:
                 envelope = '{"name":"ask_member","arguments":{"question":"?"}}'
             minimum = math.ceil(len(envelope) / self._settings.chars_per_token)
-        ceiling = self._output_tokens
-        if ceiling is None:
-            return self._messages_once(context, state, new, offered)
-        if ceiling < minimum:
+        hard_cap = self._model.capabilities.max_output_tokens
+        if hard_cap is not None and hard_cap < minimum:
             raise DeciderBudgetExhausted("context", "the output allowance cannot hold one reply")
-        try:
-            return self._messages_once(context, state, new, offered)
-        except DeciderBudgetExhausted as error:
-            if error.limit != "context" or ceiling == minimum:
-                raise
-        # Try the smallest complete request before searching the feasible interval.
-        # Save the selection that actually fit, including the observation acknowledgements.
-        self._output_tokens = minimum
-        best = self._messages_once(context, state, new, offered)
-        low, high = minimum, ceiling
-        while high - low > 1:
-            candidate = (low + high) // 2
-            self._output_tokens = candidate
+        target = self._output_tokens
+        if target is not None:
+            target = max(minimum, target)
+        elif self._minimum_reply_tokens is not None:
+            # Unknown provider maximum is different from a hard ceiling of zero.
+            target = max(minimum, 1024)
+
+        def probe(tokens: int | None) -> _Assembly | None:
+            self._output_tokens = tokens
             try:
-                trial = self._messages_once(context, state, new, offered)
+                return self._messages_once(context, state, new, offered)
             except DeciderBudgetExhausted as error:
                 if error.limit != "context":
                     raise
+                return None
+
+        def capacity(selection: _Assembly) -> int:
+            return len(self._menu(offered, selection.menu_chars, state.mode)[0])
+
+        def select(tokens: int | None, selection: _Assembly) -> list[ModelMessage]:
+            self._output_tokens = tokens
+            self._menu_chars = selection.menu_chars
+            self._shown_observations = selection.shown_observations
+            self._shown_reads = selection.shown_reads
+            return selection.messages
+
+        initial = probe(target)
+        if initial is not None and capacity(initial) == len(offered):
+            return select(target, initial)
+        if target is None and self._request_fits is None and initial is not None:
+            return select(target, initial)
+
+        # A soft output preference must not hide a usable action. Test the smallest
+        # complete reply, then grow it while preserving the best measured menu.
+        self._output_tokens = minimum
+        best = self._messages_once(context, state, new, offered)
+        count = capacity(best)
+        if initial is not None and capacity(initial) >= count:
+            return select(target, initial)
+        low, high = minimum, target if target is not None else max(minimum, 1024) + 1
+        while high - low > 1:
+            candidate = (low + high) // 2
+            trial = probe(candidate)
+            if trial is None or capacity(trial) < count:
                 high = candidate
             else:
                 low, best = candidate, trial
-        self._output_tokens = low
-        return best
+        return select(low, best)
 
     def _messages_once(
         self,
@@ -1486,7 +1509,7 @@ class NativeDecider[RunT, StepT]:
         state: _State,
         new: Sequence[_New],
         offered: Sequence[ActionDescriptor],
-    ) -> list[ModelMessage]:
+    ) -> _Assembly:
         """Fit one complete request, including schemas, against one input/output budget.
         Objective, mandate and all accepted member guidance are mandatory. Optional evidence,
         observations and sources compete for the remaining space; there are no fixed per-file
@@ -1538,11 +1561,7 @@ class NativeDecider[RunT, StepT]:
                 f"{target} assembly units) cannot hold the required instructions and one action; "
                 "shorten the required input or give the model a larger context",
             )
-        # The decision's later requests declare their tools within the same share.
-        self._menu_chars = fits.menu_chars
-        self._shown_observations = fits.shown_observations
-        self._shown_reads = fits.shown_reads
-        return fits.messages
+        return fits
 
     def _weight(self, messages: Sequence[ModelMessage], specs: Sequence[ActionSpec]) -> int:
         """What a request weighs in the budget's units: its messages and declared tools."""

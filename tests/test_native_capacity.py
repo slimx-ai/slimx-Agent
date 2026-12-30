@@ -280,3 +280,40 @@ def test_fit_uses_the_reply_format_and_never_raises_the_callers_ceiling(ceiling,
         assert request.max_output_tokens == min(room, ceiling)
         assert "Implement the requested change" in text(request) and "read_file" in text(request)
     assert all(0 < req.max_output_tokens <= ceiling for req in attempts)
+
+
+@pytest.mark.parametrize(
+    "cap,minimum,room", [(4096, 1400, 3000), (None, 120, 768), (768, 900, 4096)]
+)
+def test_measured_reply_floor_uses_the_real_cap_even_without_a_default(cap, minimum, room):
+    def fits(request):
+        return request.max_output_tokens is not None and request.max_output_tokens <= room
+
+    decider, model, _, _ = fixture(
+        capabilities=replace(LARGE, max_output_tokens=cap),
+        minimum_reply_tokens=lambda _: minimum,
+        request_fits=fits,
+    )
+    if cap is not None and cap < minimum:
+        with pytest.raises(DeciderBudgetExhausted):
+            decider.decide(None, context())
+        assert not model.requests
+    else:
+        decider.decide(None, context())
+        assert minimum <= model.requests[0].max_output_tokens <= room
+
+
+def test_fitting_prefers_advertising_all_usable_actions_to_a_soft_output_target():
+    offered = ("read_file", "write_file")
+    wide, first, _, _ = fixture()
+    wide.decide(None, context(available_actions=offered))
+    available = len(text(first.requests[0])) + 439
+
+    def fits(request):
+        return len(text(request)) + request.max_output_tokens <= available
+
+    decider, model, _, _ = fixture(request_fits=fits)
+    decider.decide(None, context(available_actions=offered))
+    sent = model.requests[0]
+    assert len(text(sent)) == len(text(first.requests[0]))
+    assert sent.max_output_tokens == 439
