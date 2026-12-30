@@ -105,3 +105,36 @@ def evaluate(
         "",
         "no check result" if evidence is None else "check belongs to a different claim",
     )
+
+
+@dataclass(frozen=True)
+class VerificationFact:
+    """One current host record. The reference may be read only through the host reader."""
+
+    claim: VerificationClaim
+    evidence: VerificationEvidence | None
+    observation_ref: str | None = None
+
+    @property
+    def key(self) -> str:
+        return json.dumps([self.claim.requirement_id, self.claim.condition_id])
+
+    def progress(self, previous: Mapping[str, Any], readable: bool) -> dict[str, Any]:
+        credit = evaluate(self.claim, self.evidence)
+        available = readable or not self.observation_ref
+        current = credit.claim_digest == previous.get("digest")
+        repeated = current and credit.reference == previous.get("step")
+        status = credit.status if available else "unverified"
+        return {
+            "digest": credit.claim_digest,
+            "step": credit.reference,
+            "status": status,
+            "regressed": bool(
+                current
+                and status == "failed"
+                and (previous.get("status") == "passed" or previous.get("regressed"))
+            ),
+            "ref": self.observation_ref if available and credit.reference else None,
+            "unavailable": not available,
+            "delivered": bool(repeated and previous.get("delivered")),
+        }

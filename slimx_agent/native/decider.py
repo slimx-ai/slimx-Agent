@@ -119,6 +119,7 @@ from slimx_agent.objective import (
     ProposalSink,
     empty_workspace_search,
 )
+from slimx_agent.verification import VerificationFact
 
 STATE_VERSION: Final = 1
 _OPEN = "<<<OBSERVATION"
@@ -261,6 +262,8 @@ class _State:
     # drive stopped first: a budget, an interrupt, a refusal): shown with the next request,
     # whichever drive makes it. Kept until then.
     unshown: list[str] = field(default_factory=list)
+    # Acknowledging a message never settles a check. Only current host facts do.
+    checks: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def restore(cls, saved: Mapping[str, Any] | None, mode: str) -> _State:
@@ -277,6 +280,7 @@ class _State:
             log=list(saved.get("log", [])),
             earlier=dict(saved.get("earlier", {})),
             proposed=dict(saved.get("proposed", {})),
+            checks=dict(saved.get("checks_v1", {})),
             seen=list(saved.get("seen", [])),
             guidance=list(saved.get("guidance", [])),
             guidance_ids=list(saved.get("guidance_ids", [])),
@@ -320,6 +324,7 @@ class _State:
             "fingerprint": self.fingerprint,
             "reads": self.reads,
             "unshown": self.unshown[-_MAX_UNSHOWN:],
+            "checks_v1": self.checks,
         }
 
 
@@ -373,6 +378,8 @@ class NativeDecider[RunT, StepT]:
         request_fits: Callable[[ModelRequest], bool] | None = None,
         save_result: Callable[[RunT, str, str], None] | None = None,
         minimum_reply_tokens: Callable[[str], int] | None = None,
+        verification: Callable[[RunT, WorkspaceView | None], Sequence[VerificationFact]]
+        | None = None,
     ) -> None:
         if not objective.strip():
             raise ValueError("a native decider needs an objective")
@@ -388,6 +395,7 @@ class NativeDecider[RunT, StepT]:
         self._request_fits = request_fits
         self._minimum_reply_tokens = minimum_reply_tokens
         self._save_result = save_result
+        self._verification = verification
         self._output_tokens: int | None = None
         self._expandable_ceiling: int | None = None
         # The probe's answer for the current decision (taken at most once per decision, at every
@@ -436,6 +444,7 @@ class NativeDecider[RunT, StepT]:
             # earlier drive is shown as the latest content unless the host's view of the
             # workspace shows it unchanged.
             self._recheck_files(state)
+        self._refresh_checks(run, state, context.observations)
         new = self._ingest(state, context.observations)
         # The host's view now, whenever it has one: a fingerprint that moved since the last one
         # with no change the run knows of means something changed the workspace (a person, an
@@ -520,6 +529,9 @@ class NativeDecider[RunT, StepT]:
             # capability downgrade can assemble a different subset on its next request.
             state.unshown = [key for key in state.unshown if key not in self._shown_observations]
             state.reads = [item for item in state.reads if item not in self._shown_reads]
+            for check in state.checks.values():
+                if check["step"] in self._shown_observations:
+                    check["delivered"] = True
             for entry in state.log:
                 if str(entry.get("id")) not in state.unshown:
                     entry.pop("unshown_text", None)
@@ -885,6 +897,38 @@ class NativeDecider[RunT, StepT]:
 
     # --- state ----------------------------------------------------------------------------
 
+    def _refresh_checks(
+        self, run: RunT, state: _State, observations: Sequence[Observation]
+    ) -> None:
+        """Refresh credit from the host, never from model text or action novelty.
+        Persist only compact identities. Lost authority reopens the condition.
+        """
+        if self._verification is None:
+            current: dict[str, dict[str, Any]] = {
+                key: {**prior, "ref": None, "status": "unverified", "unavailable": True}
+                for key, prior in state.checks.items()
+            }
+        else:
+            current = {}
+            for fact in self._verification(run, self._current_view()):
+                if fact.key in current:
+                    raise DecisionFailed("Conflicting current verification records.")
+                current[fact.key] = fact.progress(
+                    state.checks.get(fact.key, {}), self._size(fact.observation_ref) is not None
+                )
+        state.checks = current
+        incoming = {str(item.action_id) for item in observations} - set(state.seen)
+        for item in current.values():
+            key = item["step"]
+            if (
+                key
+                and item["ref"]
+                and not item["delivered"]
+                and key not in state.unshown
+                and key not in incoming
+            ):
+                state.unshown.append(key)
+
     def _ingest(self, state: _State, observations: Sequence[Observation]) -> list[_New]:
         """Fold the engine's observations into the log; keep this turn's for display, after the
         ones folded in earlier that no request has carried yet (a drive stopped before)."""
@@ -947,6 +991,8 @@ class NativeDecider[RunT, StepT]:
                 text = self._observations.read(
                     ref, 0, size if self._request_fits is not None else min(size, self._budget())
                 )
+            if ref is not None and size is None and self._observations is not None:
+                text = ""  # A withdrawn reference never falls back to a cached body.
             if text and (ref is None or size is None):
                 # Without a readable store reference this bounded excerpt is the only way
                 # to carry an omitted observation after the engine's cursor advances.
@@ -965,16 +1011,30 @@ class NativeDecider[RunT, StepT]:
 
     def _undelivered(self, state: _State, key: str, observation: Observation | None) -> _New | None:
         """An observation folded into the log before that no request carried (``None`` when it
-        has left the log): its text from the engine when it gives it again, else from the
-        observation store. Shown whole (what the working set held then may have changed)."""
+        has left the log without a recoverable check): refresh the authorized reference
+        and never substitute an old body when access has been lost."""
         entry = next((each for each in state.log if each.get("id") == key), None)
         if entry is None:
-            return None
+            check = next(
+                (fact for fact in state.checks.values() if fact["step"] == key and fact["ref"]),
+                None,
+            )
+            if check is None:
+                return None
+            entry = {
+                "id": key,
+                "ref": check["ref"],
+                "status": check["status"],
+                "name": "verification",
+                "n": key,
+            }
         text = str(entry.get("unshown_text", ""))
         if observation is not None and observation.text is not None:
             text = observation.text.text
         ref = entry.get("ref")
         size = self._size(ref) if isinstance(ref, str) else None  # None: the store lost it
+        if isinstance(ref, str) and self._observations is not None and size is None:
+            text = ""
         if not text and isinstance(ref, str) and self._observations is not None and size:
             text = self._observations.read(
                 ref, 0, size if self._request_fits is not None else min(size, self._budget())
@@ -1261,7 +1321,7 @@ class NativeDecider[RunT, StepT]:
             return None
         try:
             return self._observations.size(ref)
-        except KeyError:
+        except (KeyError, PermissionError):
             return None
 
     def _strongest_mode(self) -> str:
@@ -1511,17 +1571,17 @@ class NativeDecider[RunT, StepT]:
         rules = _RULES
         if any("literal_text" in each.arguments_schema.get("properties", {}) for each in ordered):
             rules += _SOURCE_RULE
+        reply_format = _FORMATS[mode] + (
+            'Use "requires":[1] on a dependent action to require success of the first external action. '
+            if mode == MODE_JSON and getattr(self._sink, "supports_dependencies_v1", False)
+            else ""
+        )
         fixed = [
             rules,
             "## Objective",
             _MANDATE_HEADING,
             "## Reply format",
-            _FORMATS[mode]
-            + (
-                'Use "requires":[1] on a dependent action to require success of the first external action. '
-                if mode == MODE_JSON and getattr(self._sink, "supports_dependencies_v1", False)
-                else ""
-            ),
+            reply_format,
             "## Actions",
             tools,
             _NOTES_HEADING,
@@ -1612,12 +1672,7 @@ class NativeDecider[RunT, StepT]:
             clip(summary, mandate_chars),
             *guidance,
             "## Reply format",
-            _FORMATS[mode]
-            + (
-                'Use "requires":[1] on a dependent action to require success of the first external action. '
-                if mode == MODE_JSON and getattr(self._sink, "supports_dependencies_v1", False)
-                else ""
-            ),
+            reply_format,
             "## Actions",
             tools,
         ]
@@ -1699,6 +1754,21 @@ class NativeDecider[RunT, StepT]:
     def _closing(self, context: DecisionContext, state: _State) -> list[str]:
         """The lines that end every request: what the last decisions came to, and the ask."""
         lines: list[str] = []
+        if state.checks:
+            lines.append("Current host checks. A failed or unverified condition remains open.")
+            for key, check in state.checks.items():
+                status = str(check["status"])
+                if check["unavailable"]:
+                    status += " (observation unavailable)"
+                elif check["regressed"]:
+                    status += " (regressed)"
+                if check.get("ref"):
+                    status += " ref=" + json.dumps(check["ref"])
+                lines.append(f"{key} {status}")
+            if context.reflection:
+                lines.append(
+                    "Target the unresolved condition with new evidence, or ask for help and report the gap."
+                )
         _deprioritized, hint = self._adaptation(context, state)
         if hint:
             lines.append(hint)

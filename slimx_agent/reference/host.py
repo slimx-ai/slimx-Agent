@@ -56,7 +56,12 @@ from slimx_agent.objective import (
 from slimx_agent.reference.state import GuidanceInbox, UsageMeter
 from slimx_agent.reference.store import InMemoryRunStore, RunRecord, StepRecord
 from slimx_agent.tools import StepExecutionError
-from slimx_agent.verification import VerificationClaim, VerificationEvidence, evaluate
+from slimx_agent.verification import (
+    VerificationClaim,
+    VerificationEvidence,
+    VerificationFact,
+    evaluate,
+)
 
 ORIGIN_CHECK: Final = "check"
 FINISH_CHECK: Final = "finish_check"
@@ -314,6 +319,7 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         self._objective = objective or mandate.brief_digest
         self._inputs = tuple((check_inputs or {}).items())
         self._checker_id = json.dumps([self._check, runner_ref, check_revision])
+        self._checks: dict[str, list[StepRecord]] = {}
         self._guidance = guidance or GuidanceInbox()
         self._meter = usage
         self.decision_budget_limit = decision_budget_limit
@@ -429,29 +435,43 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
             )
         return digest if actual == size and digest == expected else None
 
-    def claim(self) -> VerificationClaim:
+    def claim(self, subject: str | None = None) -> VerificationClaim:
         return VerificationClaim(
             "objective",
             "finish",
             self._objective,
             self._mandate.brief_digest,
             self._checker_id,
-            workspace_digest(self._workspace),
+            subject or workspace_digest(self._workspace),
             self._inputs,
         )
 
-    def evaluation(self, run: RunRecord) -> CheckEvaluation:
-        claim = self.claim()
+    def _check_rows(self, run: RunRecord) -> list[StepRecord]:
+        # The reference store updates rows in place. Rebuild once after opening a
+        # journal, then track the checks we queue without rescanning all actions.
+        if run.id not in self._checks:
+            self._checks[run.id] = [
+                step
+                for step in self._store.get_steps(run.id)
+                if step.origin == ORIGIN_CHECK and step.type == FINISH_CHECK
+            ]
+        return self._checks[run.id]
+
+    def progress(self, run: RunRecord, view: WorkspaceView | None) -> tuple[VerificationFact, ...]:
+        if not self._check_rows(run):
+            return ()
+        result = self.evaluation(run, view.fingerprint if view else "unknown")
+        refs = (result.last.output_refs or {}) if result.last else {}
+        return (VerificationFact(result.claim, result.evidence, refs.get(OBSERVATION_REF)),)
+
+    def evaluation(self, run: RunRecord, subject: str | None = None) -> CheckEvaluation:
+        claim = self.claim(subject)
         current = claim.digest
         last: StepRecord | None = None
         completed = 0
         consecutive = 0
-        for step in self._store.get_steps(run.id):
-            if (
-                step.origin != ORIGIN_CHECK
-                or step.type != FINISH_CHECK
-                or step.status not in _SETTLED
-            ):
+        for step in self._check_rows(run):
+            if step.status not in _SETTLED:
                 continue
             if (
                 step.meta.get("claim_digest") != current
@@ -493,7 +513,7 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         # only within the existing per-content allowance.
         spent = result.consecutive >= MAX_CHECK_RUNS
         if not own and not spent:
-            self._store.add_step(
+            queued = self._store.add_step(
                 run.id,
                 FINISH_CHECK,
                 {},
@@ -507,6 +527,7 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
                     "claim": result.claim.to_json(),
                 },
             )
+            self._check_rows(run).append(queued)
             return FinishVerdict(
                 False, "verification queued: the finish check runs first", deferred=True
             )

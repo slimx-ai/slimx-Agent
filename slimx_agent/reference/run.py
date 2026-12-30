@@ -602,6 +602,7 @@ def _run(
         settings=settings,
         check=check_argv,
         workspace=lambda: workspace_view(root),
+        verification=lambda run, view: host.progress(run, view) if check_argv else (),
     )
     host = ReferenceHost(
         state.store,

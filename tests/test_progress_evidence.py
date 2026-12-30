@@ -364,3 +364,117 @@ def test_partial_search_survives_clipped_metadata_and_restart():
         shown = _user(model.requests[-1])
         assert "partial" in shown and "byte_limit" in shown
         assert "empty_search_content" not in checkpoints.load("r")["log"][0]
+
+
+@pytest.mark.parametrize("entries", [1, 60])
+@pytest.mark.parametrize("after_answer", [True, False])
+@pytest.mark.parametrize("revoked", [True, False])
+def test_failure_outlives_the_narrative_and_remains_owed_until_it_passes(
+    entries, after_answer, revoked
+):
+    from slimx_agent.model import ModelRefused
+    from slimx_agent.native import MemoryCheckpoints, MemoryObservations, StrategySettings
+    from slimx_agent.verification import VerificationClaim, VerificationEvidence, VerificationFact
+
+    observations, checkpoints = MemoryObservations(), MemoryCheckpoints()
+    ref = observations.put("PRIVATE unreachable customer total")
+    claim = VerificationClaim("invoice", "total", "Total is 9", "v1", "check-total", "panel@v1")
+    fact = VerificationFact(claim, VerificationEvidence(claim.digest, "failed", "a1"), ref)
+    batch = (
+        Observation("a1", "check_total", "completed", {"observation": ref}),
+        *(
+            Observation(f"n{i}", "list_files", "completed", {"entries": i})
+            for i in range(entries + 1)
+        ),
+    )
+    model = ScriptedModel(
+        [
+            finish("actions") if after_answer else ModelRefused("interrupted"),
+            finish("actions"),
+            finish("actions"),
+        ],
+        MODES["actions"],
+    )
+
+    def decide(items):
+        decider = _decider(
+            model,
+            [],
+            checkpoints=checkpoints,
+            observations=observations,
+            settings=StrategySettings(log_entries=entries),
+            verification=lambda run, view: (fact,),
+        )
+        decider.decide("run", _context([], observations=items))
+        return _user(model.requests[-1])
+
+    decide(batch)
+    held = checkpoints.load("r")
+    assert not any(e["id"] == "a1" for e in held["log"])
+    assert "PRIVATE" not in repr(held)
+    if revoked:
+        observations = MemoryObservations()
+    shown = decide(())
+    assert "invoice" in shown and "total" in shown
+    if revoked:
+        assert "unavailable" in shown and "PRIVATE" not in shown
+    else:
+        assert "failed" in shown and ref in shown
+        assert ("PRIVATE" in shown) is not after_answer
+    repeated = decide(batch[:1])
+    assert "PRIVATE" not in repeated and "invoice" in repeated
+    assert len(checkpoints.load("r")["checks_v1"]) == 1
+
+
+def test_newer_failure_reopens_earned_credit_and_changed_subject_receives_none():
+    from slimx_agent.native import MemoryCheckpoints
+    from slimx_agent.verification import VerificationClaim, VerificationEvidence, VerificationFact
+
+    checkpoints = MemoryCheckpoints()
+    claim = VerificationClaim("invoice", "total", "Total is 9", "v1", "check-total", "panel@v1")
+    model = ScriptedModel([finish("actions")] * 4, MODES["actions"])
+
+    def decide(current, result):
+        decider = _decider(
+            model,
+            [],
+            checkpoints=checkpoints,
+            verification=lambda run, view: (VerificationFact(current, result),),
+        )
+        decider.decide("run", _context([], reflection="no_progress"))
+        return _user(model.requests[-1])
+
+    passed = VerificationEvidence(claim.digest, "passed", "a1")
+    assert "passed" in decide(claim, passed)
+    assert "regressed" in decide(claim, VerificationEvidence(claim.digest, "failed", "a2"))
+    assert "unverified" in decide(replace(claim, subject_id="panel@v2"), passed)
+    assert "passed" in decide(claim, passed)
+
+
+def test_missing_reader_reopens_the_condition_without_using_stale_inline_text():
+    from slimx_agent.model import ModelRefused
+    from slimx_agent.native import MemoryCheckpoints, MemoryObservations
+    from slimx_agent.objective import DecisionFailed, UntrustedText
+    from slimx_agent.verification import VerificationClaim, VerificationEvidence, VerificationFact
+
+    observations, checkpoints = MemoryObservations(), MemoryCheckpoints()
+    ref = observations.put("private")
+    claim = VerificationClaim("invoice", "total", "Original", "v1", "check-total", "panel@v1")
+    fact = VerificationFact(claim, VerificationEvidence(claim.digest, "passed", "a1"), ref)
+    model = ScriptedModel([ModelRefused("interrupted"), finish("actions")], MODES["actions"])
+    obs = Observation("a1", "external", "completed", {"observation": ref}, UntrustedText("private"))
+    ctx = _context([], observations=(obs,))
+    with pytest.raises(DecisionFailed, match="Conflicting"):
+        _decider(model, [], verification=lambda run, view: (fact, fact)).decide("run", ctx)
+    _decider(
+        model,
+        [],
+        observations=observations,
+        checkpoints=checkpoints,
+        verification=lambda run, view: (fact,),
+    ).decide("run", ctx)
+    _decider(model, [], observations=MemoryObservations(), checkpoints=checkpoints).decide(
+        "run", ctx
+    )
+    shown = _user(model.requests[-1])
+    assert "private" not in shown and "unverified" in shown
