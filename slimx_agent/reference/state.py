@@ -30,7 +30,7 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from slimx_agent import contracts
 from slimx_agent.capabilities.notes import Note
@@ -42,8 +42,11 @@ from slimx_agent.model import (
     ModelReply,
     ModelRequest,
 )
-from slimx_agent.objective import Guidance
+from slimx_agent.objective import Guidance, Usage
 from slimx_agent.reference.store import InMemoryRunStore
+
+if TYPE_CHECKING:
+    from slimx_agent.reference.reservations import StrictBudget
 
 _REF = re.compile(r"^obs-[0-9]{1,9}$")
 PRIVATE_FILE = 0o600
@@ -152,7 +155,13 @@ CONFIG_FIELDS = ("run_id", "objective", "mandate", "check", "max_model_calls")
 # Fields added later (the host runner's reference and the isolation it attested when the run
 # started or a member last revised it): covered whenever present, so a configuration written
 # by an earlier version keeps its digest.
-OPTIONAL_CONFIG_FIELDS = ("runner", "runner_isolated", "check_inputs", "check_revision")
+OPTIONAL_CONFIG_FIELDS = (
+    "runner",
+    "runner_isolated",
+    "check_inputs",
+    "check_revision",
+    "strict_budget_id",
+)
 # The payload keys of the state digest and of the whole configuration on ``agent.run.created``,
 # ``agent.run.resumed``, ``agent.mandate.revised`` and ``agent.budget.revised``: the journal is
 # the record, ``run.json`` its copy.
@@ -484,6 +493,8 @@ class UsageMeter:
         self.cost: float | None = float(cost) if isinstance(cost, int | float) else None
 
         self.purposes: dict[str, int] = dict(saved.get("purposes", {}))
+        self.budget_id: str = saved.get("strict_budget_id", "")
+        self.owner: str = saved.get("strict_owner", "")
         # A reservation found on disk is a call of unknown usage. It stays charged.
         self.pending = ""
 
@@ -533,6 +544,8 @@ class UsageMeter:
                 "tokens": None if self.pending else self.tokens,
                 "cost": None if self.pending else self.cost,
             }
+            if self.budget_id:
+                saved.update(strict_budget_id=self.budget_id, strict_owner=self.owner)
             write_atomically(self.path, json.dumps(saved))
 
 
@@ -645,6 +658,9 @@ class MeteredModel:
     and output tokens: a model that reports only one of them stops the run the same way, since
     counting half the usage would let the budget be exceeded.
 
+    Legacy caps on reported spend are advisory. A host supplying a ``strict_budget``
+    instead reserves an explicit upper bound on the final request before each call.
+
     ``usage_lost`` names a usage record that should exist and does not (the journal shows the
     model was called): no budgeted call is made, since what was already spent is unknown."""
 
@@ -657,6 +673,8 @@ class MeteredModel:
         max_cost: float | None = None,
         max_calls: int | None = None,
         usage_lost: str = "",
+        strict_budget: StrictBudget | None = None,
+        owner: str = "",
     ) -> None:
         self._model = model
         self.meter = meter
@@ -664,6 +682,33 @@ class MeteredModel:
         self._max_cost = max_cost
         self._max_calls = max_calls
         self._usage_lost = usage_lost
+        self._strict = strict_budget
+        if meter.budget_id and (
+            strict_budget is None
+            or strict_budget.id != meter.budget_id
+            or (owner and meter.owner != owner)
+        ):
+            raise ValueError("the strict budget or its owner changed")
+        if strict_budget is not None:
+            if not meter.budget_id and meter.calls:
+                raise ValueError("cannot move advisory usage to a strict budget")
+            meter.budget_id = strict_budget.id
+            meter.owner = owner or meter.owner or uuid.uuid4().hex
+            self._sync_budget()
+
+    def _sync_budget(self) -> tuple[str, str] | None:
+        # The durable root is authoritative. A failed usage.json write or a lost
+        # acknowledgement can always be recovered from this child's receipts.
+        assert self._strict is not None
+        state = self._strict.snapshot(self.meter.owner)
+        self.meter.purposes = state.purposes
+        self.meter.calls = sum(state.purposes.values())
+        self.meter.tokens = state.used.tokens
+        self.meter.cost = state.used.cost
+        self.meter.save()
+        if state.pending:
+            return state.pending_unit, f"reconcile strict attempt {state.pending[0]}"
+        return None
 
     @property
     def capabilities(self) -> ModelCapabilities:
@@ -671,6 +716,8 @@ class MeteredModel:
 
     def budget_limit(self) -> tuple[str, str] | None:
         """Check cumulative spend before strategy entry and again on every physical call."""
+        if self._strict is not None and (hold := self._sync_budget()):
+            return hold
         for name, limit, spent in (
             ("model_calls", self._max_calls, self.meter.calls),
             ("tokens", self._max_tokens, self.meter.tokens),
@@ -694,6 +741,18 @@ class MeteredModel:
         hold = self.budget_limit()
         if hold is not None:
             raise ModelRefused(hold[1], limit=hold[0])
+        if self._strict is not None:
+            try:
+                return self._strict.send(
+                    self._model,
+                    request,
+                    owner=self.meter.owner,
+                    local=Usage(self._max_tokens, self._max_cost),
+                    max_calls=self._max_calls,
+                    abandoned=lambda: self.meter.abandoned,
+                )
+            finally:
+                self._sync_budget()
         if self._max_tokens is not None:
             # Usage is known only after a call, so a call that starts under the budget can end
             # past it (it completes and is counted). A call whose input alone, estimated, would

@@ -281,6 +281,7 @@ CORE_MODULES = (
         ("reference.cli", set()),
         ("reference.host", set()),
         ("reference.run", set()),
+        ("reference.reservations", set()),
         ("reference.state", set()),
         ("reference.store", set()),
         # The model adapter imports its library only when used, so the module itself needs

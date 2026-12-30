@@ -46,6 +46,7 @@ from slimx_agent.reference.host import (
     workspace_fingerprint,
     workspace_view,
 )
+from slimx_agent.reference.reservations import StrictBudget
 from slimx_agent.reference.state import (
     DEFAULT_CALL_SECONDS,
     DeadlineModel,
@@ -311,6 +312,7 @@ def run_objective(
     record_prompts: bool = False,
     guidance: GuidanceInbox | None = None,
     max_model_calls: int | None = None,
+    strict_budget: StrictBudget | None = None,
     started_by: str = "run_objective",
     announce: Callable[[str], None] | None = None,
     call_seconds: float = DEFAULT_CALL_SECONDS,
@@ -338,6 +340,10 @@ def run_objective(
     recorded as ``agent.mandate.revised``. ``started_by`` names who resumed the run, on
     ``agent.run.resumed``.
 
+    Supply the same ``strict_budget`` at creation and resume to enforce a shared
+    pre-send cap in addition to the mandate. Legacy token and cost checks alone
+    are advisory and may be exceeded by the final call.
+
     ``mandate``: what the run may do (default :func:`reference_mandate`; on resume, the stored
     one, and a given mandate replaces it as a member's revision). ``runner`` enables
     ``run_command``; ``check`` (one command, run through the runner) verifies a finish.
@@ -348,6 +354,8 @@ def run_objective(
     if not objective:
         raise ValueError("an objective is required")
     root = Workspace(workspace)
+    if strict_budget is not None and _within(strict_budget.path, root.root):
+        raise ValueError("the strict budget ledger must be outside the workspace")
     state = _open_state(state_dir, root.root)
     try:
         return _run(
@@ -365,6 +373,7 @@ def run_objective(
             record_prompts=record_prompts,
             guidance=guidance,
             max_model_calls=max_model_calls,
+            strict_budget=strict_budget,
             started_by=started_by,
             announce=announce,
             call_seconds=call_seconds,
@@ -390,6 +399,7 @@ def _run(
     record_prompts: bool,
     guidance: GuidanceInbox | None,
     max_model_calls: int | None,
+    strict_budget: StrictBudget | None,
     started_by: str,
     announce: Callable[[str], None] | None,
     call_seconds: float,
@@ -410,6 +420,8 @@ def _run(
         stored, notice = settle_config(state.directory, state.store, existing[0].id)
         if notice:
             notices.append(notice)
+        if stored.get("strict_budget_id") != (strict_budget.id if strict_budget else None):
+            raise ValueError("resume requires the original strict budget")
         if stored.get("objective") != objective:
             raise ValueError("the objective differs from the run being resumed")
         if check is None and stored.get("check"):
@@ -485,6 +497,8 @@ def _run(
         "runner": reference,
         "runner_isolated": isolated,
     }
+    if strict_budget is not None:
+        config["strict_budget_id"] = strict_budget.id
     if check_inputs is not None:
         config["check_inputs"] = dict(check_inputs)
     if check_revision is not None:
@@ -586,9 +600,14 @@ def _run(
         max_tokens=mandate.budgets.max_tokens,
         max_cost=mandate.budgets.max_cost,
         max_calls=max_model_calls,
+        strict_budget=strict_budget,
+        owner=run.id,
         usage_lost=(
             f"the usage record is missing but the journal shows {decided} decisions already made"
-            if usage_path is not None and decided and not usage_path.exists()
+            if strict_budget is None
+            and usage_path is not None
+            and decided
+            and not usage_path.exists()
             else ""
         ),
     )
@@ -619,6 +638,11 @@ def _run(
         decision_budget_limit=port.budget_limit,
         interrupted=lambda: bool(getattr(runner, "interrupted", False)),
     )
+    advisory = ""
+    if strict_budget is None and (
+        mandate.budgets.max_tokens is not None or mandate.budgets.max_cost is not None
+    ):
+        advisory = "Token and cost limits are advisory. A final call may cross a limit."
     if announce is not None:
         withheld = host.available_actions(run)
         announce(
@@ -626,9 +650,12 @@ def _run(
                 mandate_for(run),
                 [d for d in catalog.descriptors if not withheld.get(d.name)],
                 run_grants=policies.granted_tools(run),
-                # The meter stops a run whose model does not report what a usage budget
-                # needs, so both usage budgets hold here.
                 enforced_budgets=("tokens", "cost"),
+            )
+            + (
+                "\n" + strict_budget.summary()
+                if strict_budget
+                else ("\n" + advisory if advisory else "")
             )
         )
     try:
@@ -647,6 +674,10 @@ def _run(
         verified=outcome.verified and proof is not None and proof.evidence.status == "passed",
     )
     evidence = (*notices, *_evidence(state, final, root, meter, proof))
+    if strict_budget is not None:
+        evidence += (strict_budget.summary(),)
+    elif advisory:
+        evidence += (advisory,)
     if outcome.resumable:
         evidence += (_budget_left(outcome, mandate.budgets, meter, max_model_calls),)
     return replace(outcome, evidence=evidence)
@@ -671,6 +702,7 @@ def _budget_left(
         f"{of(outcome.decisions, budgets.max_decisions)}, model calls "
         f"{of(meter.calls, max_calls)}{abandoned}, tokens "
         f"{of(meter.tokens if meter.tokens is not None else ('unknown' if meter.calls else 0), budgets.max_tokens)}; "
+        f"cost {of(meter.cost if meter.cost is not None else ('unknown' if meter.calls else 0), budgets.max_cost)}; "
         f"wall time is {budgets.max_wall_seconds} s per execution"
     )
 
