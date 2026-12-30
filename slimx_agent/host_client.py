@@ -291,6 +291,22 @@ class HostClient:
         data = self._request("GET", f"/runs/{_segment(run_id)}/steps")
         return _expect_object_list(data, "step list")
 
+    def read_plan(self, run_id: HostId) -> dict[str, Any]:
+        return _expect_object(
+            self._request("GET", f"/runs/{_segment(run_id)}/plan-window"), "plan window"
+        )
+
+    def complete_plan(self, run_id: HostId, revision: str) -> bool:
+        data = _expect_object(
+            self._request(
+                "POST", f"/runs/{_segment(run_id)}/plan-completion", json={"revision": revision}
+            ),
+            "plan completion",
+        )
+        if set(data) != {"completed"} or type(data["completed"]) is not bool:
+            raise HostProtocolError("invalid plan completion acknowledgement")
+        return bool(data["completed"])
+
     def get_step(self, step_id: HostId) -> dict[str, Any] | None:
         data = self._request("GET", f"/steps/{_segment(step_id)}", allow_404=True)
         if isinstance(data, _NotFound):

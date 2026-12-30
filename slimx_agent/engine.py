@@ -138,6 +138,7 @@ from slimx_agent.store import (
     EventPayload,
     HostId,
     OutputRefs,
+    PlanWindow,
     RunStore,
     RunView,
     StepView,
@@ -366,13 +367,39 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     # the action log and takes the first action that is not yet settled. Termination is
     # structural: every pass settles or re-parks an action, asks the decider (bounded by the
     # stop conditions and the engine ceilings), or exits.
+    read_plan = getattr(store, "read_plan", None) if objective is None else None
+    complete_plan = getattr(store, "complete_plan", None) if read_plan is not None else None
     while True:
         current = store.get_run(run.id)
         if current is not None and current.status in ("paused", "cancelled"):
             yield from drain()
             return
-        steps = store.get_steps(run.id)
-        step = next((s for s in steps if s.status not in settled), None)
+        window: PlanWindow[StepT] | None = (
+            read_plan(current or run)
+            if read_plan is not None and complete_plan is not None
+            else None
+        )
+        if window is None:
+            steps = store.get_steps(run.id)
+            step = next((s for s in steps if s.status not in settled), None)
+        else:
+            if not isinstance(window, PlanWindow):
+                raise DriveConfigurationError("malformed incremental plan read")
+            steps, step = [], window.step
+            if step is None:
+                if current is None or current.status in TERMINAL_RUN_STATUSES:
+                    yield from drain()
+                    return
+                assert complete_plan is not None
+                committed = complete_plan(current, window.revision)
+                if type(committed) is not bool:
+                    raise DriveConfigurationError("malformed plan completion acknowledgement")
+                if not committed:
+                    continue
+                if on_run_end is not None:
+                    on_run_end(current, "completed")
+                yield from drain()
+                return
         if step is None:
             if objective is None:
                 break  # the fixed plan decider: every planned row is done — complete the run
@@ -428,7 +455,9 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
         # skipped whatever would do none. Exhaustion is an honest PAUSE (event with the reason,
         # then the paused status), never a silent truncation: the user raises the budget and
         # re-executes, or accepts the partial result.
-        budget_reason = _budget_exhausted_reason(current or run, steps, drive_started)
+        budget_reason = _budget_exhausted_reason(
+            current or run, steps, drive_started, executed=window.executed if window else None
+        )
         if budget_reason is not None:
             store.append_event(
                 run.id, contracts.BUDGET_EXHAUSTED, payload={"reason": budget_reason}
@@ -2195,7 +2224,7 @@ def _run_failure_reported[RunT: RunView, StepT: StepView](
 
 
 def _budget_exhausted_reason(
-    run: RunView, steps: Sequence[StepView], drive_started: float
+    run: RunView, steps: Sequence[StepView], drive_started: float, *, executed: int | None = None
 ) -> str | None:
     """Why the run's budget forbids executing the next step, or ``None`` while within budget.
 
@@ -2205,7 +2234,8 @@ def _budget_exhausted_reason(
     ``budget_max_wall_seconds`` is wall clock for THIS drive only (a resume starts fresh)."""
     max_steps = getattr(run, "budget_max_steps", None)
     if isinstance(max_steps, int) and max_steps > 0:
-        executed = sum(1 for s in steps if s.status in ("completed", "failed"))
+        if executed is None:
+            executed = _executed(steps)
         if executed >= max_steps:
             return f"step budget reached ({executed}/{max_steps} steps executed)"
     max_wall = getattr(run, "budget_max_wall_seconds", None)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import enum
 from collections.abc import Hashable, Sequence
+from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 # A host-chosen identity value (a UUID in-process, a string over the standalone wire). The
@@ -86,6 +87,28 @@ class StepView(Protocol):
 
     @property
     def requires_approval(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class PlanWindow[StepT: StepView]:
+    """Optional read_plan(run) result. None from the method selects the legacy list read.
+
+    The first non-completed, non-skipped row and executed count belong to one view. The
+    paired complete_plan(run, revision) commits completion and its event together only if
+    the plan is still empty and the worker still owns the run. False means read again.
+    """
+
+    step: StepT | None
+    executed: int
+    revision: str
+
+    def __post_init__(self) -> None:
+        if type(self.executed) is not int or self.executed < 0:
+            raise ValueError("invalid executed count")
+        if not isinstance(self.revision, str) or not self.revision:
+            raise ValueError("invalid plan revision")
+        if self.step is not None and self.step.status in ("completed", "skipped"):
+            raise ValueError("unexpected settled step")
 
 
 class RunStore[RunT: RunView, StepT: StepView, ContextT](Protocol):

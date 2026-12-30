@@ -13,6 +13,7 @@ observation text; see :mod:`slimx_agent.reference.state` for what else the refer
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import uuid
@@ -21,7 +22,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from slimx_agent.store import UNSET, EventPayload, HostId, OutputRefs, UnsetType
+from slimx_agent import contracts
+from slimx_agent.store import UNSET, EventPayload, HostId, OutputRefs, PlanWindow, UnsetType
 
 
 @dataclass
@@ -66,6 +68,13 @@ class InMemoryRunStore:
         self._steps: dict[str, list[StepRecord]] = {}
         self._by_id: dict[str, StepRecord] = {}
         self._events: dict[str, list[EventPayload]] = {}
+        # An action may reopen below the frontier. Keep its immutable position separate
+        # from status, since each step object is updated in place, including during replay.
+        self._positions: dict[str, int] = {}
+        self._states: dict[str, str] = {}
+        self._unsettled: dict[str, list[int]] = {}
+        self._executed: dict[str, int] = {}
+        self._revision: dict[str, int] = {}
 
     # --- host helpers -------------------------------------------------------------------------
 
@@ -122,6 +131,36 @@ class InMemoryRunStore:
     def get_steps(self, run_id: HostId) -> list[StepRecord]:
         return list(self._steps.get(str(run_id), []))
 
+    def read_plan(self, run: RunRecord) -> PlanWindow[StepRecord]:
+        key = run.id
+        pending = self._unsettled.get(key, [])
+        while pending and self._steps[key][pending[0]].status in ("completed", "skipped"):
+            heapq.heappop(pending)
+        first = self._steps[key][pending[0]] if pending else None
+        return PlanWindow(first, self._executed.get(key, 0), str(self._revision.get(key, 0)))
+
+    def complete_plan(self, run: RunRecord, revision: str) -> bool:
+        # Single writer under the reference host's run lock. The journal stores both
+        # facts in one record so a torn append cannot leave a terminal run without its event.
+        if self._runs[run.id].status != "running" or revision != str(self._revision.get(run.id, 0)):
+            return False
+        if self.read_plan(run).step is not None:
+            return False
+        event: EventPayload = {
+            "sequence": self.next_sequence(run.id),
+            "type": contracts.RUN_COMPLETED,
+            "run_id": run.id,
+            "agent_step_id": None,
+            "payload_json": {},
+        }
+        self._put_completion(event)
+        return True
+
+    def _put_completion(self, event: EventPayload) -> None:
+        key = str(event["run_id"])
+        self._runs[key].status = "completed"
+        self._events[key].append(event)
+
     def get_step(self, step_id: HostId) -> StepRecord | None:
         return self._by_id.get(str(step_id))
 
@@ -172,7 +211,7 @@ class InMemoryRunStore:
         return len(self._events.get(str(run_id), [])) + 1
 
     def drained_events(self, run_id: HostId, after_sequence: int) -> list[EventPayload]:
-        return [e for e in self._events.get(str(run_id), []) if e["sequence"] > after_sequence]
+        return self._events.get(str(run_id), [])[max(0, after_sequence) :]
 
     # --- storage (the journal store also writes each change to disk) -------------------------
 
@@ -182,8 +221,23 @@ class InMemoryRunStore:
         self._events.setdefault(run.id, [])
 
     def _put_step(self, step: StepRecord) -> None:
+        key = step.run_id
         if step.id not in self._by_id:
-            self._steps.setdefault(step.run_id, []).append(step)
+            rows = self._steps.setdefault(key, [])
+            self._positions[step.id] = len(rows)
+            rows.append(step)
+        old = self._states.get(step.id)
+        if (old is None or old in ("completed", "skipped")) and step.status not in (
+            "completed",
+            "skipped",
+        ):
+            heapq.heappush(self._unsettled.setdefault(key, []), self._positions[step.id])
+        counted = ("completed", "failed")
+        self._executed[key] = (
+            self._executed.get(key, 0) + int(step.status in counted) - int(old in counted)
+        )
+        self._revision[key] = self._revision.get(key, 0) + 1
+        self._states[step.id] = step.status
         self._by_id[step.id] = step
 
     def _put_event(self, event: EventPayload) -> None:
@@ -240,10 +294,17 @@ class JsonlRunStore(InMemoryRunStore):
                 super()._put_step(StepRecord(**record))
             else:
                 existing.__dict__.update(record)
+                super()._put_step(existing)
+        elif kind == "plan_completed":
+            super()._put_completion(record)
         elif kind == "event":
             super()._put_event(record)
         else:
             raise ValueError(f"unknown entry kind {kind!r}")
+
+    def _put_completion(self, event: EventPayload) -> None:
+        self._append("plan_completed", event)
+        super()._put_completion(event)
 
     def _append(self, kind: str, record: Mapping[str, Any]) -> None:
         line = json.dumps({"kind": kind, "record": record}, sort_keys=True, default=str)

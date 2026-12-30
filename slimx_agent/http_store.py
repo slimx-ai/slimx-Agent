@@ -18,7 +18,7 @@ from typing import Any
 
 from slimx_agent import contracts
 from slimx_agent.host_client import HostClient, HostProtocolError
-from slimx_agent.store import UNSET, EventPayload, HostId, OutputRefs, UnsetType
+from slimx_agent.store import UNSET, EventPayload, HostId, OutputRefs, PlanWindow, UnsetType
 
 
 @dataclass
@@ -126,6 +126,34 @@ class HttpRunStore:
 
     def get_steps(self, run_id: HostId) -> list[StepSnapshot]:
         return [StepSnapshot.from_wire(item) for item in self._client.get_steps(run_id)]
+
+    def read_plan(self, run: RunSnapshot) -> PlanWindow[StepSnapshot] | None:
+        # Only an absent capability selects the old endpoint. An advertised operation
+        # that fails, times out, or returns malformed data never means an empty plan.
+        if "plan_window" not in run.raw:
+            return None
+        if run.raw["plan_window"] != "v1":
+            raise HostProtocolError("unsupported plan window")
+        data = self._client.read_plan(run.id)
+        if set(data) != {"step", "executed", "revision"}:
+            raise HostProtocolError("invalid plan window fields")
+        row = _optional_object(data, "step", "plan window")
+        if row is not None and row.get("agent_run_id") != run.id:
+            raise HostProtocolError("step belongs to a different plan")
+        try:
+            return PlanWindow(
+                StepSnapshot.from_wire(row) if row is not None else None,
+                data["executed"],
+                data["revision"],
+            )
+        except ValueError as exc:
+            raise HostProtocolError(str(exc)) from exc
+
+    def complete_plan(self, run: RunSnapshot, revision: str) -> bool:
+        committed = self._client.complete_plan(run.id, revision)
+        if committed:
+            run.status = "completed"
+        return committed
 
     def get_step(self, step_id: HostId) -> StepSnapshot | None:
         data = self._client.get_step(step_id)
