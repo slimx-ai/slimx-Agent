@@ -135,3 +135,50 @@ def test_incremental_wire_capability_and_untrusted_replies(monkeypatch):
     run.raw["plan_window"] = True
     with pytest.raises(HostProtocolError):
         store.read_plan(run)
+
+
+def test_incremental_contract_refuses_malformed_host_returns():
+    from slimx_agent.store import PlanWindow
+
+    for count, revision in ((True, "1"), (-1, "1"), (1, "")):
+        with pytest.raises(ValueError):
+            PlanWindow(None, count, revision)
+    for method, result in (("read_plan", {}), ("complete_plan", 1)):
+        store = Counting()
+        run = store.create_run("r", drive_mode="plan")
+        setattr(store, method, lambda *_args, value=result: value)
+        with pytest.raises(engine.DriveConfigurationError, match="malformed"):
+            engine.execute_run(store, _registry(), run, profile=object())
+        assert not store.events(run.id)
+
+
+def test_claiming_the_same_revision_checks_for_unsettled_work_and_replays_once(tmp_path):
+    path = tmp_path / "run.jsonl"
+    store = JsonlRunStore(path)
+    run = store.create_run("p", drive_mode="plan")
+    store.set_run_status(run, "running")
+    step = store.add_step(run.id, "model_call", {})
+    assert not store.complete_plan(run, store.read_plan(run).revision)
+    store.set_step_state(step.id, "completed")
+    revision = store.read_plan(run).revision
+    assert store.complete_plan(run, revision)
+    reopened = JsonlRunStore(path)
+    restored = reopened.get_run(run.id)
+    assert restored.status == "completed"
+    assert not reopened.complete_plan(restored, revision)
+    assert [event["type"] for event in reopened.events(run.id)] == [contracts.RUN_COMPLETED]
+
+
+def test_empty_read_losing_running_state_leaves_completion_with_its_owner():
+    store = Counting()
+    run = store.create_run("p", drive_mode="plan")
+    original = store.read_plan
+
+    def stop(current):
+        window = original(current)
+        store.set_run_status(current, "awaiting_approval")
+        return window
+
+    store.read_plan = stop
+    engine.execute_run(store, _registry(), run, profile=object())
+    assert run.status == "awaiting_approval" and not store.events(run.id)

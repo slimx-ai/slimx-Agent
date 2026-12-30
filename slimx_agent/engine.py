@@ -387,7 +387,7 @@ def execute_run_events[RunT: RunView, StepT: StepView, ContextT, ProfileT](
                 raise DriveConfigurationError("malformed incremental plan read")
             steps, step = [], window.step
             if step is None:
-                if current is None or current.status in TERMINAL_RUN_STATUSES:
+                if current is None or current.status != "running":
                     yield from drain()
                     return
                 assert complete_plan is not None
