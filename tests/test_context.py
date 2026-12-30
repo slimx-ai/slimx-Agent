@@ -73,6 +73,7 @@ def room(limit: int):
 
 SNAKE = app("Snake")
 CLEAR = "Add a reset button that clears the drawing"
+ONLY = "Only change game.js and index.html. Do not change styles.css."
 
 
 # --- fitting
@@ -180,6 +181,13 @@ def test_a_long_thread_is_never_counted_far_beyond_its_room():
         ("I want the great to be bigger", "edit", True),
         ("Can you make it bigger?", "edit", True),
         ("fix it", "edit", True),
+        # A size is unclear when it is the change, not when it describes the thing.
+        ("Make the brush larger", "edit", True),
+        ("Add a brush and make it bigger", "edit", True),
+        ("Add a larger brush", "edit", False),
+        ("Replace the brush with a larger one", "edit", False),
+        (ONLY, "edit", False),
+        ("Only change it after I approve", "", False),
         (CLEAR, "edit", False),
         ("Increase the grid to 20 rows", "edit", False),
         ("Can you add a pause button?", "edit", False),
@@ -213,8 +221,9 @@ def test_only_obvious_requests_are_read(text, operation, asks):
 
 @pytest.mark.parametrize("operation", ["", "edit"])
 @pytest.mark.parametrize("choice", ["target", "shown"])
-def test_a_clear_change_of_the_selected_version_needs_no_question(operation, choice):
-    request = ContextRequest(CLEAR, operation, **{choice: SNAKE.ref})
+@pytest.mark.parametrize("text", [CLEAR, "Add a larger brush", ONLY])
+def test_a_clear_change_of_the_selected_version_needs_no_question(operation, choice, text):
+    request = ContextRequest(text, operation, **{choice: SNAKE.ref})
     decided = resolve(request, [SNAKE])
     assert (decided.status, decided.operation) == ("ready", "edit")
     assert (decided.target.ref, decided.target.use) == (SNAKE.ref, "working_copy")

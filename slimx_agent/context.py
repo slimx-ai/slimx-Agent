@@ -598,10 +598,13 @@ def _words(text: str) -> frozenset[str]:
 # These closed forms decide only obvious requests. Do not grow them to fix a miss: an unread
 # request is asked about, and a host that knows better passes ``operation``.
 _QUOTED = re.compile(r"\"[^\"]*\"|“[^”]*”|`[^`]*`|(?<!\w)'[^']*'(?!\w)")
-_CLAUSE = re.compile(r"([^.!;:\n?؟？]+)([.!;:\n?؟？]*)")
+# A dot or colon inside a name ("game.js") does not end a clause.
+_CLAUSE = re.compile(r"((?:[^.!;:\n?؟？]|[.:](?=[^\s.:]))+)([.!;:\n?؟？]*)")
+# "Only change x" says what to change; "only change it if …" sets a condition and stays unread.
 _POLITE = re.compile(
     r"^(?:(?:please|now|then|also|and|so|ok|okay|just|hi|hello|hey|let's|(?:can|could|would|will) "
-    r"you|i(?:'d| would)? (?:want|like|need) you to)\b[\s,]*)+"
+    r"you|i(?:'d| would)? (?:want|like|need) you to|"
+    r"only(?!.*\b(?:if|when|once|after|until|unless)\b))\b[\s,]*)+"
 )
 _CHANGE_VERB = (
     r"(?:add|remove|delete|replace|rename|change|fix|move|swap|insert|increase|decrease|reduce|"
@@ -610,6 +613,8 @@ _CHANGE_VERB = (
 )
 _CHANGES = re.compile(rf"^{_CHANGE_VERB}\b")
 _THEN_CHANGES = re.compile(rf"\b(?:and|then|but) (?:also )?{_CHANGE_VERB}\b")
+# These act on a thing as a whole, so a size only says which one.
+_ACTS = re.compile(r"^(?:add|insert|replace|remove|delete|move|swap|rename)\b")
 _WISHES = re.compile(
     r"^(?:i|we)(?:'d| would)? (?:want|need|like) (?:the|it|this|that|these|those|my|our|its|every|"
     r"each|all)\b|\b(?:should|must|needs? to)\b"
@@ -649,7 +654,7 @@ _EMPTY = _words(
 def read_request(text: str) -> Reading:
     """The operation a request states outright, or an empty one. English forms only."""
     plain = _QUOTED.sub(" quoted ", text.replace("’", "'")).casefold()
-    asks = creates = changes = wishes = forbids = unread = False
+    asks = creates = changes = wishes = forbids = unread = resizes = False
     for clause in _CLAUSE.finditer(plain):
         said = _ASIDE.sub("", " ".join(clause.group(1).split()))
         body = _POLITE.sub("", said)
@@ -667,6 +672,9 @@ def read_request(text: str) -> Reading:
         wishes, forbids = wishes or wish, forbids or bool(prohibition)
         read = question or create or change or wish or (prohibition and not prohibition.start())
         unread = unread or not read
+        # "Add a larger brush" is about a brush; "make the brush larger" is about its size.
+        acts = _ACTS.match(body) and not _THEN_CHANGES.search(body)
+        resizes = resizes or (not acts and bool(_SIZES & set(_WORD.findall(body))))
     changes = changes or (wishes and not creates)
     if not changes and not creates:
         if unread or not (asks or forbids):
@@ -677,7 +685,7 @@ def read_request(text: str) -> Reading:
     words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", plain)
     about = {word for word in words if word not in _EMPTY and word not in _DEGREES}
     degree = next((word for word in words if word in _DEGREES), "")
-    vague = not about or (degree in _SIZES and len(about) == 1)
+    vague = not about or (resizes and degree in _SIZES and len(about) == 1)
     if changes and not creates and vague and not _MEASURES.search(plain):
         return Reading(EDIT, degree or "?", _SIZE_OPTIONS.get(degree, ()))
     if creates != changes:
