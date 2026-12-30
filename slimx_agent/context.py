@@ -661,11 +661,59 @@ _ANSWER_ONLY = re.compile(
 _VETO = re.compile(
     r"\b(?:do not|don't|never|no|without)\s+(?:\w+\s+)?"
     rf"(?:{_CHANGE_VERB}|chang\w*|edit\w*|modif\w*|touch\w*|delet\w*|updat\w*)\b"
-    r"(?:\s+(?:(?:the|my|our)\s+)?([\w.-]+))?"
+    r"(?:\s+(?:to\s+)?(?:(?:the|my|our)\s+)?([\w.@-]+))?"
 )
 
 
-def _vetoes_change(plain: str) -> bool:
+def _plain_request(text: str) -> str:
+    return _QUOTED.sub(" quoted ", text.replace("\u2019", "'")).casefold()
+
+
+def _excluded_refs(words: str, sources: Sequence[Source]) -> tuple[int, set[SourceRef]]:
+    """Match the longest explicit identity, including a version qualifier when supplied.
+
+    A bare shared title covers every version of that title. A fully qualified reference to
+    another version does not withdraw permission for this one.
+    """
+    best = 0
+    protected: set[SourceRef] = set()
+    for source in sources:
+        names = {source.title, source.ref.id, source.task}
+        aliases = {source.label, source.ref.version, str(source.ref), *names}
+        if source.label:
+            aliases.update(f"{name} {source.label}" for name in names if name)
+        for alias in aliases:
+            name = alias.casefold()
+            if not name or len(name) < best or not words.startswith(name):
+                continue
+            if len(words) > len(name) and (words[len(name)].isalnum() or words[len(name)] == "_"):
+                continue
+            if len(name) > best:
+                protected.clear()
+                best = len(name)
+            protected.add(source.ref)
+    return best, protected
+
+
+def _positive_references(text: str, sources: Sequence[Source]) -> str:
+    """An excluded version cannot nominate itself for the edit."""
+    plain = _plain_request(text)
+    cursor = 0
+    kept = []
+    for match in _VETO.finditer(plain):
+        start = match.start(1)
+        if start < cursor:
+            continue
+        length, _ = _excluded_refs(plain[start:], sources)
+        if length:
+            kept.append(plain[cursor:start])
+            cursor = start + length
+    return " ".join([*kept, plain[cursor:]])
+
+
+def _vetoes_change(
+    plain: str, selected: Source | None = None, sources: Sequence[Source] = ()
+) -> bool:
     """A global veto or the same named object defeats a positive instruction.
 
     An unrelated exclusion remains in the request, e.g. change a title but leave CSS alone.
@@ -682,8 +730,24 @@ def _vetoes_change(plain: str) -> bool:
         if re.match(r"\s+(?:except|apart from)\b", plain[match.end() :]):
             continue
         subject = (match[1] or "").rstrip(".")
+        if (
+            selected is not None
+            and subject
+            and selected.ref in _excluded_refs(plain[match.start(1) :], sources)[1]
+        ):
+            return True
         if subject in {
             "",
+            "allowed",
+            "permitted",
+            "authorized",
+            "quoted",
+            "app",
+            "game",
+            "project",
+            "source",
+            "version",
+            "document",
             "it",
             "this",
             "that",
@@ -705,7 +769,7 @@ def _vetoes_change(plain: str) -> bool:
 
 def read_request(text: str) -> Reading:
     """The operation a request states outright, or an empty one. Only high-confidence forms are recognized."""
-    plain = _QUOTED.sub(" quoted ", text.replace("’", "'")).casefold()
+    plain = _plain_request(text)
     asks = creates = changes = wishes = forbids = unread = resizes = False
     for clause in _CLAUSE.finditer(plain):
         said = _ASIDE.sub("", " ".join(clause.group(1).split()))
@@ -1004,10 +1068,8 @@ class _Asking:
                 raise _Stop(Blocker("conflicting_choice", message, (source.ref,)))
 
     def _conflicting_target(self, words: str, selected: Source) -> bool:
-        named = _named(
-            _QUOTED.sub(" ", words),
-            [s for s in self.known.values() if s.editable or s.kind == "application"],
-        )
+        versions = [s for s in self.known.values() if s.editable or s.kind == "application"]
+        named = _named(_positive_references(words, versions), versions)
         return any(other.ref != selected.ref for other in named)
 
     def decide(self) -> None:
@@ -1029,6 +1091,9 @@ class _Asking:
             self.operation = CREATE if self.separate else reading.operation or request.operation
             return
         self.target = _target(source, origin)
+        if _vetoes_change(_plain_request(request.text), source, self.candidates):
+            self.operation = ANSWER
+            return
         self.operation = "" if reading.conflict else reading.operation or request.operation
         if self.operation == ANSWER:
             return
@@ -1072,6 +1137,8 @@ class _Asking:
                 self._unresolved(question, words)
             reply = read_request(words)
             stated = reply.operation
+            if _vetoes_change(_plain_request(words), source, self.candidates):
+                stated = ANSWER
             if option is not None and option.id.isdecimal():
                 if option.label.casefold() != words.rstrip(".").casefold():
                     self._unresolved(question, words)
@@ -1131,7 +1198,7 @@ class _Asking:
                 raise _Stop(self._unavailable("target_unavailable", remembered.ref))
             held = remembered = None
         superseded = False
-        plausible = _named(self.text, eligible)
+        plausible = _named(_positive_references(self.text, eligible), eligible)
         if plausible or held is None or remembered is None:
             plausible = plausible or [s for s in eligible if s.current]
             near = min((SCOPES.index(s.scope) for s in plausible), default=0)

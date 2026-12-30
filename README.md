@@ -80,7 +80,9 @@ For a selected page and “Make it bigger.” the change question has these outc
 
 The original words stay in the request. Quoted examples confer no permission. A prohibition on
 the change takes precedence, while a separate restriction such as leaving the footer alone stays
-with an affirmative title change.
+with an affirmative title change. For example, with Snake selected, adding "Do not edit Snake"
+or "No changes allowed" keeps the version read-only. Excluding a different version never selects
+it for editing. The host still checks access to the chosen version at use.
 
 ## Follow one report from proposal to verification
 

@@ -934,3 +934,74 @@ def test_a_selected_version_cannot_resolve_a_conflicting_instruction(text):
         ContextRequest("Change the title to 'Pong'.", target=SNAKE.ref), [SNAKE, app("Pong")]
     )
     assert quoted.status == "ready" and quoted.target.use == "working_copy"
+
+
+@pytest.mark.parametrize(
+    "negative",
+    [
+        "Do not edit Snake.",
+        "Do not edit SNAKE!",
+        "Do not modify snake@v1.",
+        "No changes allowed.",
+        "No edits permitted.",
+        "Do not touch v1.",
+        "Do not edit the game.",
+        'Do not edit "Snake".',
+        "No changes to Snake.",
+    ],
+)
+@pytest.mark.parametrize("selection", ["target", "shown", "memory", "reply"])
+def test_a_named_or_global_veto_survives_resolution_and_replay(negative, selection):
+    source = replace(SNAKE, ref=SourceRef("snake", "v1"))
+    words = "Change the title to blue. " + negative
+    memory = resolve(ContextRequest(CLEAR, target=source.ref), [source]).memory
+    request = (
+        ContextRequest(words, "edit", **{selection: source.ref})
+        if selection in ("target", "shown")
+        else ContextRequest(words, "edit")
+    )
+    if selection == "reply":
+        request = ContextRequest("Make it bigger.", "edit", target=source.ref)
+        question = resolve(request, [source]).clarification
+        request = replace(request, answer=Answer(question.id, text=words))
+    decision = resolve(request, [source], memory=Memory.load(memory.dump()))
+    replay = resolve(
+        replace(request, answer=None), [source], memory=Memory.load(decision.memory.dump())
+    )
+    for result in (decision, replay):
+        assert result.status == "ready" and result.operation == "answer"
+        assert result.target.ref == source.ref and result.target.use == "evidence"
+        assert words in result.request
+
+
+def test_a_prohibition_is_bound_to_the_source_not_just_a_word():
+    current = Source(
+        SourceRef("record-7", "version-4"),
+        "Drawing Board",
+        task="canvas",
+        label="v4",
+        editable=True,
+    )
+    old = replace(current, ref=SourceRef("record-7", "version-3"), label="v3", current=False)
+    other = app("Pong")
+    for excluded in (
+        "Drawing Board",
+        "record-7",
+        "canvas",
+        "v4",
+        "version-4",
+        "record-7@version-4",
+    ):
+        text = f"غيّر لون العنوان إلى الأزرق. Do not edit {excluded}."
+        result = resolve(ContextRequest(text, target=current.ref), [current, old, other])
+        assert result.target.use == "evidence" and result.operation == "answer", excluded
+    for excluded in ("the footer", "Pong", "Drawing Board v3", "record-7@version-3", "v3"):
+        text = f"Change the title to blue. Do not edit {excluded}."
+        result = resolve(ContextRequest(text, target=current.ref), [current, old, other])
+        assert result.target.use == "working_copy" and result.operation == "edit", excluded
+        assert result.target.ref == current.ref and result.request == text
+    quoted = 'Change the title to "Do not edit Drawing Board."'
+    assert (
+        resolve(ContextRequest(quoted, target=current.ref), [current, old]).target.use
+        == "working_copy"
+    )
