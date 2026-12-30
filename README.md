@@ -82,6 +82,39 @@ The original words stay in the request. Quoted examples confer no permission. A 
 the change takes precedence, while a separate restriction such as leaving the footer alone stays
 with an affirmative title change.
 
+## Follow one report from proposal to verification
+
+Run `python -m examples.evidence_report` from a checkout. The
+[offline example](examples/evidence_report.py) uses a scripted model, a temporary
+workspace and a host-owned check. It makes no provider or network calls.
+
+1. Review the proposed total. When repair removes its only source, the host withholds approval.
+2. Run the corrected proposal. A failed read blocks its dependent report. Independent notes
+   still succeed. The host rejects a finish with an unresolved condition.
+3. Restore the input and resume the same journal. The report now passes the current check
+   and the example prints `Verified report 43`. A saved file alone would not meet this test.
+
+Use [proposal review](docs/planner.md#reviewing-repairs-before-approval) before approving
+a plan. Keep the accepted condition, source versions, checker identity and current bytes
+together. A model acknowledgement can remove a repeated observation from the next prompt.
+It cannot erase a failed host check. Reuse a verdict only for the same claim and inputs.
+See the [dependency and recovery contract](docs/service-contract.md#objective-mode-protocol-2).
+
+### Size, scope and spending
+
+| Boundary | What the host can rely on |
+| --- | --- |
+| Reply space | `minimum_reply_tokens(mode)` can measure a complete minimal reply. `request_fits` checks the assembled request and its output reservation. The engine can shrink a preferred allowance within the model ceiling. An impossible request stops before a send. |
+| Action batches | Preserve the complete ordered membership and dependency edges. Reject malformed or incomplete records. Independent rows may run when a prerequisite fails elsewhere. |
+| Reads and searches | Use `start_line` or the returned `continuation` to read more, even inside a line. Each request reopens and checks the file. A stale continuation fails. A partial page has no whole-file digest. A search can skip an oversized or inaccessible file or omit hits. Treat partial zero matches as inconclusive. |
+| Ordinary reference run | Actions, calls, decisions and reported usage accumulate across resumes. The wall clock restarts with each execution. Ordinary token and cost thresholds can be crossed by the last call. |
+| Strict programmatic run | Pass the same `StrictBudget` to `run_objective` on creation and resume. Use a private POSIX ledger outside the workspace. Its `reserve_for(request)` must bound the entire chargeable attempt and each attempt must pass through the port. Share that ledger across related runs. Unknown charges stay reserved until the host reconciles them using the durable attempt ID. |
+
+The [reference ledger](slimx_agent/reference/reservations.py) exposes `snapshot()` and
+`reconcile(attempt_id, usage)`. An estimate that can understate actual usage or an adapter
+that retries privately cannot enforce a strict ceiling. The [tests](tests/test_strict_budget.py)
+cover interrupted calls and repeated reconciliation.
+
 ## One engine, two placements
 
 - **In-process:** the host calls `engine.execute_run_events(store, registry, run, profile=...)`

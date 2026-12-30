@@ -140,6 +140,25 @@ An **event** is an object with an integer `sequence`.
 **Presence flags.** `error_set`/`output_refs_set` make "leave unchanged" (`false`) distinct
 from "clear" (`true` with `null`).
 
+### Incremental plan reads
+
+A plan host can advertise `"plan_window": "v1"` on the run snapshot. Without this field
+the engine uses the existing step list. Objective execution continues to use its full history.
+Paths below use the same callback prefix and execution-attempt headers as the other run routes.
+
+* `GET /runs/{id}/plan-window` returns `{"step": null, "executed": 4, "revision": "2"}`.
+  Replace `null` with the first step outside completed and skipped, in plan order.
+  A failure still needs handling. Count completed and failed actions in the same snapshot.
+* `POST /runs/{id}/plan-completion` accepts `{"revision": "2"}`. Under the current worker
+  fence, recheck the run is running, the plan revision matches and no step is open. Commit
+  completion and its single terminal event together. Reply `{"completed": true}` only for
+  that transition. A false result makes the worker read again, including earlier reopened rows.
+
+Reject unknown versions, foreign steps, malformed replies and ambiguous transport failures.
+Never downgrade a failed negotiated read into a list read. If a completion response is lost,
+inspect durable status before recovery. Hosts must separately reconcile post-completion work.
+The terminal event alone cannot establish that the end hook or delivery succeeded.
+
 ### Outcome envelopes
 
 | Host answer | Engine outcome |
@@ -328,7 +347,7 @@ same iteration and a separate send reservation. Hosts own physical send accounti
 proposal and checkpoint writes and must persist and replay these events in order. Remote hosts
 also bind their strategy configuration and checkpoint version to the run.
 
-Only `act` carries actions. Persist its entire ordered batch (at most 64) as pending.
+Only `act` carries actions. Persist its entire ordered batch as pending. Do not truncate membership or dependency rows.
 `agent.decision.made` publishes that batch and its disposition. A repeat stays skipped across
 interruptions. A lost or malformed reply pauses with `decision_unobserved`. On resume the engine
 skips unpublished proposals before draining the queue. An unresolved legacy proposal needs host
