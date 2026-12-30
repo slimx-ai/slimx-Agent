@@ -255,3 +255,28 @@ def test_large_collection_still_uses_available_optional_space():
     assert fits(request)
     assert "SOURCE_29" in text(request)
     assert len(text(request)) > 12000
+
+
+@pytest.mark.parametrize("ceiling,room", [(2048, 768), (512, 333), (256, 512), (2048, 0), (1, 1)])
+def test_fit_uses_the_reply_format_and_never_raises_the_callers_ceiling(ceiling, room):
+    attempts = []
+
+    def fits(request):
+        attempts.append(request)
+        return request.max_output_tokens <= room
+
+    decider, model, _, _ = fixture(
+        capabilities=replace(LARGE, max_output_tokens=ceiling),
+        request_fits=fits,
+    )
+    if room == 0 or ceiling == 1:
+        with pytest.raises(DeciderBudgetExhausted):
+            decider.decide(None, context(available_actions=("read_file",)))
+        assert model.requests == []
+    else:
+        decider.decide(None, context(available_actions=("read_file",)))
+        [request] = model.requests
+        assert request in attempts
+        assert request.max_output_tokens == min(room, ceiling)
+        assert "Implement the requested change" in text(request) and "read_file" in text(request)
+    assert all(0 < req.max_output_tokens <= ceiling for req in attempts)

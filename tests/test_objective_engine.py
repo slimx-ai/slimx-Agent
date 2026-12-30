@@ -2302,3 +2302,30 @@ def test_unpublished_actions_never_swallow_host_checks_or_create_false_refusals(
     assert [s.status for s in store.steps] == ["skipped", "completed"]
     assert store.types().count(contracts.STEP_SKIPPED) == 1
     assert contracts.MANDATE_REFUSED not in store.types()
+
+
+@pytest.mark.parametrize("count", [64, 65])
+def test_complete_batch_membership_is_independent_of_guidance_page_size(count):
+    actions = [("model_call", {"n": i}) for i in range(count)]
+    store, host, decider = _setup([("act", actions), ("finish",)])
+    host.mandate_value = _mandate(budgets=Budgets(max_actions=count + 1))
+    _drive(store, host, decider)
+    assert store.run.status == "completed"
+    assert len(host.admitted) == count
+    published = store.payloads(contracts.DECISION_MADE)[0]
+    assert published["action_ids"] == [str(s.id) for s in store.steps]
+    assert len(published["action_digests"]) == count
+
+
+@pytest.mark.parametrize("order", [(1, 0), (0, 0), (0,)])
+def test_incomplete_or_reordered_batch_has_no_effects(order):
+    store, host, decider = _setup([])
+
+    def wrong(context):
+        store.steps.extend([Step("a", "model_call"), Step("b", "model_call")])
+        return Decision(ACT, "d1", tuple(store.steps[i] for i in order))
+
+    decider.script = [wrong]
+    _drive(store, host, decider)
+    assert _paused_on(store)["reason_code"] == "unpersisted_actions"
+    assert not host.admitted and not store.payloads(contracts.DECISION_MADE)

@@ -256,7 +256,7 @@ type RunEndHook[RunT] = Callable[[RunT, str], None]
 # What a drive yields: ``("event", payload)`` for each newly persisted durable event.
 type EngineEvent = tuple[str, EventPayload]
 
-# Bounds on the small strings an objective drive copies into event payloads.
+# Bound advisory previews and guidance pages, never the durable decision membership.
 _MAX_PAYLOAD_IDS = 64
 
 
@@ -1058,7 +1058,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
     def _newly_persisted(self, held: Sequence[StepT], actions: Sequence[StepT]) -> bool:
         """Publish only a complete, ordered batch of fresh pending actions."""
         ids = {str(action.id) for action in actions}
-        return len(held) == len(ids) == len(actions) <= _MAX_PAYLOAD_IDS and all(
+        return len(held) == len(ids) == len(actions) and all(
             row.status == "pending"
             and str(row.id) == str(action.id)
             and str(row.id) not in self.proposed
@@ -1557,7 +1557,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             return self._pause(
                 run,
                 PAUSE_UNPERSISTED_ACTIONS,
-                f"Expected the exact pending batch of at most {_MAX_PAYLOAD_IDS} new actions.",
+                "Expected the exact ordered batch of new pending actions.",
             )
         self.superseded = []
         # The workspace can also change while the decider is waiting for its model. Check

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 import shlex
@@ -348,6 +349,7 @@ class NativeDecider[RunT, StepT]:
     without it, those files are dropped. ``request_fits`` optionally sizes the entire request
     through the host's serializer and tokenizer. It is preparation, never dispatch authority;
     a host must still enforce capacity and policy freshly on each actual send.
+    The optional minimum_reply_tokens(mode) supplies the host's measured smallest reply.
 
     An optional ``save_result(run, decision_id, text)`` stages the full proposed result before
     the finish claim. The host must fence the write, protect sensitive content and use the run
@@ -369,6 +371,7 @@ class NativeDecider[RunT, StepT]:
         workspace: Callable[[], WorkspaceView] | None = None,
         request_fits: Callable[[ModelRequest], bool] | None = None,
         save_result: Callable[[RunT, str, str], None] | None = None,
+        minimum_reply_tokens: Callable[[str], int] | None = None,
     ) -> None:
         if not objective.strip():
             raise ValueError("a native decider needs an objective")
@@ -382,6 +385,7 @@ class NativeDecider[RunT, StepT]:
         self._check = list(check) if check else None
         self._probe = workspace
         self._request_fits = request_fits
+        self._minimum_reply_tokens = minimum_reply_tokens
         self._save_result = save_result
         self._output_tokens: int | None = None
         self._expandable_ceiling: int | None = None
@@ -1345,15 +1349,46 @@ class NativeDecider[RunT, StepT]:
         new: Sequence[_New],
         offered: Sequence[ActionDescriptor],
     ) -> list[ModelMessage]:
-        while True:
+        # The smallest decision is a request for clarification. Hosts with a tokenizer
+        # can size its exact wire encoding, including native-tool framing. The portable
+        # fallback uses the same estimate as input fitting. A fit never authorizes a send.
+        if self._minimum_reply_tokens is not None:
+            minimum = self._minimum_reply_tokens(state.mode)
+            if type(minimum) is not int or minimum <= 0:
+                raise ValueError("minimum_reply_tokens must return a positive integer")
+        else:
+            envelope = '{"ask":"?"}'
+            if state.mode == MODE_ACTIONS:
+                envelope = '{"name":"ask_member","arguments":{"question":"?"}}'
+            minimum = math.ceil(len(envelope) / self._settings.chars_per_token)
+        ceiling = self._output_tokens
+        if ceiling is None:
+            return self._messages_once(context, state, new, offered)
+        if ceiling < minimum:
+            raise DeciderBudgetExhausted("context", "the output allowance cannot hold one reply")
+        try:
+            return self._messages_once(context, state, new, offered)
+        except DeciderBudgetExhausted as error:
+            if error.limit != "context" or ceiling == minimum:
+                raise
+        # Try the smallest complete request before searching the feasible interval.
+        # Save the selection that actually fit, including the observation acknowledgements.
+        self._output_tokens = minimum
+        best = self._messages_once(context, state, new, offered)
+        low, high = minimum, ceiling
+        while high - low > 1:
+            candidate = (low + high) // 2
+            self._output_tokens = candidate
             try:
-                return self._messages_once(context, state, new, offered)
-            except DeciderBudgetExhausted:
-                # The adaptive reservation is negotiable; required instructions are not.
-                # A ceiling set by the host is never raised by this fallback.
-                if self._output_tokens is None or self._output_tokens <= 1024:
+                trial = self._messages_once(context, state, new, offered)
+            except DeciderBudgetExhausted as error:
+                if error.limit != "context":
                     raise
-                self._output_tokens = max(1024, self._output_tokens // 2)
+                high = candidate
+            else:
+                low, best = candidate, trial
+        self._output_tokens = low
+        return best
 
     def _messages_once(
         self,
