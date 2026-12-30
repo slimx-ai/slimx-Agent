@@ -917,6 +917,12 @@ class NativeDecider[RunT, StepT]:
                 and v not in ([], None)
                 and not (k.endswith("_count") and v == 0)
             }
+            # Partial results can contain real hits. Keep the coverage warning ahead
+            # of long metadata, even on a replay where no observation text remains.
+            summary = _json(shown) if shown else ""
+            if refs.get("coverage") == "partial" or refs.get("complete") is False:
+                coverage = _json({"coverage": "partial", "reason": refs.get("reason", "unknown")})
+                summary = f"{coverage} {summary}"
             entry = {
                 "n": state.counter,
                 "id": key,
@@ -925,7 +931,7 @@ class NativeDecider[RunT, StepT]:
                 "status": observation.status,
                 "detail": clip(observation.detail, 300),
                 "reason_code": observation.reason_code,
-                "refs": clip(_json(shown), 200) if shown else "",
+                "refs": clip(summary, 200),
                 "ref": ref,
                 "size": size,
             }

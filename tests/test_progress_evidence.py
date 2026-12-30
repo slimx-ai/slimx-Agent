@@ -340,3 +340,27 @@ def test_failed_command_adaptation_uses_facts_without_guessing_an_unavailable_to
     assert "latest command did not pass" not in _user(model.requests[-1])
     names = [action.name for action in model.requests[1].actions]
     assert names.index("read_file") < names.index("run_command")
+
+
+def test_partial_search_survives_clipped_metadata_and_restart():
+    from slimx_agent.native import MemoryCheckpoints
+
+    checkpoints = MemoryCheckpoints()
+    refs = {
+        "a-long-field": list(range(150)),
+        "matches": 0,
+        "complete": False,
+        "coverage": "partial",
+        "reason": "byte_limit",
+    }
+    assert not empty_workspace_search(SEARCH_FILES, "completed", refs)
+    assert not empty_workspace_search(SEARCH_FILES, "completed", {"matches": 0, "complete": False})
+    model = ScriptedModel([finish("actions")] * 2, MODES["actions"])
+    observed = Observation("s1", "search_files", "completed", refs)
+    for batch in ((observed,), ()):
+        _decider(model, [SEARCH_FILES], checkpoints=checkpoints).decide(
+            "run", _context(["search_files"], observations=batch)
+        )
+        shown = _user(model.requests[-1])
+        assert "partial" in shown and "byte_limit" in shown
+        assert "empty_search_content" not in checkpoints.load("r")["log"][0]

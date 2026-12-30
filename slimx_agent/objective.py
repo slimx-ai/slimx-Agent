@@ -155,7 +155,12 @@ def empty_workspace_search(
     it never proves that a file, requirement or executable is absent. Other read contracts,
     failed/skipped searches and malformed counts keep their ordinary outcome semantics.
     """
-    return _empty_read("search_files", "matches", descriptor, status, refs)
+    return (
+        _empty_read("search_files", "matches", descriptor, status, refs)
+        and refs is not None
+        and refs.get("coverage", "complete") == "complete"
+        and refs.get("complete", True) is True
+    )
 
 
 def empty_workspace_listing(
