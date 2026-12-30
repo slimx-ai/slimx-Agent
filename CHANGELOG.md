@@ -5,6 +5,14 @@ change is listed here with a migration note. The newest release heading must equ
 `slimx_agent.__version__` (`scripts/check_version.py` enforces it). A stack tag identifies the source a host selected.
 See [release identity](docs/release.md) for the `v<version>` tag that marks an Agent release.
 
+## 0.25.0
+
+- Hosts can use `slimx_agent.context` to resolve a request and fit authorized sources to the
+  model input. Supply a provider, check access again at dispatch and keep action approvals separate.
+- A repeated empty file listing can now be skipped when the workspace fingerprint was stable
+  across the read and still matches. Hosts without fingerprints keep the previous behavior.
+  No stored event migration is required.
+
 ## 0.24.0
 
 - Planning prompts now describe the offered grants, valid step and file references, and which

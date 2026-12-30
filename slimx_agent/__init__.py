@@ -16,6 +16,8 @@ This package owns:
 - the provider-independent **delegation** contract for external agent harnesses and its runner
   (``delegation``): a request, events, a result with truthful control and observation labels, a
   per-action policy derived from the mandate, and a workspace delta the host computes itself;
+- the **context policy** (``context``): what one request is about, whether its change is clear,
+  what may be remembered, and which sources fit one model call, for a chat and a run alike;
 - the **planner** (``planner``; needs pydantic): the plan schema, prompt, checks and repairs behind
   one versioned request, with ``planning`` kept as thin calls into it;
 - the optional **standalone service** (``service``): the engine loop in its own container,
@@ -157,4 +159,4 @@ __all__ = [
 
 # The single maintained version source: pyproject reads it at build time
 # (``[tool.setuptools.dynamic]``), and the health endpoint reports it.
-__version__ = "0.24.0"
+__version__ = "0.25.0"
