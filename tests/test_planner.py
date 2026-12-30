@@ -211,6 +211,47 @@ def test_every_context_part_reaches_the_prompt_and_an_absent_one_adds_nothing():
             assert value in one and one != bare, (shape, name)
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_a_host_may_ask_for_requirements_without_a_bound(native: bool):
+    asked = planner.render(
+        request("build", native_schema=native, requirements=RequirementLimits(min_chars=3))
+    )
+    assert "`requirements`: the things a person must be able to do" in asked.text
+    assert "name the things a user might expect" in asked.text
+    assert "None" not in asked.text and "up to" not in asked.text
+    if not native:
+        assert asked.schema is planner.reply_schema(request("build", requirements=LIMITS))
+        return
+    bounded = planner.reply_schema(request("build", native_schema=True, requirements=LIMITS))
+    assert isinstance(asked.schema, dict) and isinstance(bounded, dict)
+    fields = asked.schema["properties"]
+    assert fields["requirements"] == {
+        "type": "array",
+        "minItems": 1,
+        "items": {"type": "string", "minLength": 3},
+    }
+    assert fields["kept_after_reload"] == {
+        "type": "array",
+        "items": {"type": "integer", "minimum": 1},
+    }
+    assert fields["not_included"] == {"type": "array", "items": {"type": "string"}}
+    # The bounds are the only difference from a request that sets them.
+    assert asked.schema["required"] == bounded["required"]
+    for name in ("requirements", "kept_after_reload", "not_included"):
+        bounded["properties"][name] = fields[name]
+    assert asked.schema == bounded
+
+
+@pytest.mark.parametrize("name", ["max_items", "max_chars", "max_left_out", "left_out_max_chars"])
+def test_each_requirement_bound_is_a_choice_of_its_own(name: str):
+    limits = RequirementLimits(**{name: 7})
+    asked = planner.render(request("build", native_schema=True, requirements=limits))
+    # The number of items bounds both lists and the numbers that refer to the first.
+    assert json.dumps(asked.schema).count(": 7") == (3 if name == "max_items" else 1)
+    assert ("the 1 to 7 things" in asked.text) == (name == "max_items")
+    assert ("up to 7 things" in asked.text) == (name == "max_left_out")
+
+
 def test_a_build_prompt_follows_the_facts_it_is_given():
     def text(**facts: Any) -> str:
         return planner.render(request("build", build=BuildFacts(**facts))).text

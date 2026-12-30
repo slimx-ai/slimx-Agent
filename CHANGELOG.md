@@ -7,6 +7,7 @@ See [release identity](docs/release.md) for the `v<version>` tag that marks an A
 
 ## 0.25.0
 
+- Hosts can omit planner limits on requirement count and length. Existing explicit limits still apply.
 - Hosts can use `slimx_agent.context` to resolve a request and fit authorized sources to the
   model input. Supply a provider, check access again at dispatch and keep action approvals separate.
 - A repeated empty file listing can now be skipped when the workspace fingerprint was stable
