@@ -152,7 +152,7 @@ CONFIG_FIELDS = ("run_id", "objective", "mandate", "check", "max_model_calls")
 # Fields added later (the host runner's reference and the isolation it attested when the run
 # started or a member last revised it): covered whenever present, so a configuration written
 # by an earlier version keeps its digest.
-OPTIONAL_CONFIG_FIELDS = ("runner", "runner_isolated")
+OPTIONAL_CONFIG_FIELDS = ("runner", "runner_isolated", "check_inputs", "check_revision")
 # The payload keys of the state digest and of the whole configuration on ``agent.run.created``,
 # ``agent.run.resumed``, ``agent.mandate.revised`` and ``agent.budget.revised``: the journal is
 # the record, ``run.json`` its copy.

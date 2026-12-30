@@ -166,8 +166,12 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   that invocation (nothing appended, no added environment, from the workspace root). The check
   executes the workspace's tests, which the agent may have written: protect them when that
   matters. Without `--check` a finish is accepted on the model's word, and the outcome says so;
-  the model's own summary is always labelled as its claim, apart from what the run's records
-  show.
+  `verified` is false and `verification` is null. For example, a saved report can have a failed
+  total check. Its bytes remain available, the host defers completion and the JSON
+  `verification.evidence` names the failed check step. A passing check covers only its
+  accepted condition. Hosts with several conditions should evaluate each separately using
+  [VerificationClaim and evaluate](slimx_agent/verification.py). A prior journal without a
+  claim identity remains readable but cannot supply verification credit.
 - **Stops are resumable.** The run is kept in a state directory (default under
   `$XDG_STATE_HOME/slimx-agent/`). It exits 0 when completed, 3 when paused or waiting for a
   member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` (with the
@@ -418,9 +422,10 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
     more than 60 results at one stop) are dropped and only counted.
   - A command that changes the workspace with an identical report and output on every run
     counts as no progress on its repeats.
-  - A finish check that passed is not run again when only something outside the workspace
-    changed; one that failed runs at most three times in a row on the same content, so a fix
-    outside the workspace after that is seen only once the workspace changes.
+  - The host cannot detect undeclared external changes. For programmatic runs supply
+    `check_revision` and `check_inputs={"fixture": digest}` with current identities on every
+    invocation. Changing either invalidates prior credit, even when the command and workspace
+    bytes stay identical. An interrupted, uncertain command still needs reconciliation.
   - `identical` and `different` speak for the output as captured; when only part of either
     output was captured (a runner's or the package's cap), the comparison says it was not
     compared in full (`unknown`).

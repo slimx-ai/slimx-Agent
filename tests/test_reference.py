@@ -1288,3 +1288,73 @@ def test_no_missing_usage_after_refusal_before_first_send(greet, tmp_path):
     assert first.reason_code == "budget_exhausted" and not model.requests
     final = run_objective(OBJECTIVE, **args, resume=True, mandate=reference_mandate(OBJECTIVE))
     assert final.status == "completed" and len(model.requests) == 1
+
+
+def test_a_check_on_the_same_bytes_is_bound_to_the_accepted_fixture(greet):
+    store = InMemoryRunStore()
+    root = Workspace(greet)
+    mandate = reference_mandate(OBJECTIVE, run_commands=True, check=CHECK)
+    run = store.create_run()
+
+    def host(version, checker=CHECK):
+        return ReferenceHost(
+            store,
+            mandate,
+            FileObservations(greet.parent / "o"),
+            workspace=root,
+            check=checker,
+            check_inputs={"expected": version},
+            objective=OBJECTIVE,
+        )
+
+    first = host("A")
+    decision = Decision("finish", "d1", reason="done")
+    assert first.verify_finish(run, decision).deferred
+    (check,) = store.get_steps(run.id)
+    store.set_step_state(check.id, "completed", output_refs={"exit_code": 0})
+    assert host("A").verify_finish(run, decision).accepted
+    assert host("B").evaluation(run).evidence.status == "unverified"
+    assert host("A", ["different"]).evaluation(run).evidence.status == "unverified"
+    assert host("B").verify_finish(run, decision).deferred
+    assert len(store.get_steps(run.id)) == 2
+
+
+@pytest.mark.parametrize("change", ["none", "checker", "fixture", "workspace"])
+def test_interrupt_after_check_before_commit_keeps_exact_credit(
+    greet, tmp_path, monkeypatch, change
+):
+    from slimx_agent.objective import LeaseLost
+
+    (greet / "greet.py").write_text('def greet(name): return "Hello, " + name + "!"\n')
+    model = ScriptedModel([finish("actions")], MODES["actions"])
+    args = {
+        "workspace": greet,
+        "model": model,
+        "state_dir": tmp_path / "state",
+        "runner": _runner(),
+        "check": CHECK,
+        "check_revision": "A",
+        "check_inputs": {"data": "A"},
+    }
+    verify = ReferenceHost.verify_finish
+
+    def interrupt(*args):
+        verdict = verify(*args)
+        if verdict.accepted:
+            raise LeaseLost()
+        return verdict
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReferenceHost, "verify_finish", interrupt)
+        with pytest.raises(LeaseLost):
+            run_objective(OBJECTIVE, **args)
+    if change == "checker":
+        args["check_revision"] = "B"
+    if change == "fixture":
+        args["check_inputs"] = {"data": "B"}
+    if change == "workspace":
+        (greet / "extra").write_text("new input")
+    result = run_objective(OBJECTIVE, **args, resume=True)
+    assert result.verified and result.decisions == len(model.requests) == 1
+    assert result.actions == (1 if change == "none" else 2)
+    assert result.to_json()["verification"]["evidence"]["status"] == "passed"

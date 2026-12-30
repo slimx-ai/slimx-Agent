@@ -301,7 +301,9 @@ def _report(outcome: RunOutcome, args: argparse.Namespace, out: TextIO) -> None:
         lines.append(
             "Verified by the finish check."
             if outcome.verified
-            else "Finished on the model's word: no finish check was configured."
+            else "Unverified. The current condition has no matching passing check."
+            if outcome.verification is not None
+            else "Finished on the model's word. Unverified because no finish check was configured."
         )
     if outcome.evidence:
         lines.append("What happened (from the run's records):")

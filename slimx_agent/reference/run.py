@@ -18,7 +18,7 @@ import json
 import os
 import shlex
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -39,7 +39,7 @@ from slimx_agent.native.ports import CheckpointStore, ObservationReader
 from slimx_agent.native.render import arguments_text
 from slimx_agent.objective import PAUSE_INTERRUPTED, LeaseLost
 from slimx_agent.reference.host import (
-    FINISH_CHECK,
+    CheckEvaluation,
     ReferenceHost,
     StoreSink,
     finish_check_pack,
@@ -129,6 +129,7 @@ class RunOutcome:
     # What happened, rendered from the run's records (not from the model's summary).
     evidence: tuple[str, ...] = ()
     state_dir: str | None = None
+    verification: CheckEvaluation | None = None
 
     @property
     def resumable(self) -> bool:
@@ -143,6 +144,7 @@ class RunOutcome:
             "detail": self.detail,
             "summary": self.summary,
             "verified": self.verified,
+            "verification": self.verification.to_json() if self.verification else None,
             "resumable": self.resumable,
             "asked": [vars(item) for item in self.asked],
             "actions": self.actions,
@@ -301,6 +303,8 @@ def run_objective(
     mandate: Mandate | None = None,
     runner: command_pack.CommandRunner | None = None,
     check: Sequence[str] | str | None = None,
+    check_revision: str | None = None,
+    check_inputs: Mapping[str, str] | None = None,
     state_dir: str | os.PathLike[str] | None = None,
     resume: bool = False,
     settings: StrategySettings | None = None,
@@ -354,6 +358,8 @@ def run_objective(
             mandate=mandate,
             runner=runner,
             check=check,
+            check_revision=check_revision,
+            check_inputs=check_inputs,
             resume=resume,
             settings=settings,
             record_prompts=record_prompts,
@@ -377,6 +383,8 @@ def _run(
     mandate: Mandate | None,
     runner: command_pack.CommandRunner | None,
     check: Sequence[str] | str | None,
+    check_revision: str | None,
+    check_inputs: Mapping[str, str] | None,
     resume: bool,
     settings: StrategySettings | None,
     record_prompts: bool,
@@ -406,11 +414,22 @@ def _run(
             raise ValueError("the objective differs from the run being resumed")
         if check is None and stored.get("check"):
             check = list(stored["check"])
+        if (
+            stored.get("check_inputs")
+            and check_inputs is None
+            or stored.get("check_revision")
+            and check_revision is None
+        ):
+            raise ValueError("supply the current checker revision and external inputs on resume")
     elif existing:
         raise ValueError(
             f"a run already exists in {state.directory} (status {existing[0].status}); "
             "resume it or use another state directory"
         )
+    if check_revision is not None and (
+        not isinstance(check_revision, str) or not check_revision.strip()
+    ):
+        raise ValueError("expected a nonempty check revision")
     check_argv = _check_argv(check)
     if check_argv is not None and runner is None:
         raise ValueError("the finish check runs as a command: it needs a command runner")
@@ -466,6 +485,10 @@ def _run(
         "runner": reference,
         "runner_isolated": isolated,
     }
+    if check_inputs is not None:
+        config["check_inputs"] = dict(check_inputs)
+    if check_revision is not None:
+        config["check_revision"] = check_revision
     # The journal alone explains the run, and is its record: who created or resumed it, under
     # which mandate and runner (with what the runner attests now), what a member changed (a
     # raised budget included), and the whole stored configuration with its digest. A change is
@@ -530,6 +553,7 @@ def _run(
                     runner,
                     check_argv,
                     state.observations,
+                    claim_for=lambda: host.claim(),
                     remaining=remaining,
                     repeats=repeats,
                     mandate_for=mandate_for,
@@ -585,6 +609,10 @@ def _run(
         state.observations,
         workspace=root,
         check=check_argv,
+        objective=objective,
+        runner_ref=reference,
+        check_revision=check_revision,
+        check_inputs=check_inputs,
         guidance=guidance or state.guidance,
         usage=meter,
         decision_budget_limit=port.budget_limit,
@@ -611,7 +639,13 @@ def _run(
             _record_interrupt(state.store, run.id)
         raise
     outcome = _outcome(state, final, host)
-    evidence = (*notices, *_evidence(state, final, root, meter, check_argv))
+    proof = host.evaluation(final) if check_argv is not None else None
+    outcome = replace(
+        outcome,
+        verification=proof,
+        verified=outcome.verified and proof is not None and proof.evidence.status == "passed",
+    )
+    evidence = (*notices, *_evidence(state, final, root, meter, proof))
     if outcome.resumable:
         evidence += (_budget_left(outcome, mandate.budgets, meter, max_model_calls),)
     return replace(outcome, evidence=evidence)
@@ -645,7 +679,7 @@ def _evidence(
     run: RunRecord,
     root: Workspace,
     meter: UsageMeter,
-    check: Sequence[str] | None,
+    proof: CheckEvaluation | None,
 ) -> tuple[str, ...]:
     """What the run did, from its own records: files changed with their sizes now, the finish
     check and its result, actions refused or waiting, and the budget used."""
@@ -669,11 +703,8 @@ def _evidence(
         lines.append(f"{path}: {how}" + (f" ({size} bytes now)" if size is not None else ""))
     if not changed:
         lines.append("no file was changed")
-    checks = [step for step in steps if step.type == FINISH_CHECK and step.status == "completed"]
-    if check is not None and checks:
-        exit_code = (checks[-1].output_refs or {}).get("exit_code")
-        result = "passed" if exit_code == 0 else f"failed (exit code {exit_code})"
-        lines.append(f"finish check `{shlex.join(check)}` {result}, last of {len(checks)} runs")
+    if proof is not None:
+        lines.append(proof.summary())
     refused = [step for step in steps if step.status == "skipped"]
     if refused:
         lines.append(f"{len(refused)} action(s) refused or superseded")
