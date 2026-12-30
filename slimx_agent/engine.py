@@ -895,8 +895,25 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             elif step_id is None:
                 continue
             elif kind == contracts.ACTION_RETRIED:
-                self.retried.add(str(step_id))
-                self.generation.pop(str(step_id), None)
+                key = str(step_id)
+                self.retried.add(key)
+                self.generation.pop(key, None)
+                # A later read generation may itself have been interrupted. Legacy
+                # retry events have no payload. Trust the original published row
+                # and the catalog, never a claimed type or a retry marker alone.
+                row = by_id.get(key)
+                if (
+                    key in self.settled
+                    and key in self.proposed
+                    and row is not None
+                    and row.status == "running"
+                    and payload.get("type", row.type) == row.type
+                    and payload.get("reason_code", "outcome_unknown") == "outcome_unknown"
+                    and self._bound_row(row)
+                    and self._is_read(descriptor := self.catalog.get(row.type))
+                    and self._replay_safe(descriptor, policies.step_arguments(row))
+                ):
+                    self.settled.pop(key)
             elif kind == contracts.STEP_STARTED:
                 self.generation[str(step_id)] = _GENERATION_STARTED
             elif kind in (contracts.STEP_COMPLETED, contracts.STEP_FAILED):
@@ -2071,6 +2088,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                     self.empty_listings[proposed[1]] = not changed
         return _Control.CONTINUE
 
+    @staticmethod
+    def _is_read(descriptor: ActionDescriptor | None) -> bool:
+        return (
+            descriptor is not None
+            and descriptor.capability == READ
+            and descriptor.level == EffectLevel.L0
+        )
+
     def _unknown_outcome(
         self, run: RunT, step: StepT, descriptor: ActionDescriptor | None, arguments: object
     ) -> _Control:
@@ -2083,12 +2108,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         # A replay-safe L0 read is retried once per drive, so a read left unknown by a stopped
         # process runs again on every resume instead of asking a member; any other replay-safe
         # action (model reasoning, say, which costs) once per action, across drives.
-        read = (
-            descriptor is not None
-            and descriptor.capability == READ
-            and descriptor.level == EffectLevel.L0
-        )
-        tried = self.retried_this_drive if read else self.retried
+        tried = self.retried_this_drive if self._is_read(descriptor) else self.retried
         if self._replay_safe(descriptor, arguments) and str(step.id) not in tried:
             self.retried.add(str(step.id))
             self.retried_this_drive.add(str(step.id))
