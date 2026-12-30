@@ -1471,7 +1471,8 @@ class NativeDecider[RunT, StepT]:
                 return None
 
         def capacity(selection: _Assembly) -> int:
-            return len(self._menu(offered, selection.menu_chars, state.mode)[0])
+            ordered = _ordered(offered, state.described)
+            return len(self._menu(ordered, selection.menu_chars, state.mode)[0])
 
         def select(tokens: int | None, selection: _Assembly) -> list[ModelMessage]:
             self._output_tokens = tokens
@@ -1480,10 +1481,12 @@ class NativeDecider[RunT, StepT]:
             self._shown_reads = selection.shown_reads
             return selection.messages
 
+        # No model maximum and no host serializer means the port owns the
+        # default. A heuristic cannot promise an explicit override is supported.
+        if target is None and self._request_fits is None:
+            return select(None, self._messages_once(context, state, new, offered))
         initial = probe(target)
         if initial is not None and capacity(initial) == len(offered):
-            return select(target, initial)
-        if target is None and self._request_fits is None and initial is not None:
             return select(target, initial)
 
         # A soft output preference must not hide a usable action. Test the smallest

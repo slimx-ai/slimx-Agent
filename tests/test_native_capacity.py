@@ -317,3 +317,15 @@ def test_fitting_prefers_advertising_all_usable_actions_to_a_soft_output_target(
     sent = model.requests[0]
     assert len(text(sent)) == len(text(first.requests[0]))
     assert sent.max_output_tokens == 439
+
+
+def test_unknown_default_can_use_an_explicit_reservation_with_host_fit_only():
+    def fits(request):
+        return request.max_output_tokens is not None and request.max_output_tokens <= 768
+
+    decider, model, _, _ = fixture(
+        capabilities=replace(LARGE, max_output_tokens=None),
+        request_fits=fits,
+    )
+    decider.decide(None, context())
+    assert model.requests[0].max_output_tokens == 768
