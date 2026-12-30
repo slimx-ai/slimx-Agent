@@ -13,8 +13,8 @@ automated. Tagging and publishing always need explicit release authorization.
 | Tag | `v<version>` on the released commit, never moved or reused | Release authority only |
 | Artifact | An sdist, wheel, or container image, identified by its digest | Release authority only |
 
-- **A version is a candidate until tagged.** Until a tag exists, a version string names source,
-  not a release.
+- **A version is a candidate until it has a `v<version>` tag.** A downstream stack tag
+  records the source a host selected. It does not release a package version.
 - **Never reuse a released identity.** Never publish different bytes under a version that
   anyone has already consumed.
 - **Friendly names are not provenance.** An image tag or branch name proves nothing about
@@ -32,10 +32,9 @@ automated. Tagging and publishing always need explicit release authorization.
 - **0.20.0 is an unreleased source version.** It contains the 0.18.0/0.19.0 commits unchanged.
   Consumers identify it by exact commit until a tag exists.
 - **0.21.0 is the first tagged version.** `v0.21.0` names `841e51d`. It has no GitHub release.
-- **0.22.0 is a source version without a tag.** ControlRoom consumes it by exact source archive of
-  `14ab9fd0`.
-- **0.23.0 adds `slimx_agent.planner`.** It is released once the tag `v0.23.0` exists; that tag
-  names the released commit.
+- **0.22.0** was consumed as source at `14ab9fd0`. **`v0.23.0`** introduced the planner.
+- **0.24.0** clarifies planner references and adds batch annotations. Check the consuming host's lock
+  for its exact source revision and archive digest.
 
 ## Procedure
 

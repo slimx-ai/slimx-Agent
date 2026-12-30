@@ -63,10 +63,9 @@ caller's explicit choice. See [the planner](docs/planner.md).
 
 - **In-process:** the host calls `engine.execute_run_events(store, registry, run, profile=...)`
   with its own store, registry, and profile type.
-- **Standalone:** `slimx_agent.service` runs the loop in its own container. Every store
-  operation and tool invocation is an authenticated, lease-fenced callback to the host. The
-  container holds no database, credentials, or host code. The wire contract is
-  [`docs/service-contract.md`](docs/service-contract.md).
+- **Standalone.** `slimx_agent.service` drives the same loop using lease-fenced host callbacks.
+  The host keeps database and provider credentials. See [service authentication](docs/service-contract.md#auth)
+  for the shared internal token and local compatibility mode.
 
 ## Run an objective without a host application
 
