@@ -82,7 +82,10 @@ The original words stay in the request. Quoted examples confer no permission. A 
 the change takes precedence, while a separate restriction such as leaving the footer alone stays
 with an affirmative title change. For example, with Snake selected, adding "Do not edit Snake"
 or "No changes allowed" keeps the version read-only. Excluding a different version never selects
-it for editing. The host still checks access to the chosen version at use.
+it for editing. The reader checks each named version in an exclusion such as “Do not edit
+Pong or Snake.” A selected or displayed version cannot override a correction to a target
+answer. A pending correction in memory can only prompt a fresh choice on the same request,
+including after a reload or version change. The host still checks access at use.
 
 ## Follow one report from proposal to verification
 
