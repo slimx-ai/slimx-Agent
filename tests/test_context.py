@@ -1159,3 +1159,35 @@ def test_a_preexisting_unresolved_reply_survives_a_window_selection(selection):
     result = resolve(selected, sources, memory=Memory.load(saved.dump()))
     assert result.clarification == question and not result.operation
     assert correction.text in result.request and result.memory.target is None
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+@pytest.mark.parametrize("selection", [None, "shown", "target"])
+def test_a_lost_target_confirmation_never_returns_as_consent(withdrawn, selection):
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Change the title to blue.")
+    question = resolve(request, sources).clarification
+    choice = Answer(question.id, "snake@v1", "Do not edit Snake." if withdrawn else "")
+    first = resolve(replace(request, answer=choice), sources)
+    empty = resolve(request, [], memory=Memory.load(first.memory.dump()))
+    assert empty.status == "blocked" and not empty.operation and empty.target is None
+    selected = replace(request, **{selection: SNAKE.ref}) if selection else request
+    back = resolve(selected, sources, memory=Memory.load(empty.memory.dump()))
+    assert back.status == "clarify" and back.clarification.id == question.id
+    assert choice.text in back.request and back.memory.target is None
+    assert back.target is None or back.target.use == "evidence"
+
+
+def test_an_answered_target_can_still_wait_for_a_change_after_reload():
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Make it bigger.")
+    first = resolve(request, sources).clarification
+    choice = Answer(first.id, "snake@v1")
+    asked = resolve(replace(request, answer=choice), sources)
+    assert asked.clarification.code == "change" and asked.target.use == "evidence"
+    again = resolve(request, sources, memory=Memory.load(asked.memory.dump()))
+    assert again.clarification == asked.clarification and again.target.use == "evidence"
+    reply = Answer(again.clarification.id, text="Enlarge the title font.")
+    done = resolve(replace(request, answer=reply), sources, memory=again.memory)
+    assert done.status == "ready" and done.target.ref == SNAKE.ref
+    assert done.target.use == "working_copy"

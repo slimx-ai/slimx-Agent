@@ -965,6 +965,16 @@ def resolve(
                 asking.target = replace(asking.target, use=EVIDENCE)
     answers.update(asking.used)
     target = asking.target
+    if (
+        status == READY
+        and asking.operation == EDIT
+        and target is None
+        and (asking.pending_id in answers or any(what == "target" for what, _ in invalidated))
+    ):
+        status = BLOCKED
+        asking.operation = ""
+        blocker = Blocker("target_unavailable", "The earlier version is unavailable. Choose again.")
+        answers.setdefault(asking.pending_id, Answer(asking.pending_id))
     target_question = clarification is not None and clarification.code != "change"
     if reply and (target_question or (stale and status == BLOCKED)):
         # Store a pending correction separately from version-bound answers. It can only
@@ -973,7 +983,13 @@ def resolve(
             answers.pop(clarification.id, None)
         answers[asking.pending_id] = Answer(asking.pending_id, text=reply.text)
         memory = replace(memory, target=None, seen=None)
-    elif status == READY and target is not None and target.origin != INFERRED:
+    elif (
+        target is not None
+        and target.origin != INFERRED
+        and (status == READY or (asking.chose and clarification and clarification.code == "change"))
+    ):
+        # A confirmed version can survive a second question about the change.
+        # Store only its identity as evidence, never authority to carry out that change.
         memory = replace(memory, target=replace(target, use=EVIDENCE), seen=asking.newest(target))
     elif status == READY and asking.separate:
         memory = replace(memory, target=None, seen=None)
@@ -1248,9 +1264,11 @@ class _Asking:
             previous = {a.clarification_id: a for a in self.memory.answers}
             if pending := previous.get(self.pending_id):
                 self._unresolved(question, pending.text)
-            # Older memory stores unresolved target replies under the question itself.
-            if not reply and held is None and question.id in previous:
-                return self._choose(question, request.target or request.shown), CONFIRMED
+            # An orphaned answer might be a legacy correction or an invalidated
+            # confirmation. Only a fresh reply can adopt the version again.
+            saved = previous.get(question.id)
+            if not reply and held is None and saved and saved.option != SEPARATE:
+                self._unresolved(question, saved.text)
             if (
                 reply
                 and reply.clarification_id in previous
