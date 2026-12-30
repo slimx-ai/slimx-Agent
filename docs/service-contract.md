@@ -473,9 +473,21 @@ evaluated again. Visible arguments that do not match the action's descriptor are
 any ask, so an approval never makes them dispatchable. A refused action is skipped with
 `agent.mandate.refused`.
 
+**Dispatch after admission.** In objective mode the engine rereads the ordered queue
+after admission and again before entering the handler, after recording the running
+transition. It checks the consumer identity, arguments, required edges, producer
+references and versions, current grants, effective mandate and policy verdict.
+A changed binding can withhold dispatch even after a start event. If the handler
+was never entered, the engine can return its own running marker to pending and
+pause without spending an invocation retry. Restore the authoritative proposal or
+obtain a fresh decision as appropriate. These reads cannot close a race between
+the last read and the effect. At invocation, the host must atomically compare the
+current action and input versions with the exact receipt and authorization.
+
 **Indirect writes: the host MUST execute exactly what it admitted.** For an action whose claims
-the host declares (`apply_patch_sandbox`), the engine reads `/steps/{step}/claims` once per
-dispatch and binds the answer into the `action_digest` it sends to `/admit` (or that a member's
+the host declares (`apply_patch_sandbox`), the engine reads `/steps/{step}/claims` for the
+initial verdict and rechecks the claims just before invocation. It binds them into the
+`action_digest` it sends to `/admit` (or that a member's
 approval carries). The engine cannot see what the handler applies. The host MUST therefore
 freeze the staged content at admission and, when `/invoke` finds content that differs from what
 was admitted, refuse to run it (answer with no observable outcome, or `failed` when nothing was

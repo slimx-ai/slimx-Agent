@@ -925,3 +925,54 @@ def test_http_lost_publication_ack_validates_every_row_before_admission(fault):
         assert not any(url.endswith("/finish") for _, url in host.callback_log)
         assert resumed.json()["status"] == "paused"
         assert host.events["r1"][-1]["payload_json"]["reason_code"] == "decider_failed"
+
+
+@pytest.mark.parametrize("change", ["path", "edge", "grant", "mandate", "started"])
+def test_http_admission_cannot_authorize_a_changed_detached_row(change):
+    host = _objective_host()
+    producer = _action("evidence", "write_file", {"path": "src/evidence", "content": "one"})
+    producer.update(requires_v1=[], verified_input_version_v1="file@v1")
+    consumer = _action("report", "write_file", {"path": "src/report", "content": "two"})
+    if change == "grant":
+        consumer = _action("report", "run_command", {"argv": ["pytest"]})
+    consumer.update(requires_v1=["evidence"])
+    host.decisions = [
+        {
+            "kind": "act",
+            "decision_id": "d1",
+            "actions": [producer, consumer],
+            "dependencies_v1": [[], ["evidence"]],
+        },
+        {"kind": "finish", "decision_id": "d2"},
+    ]
+
+    class ChangeAfterReply:
+        def __init__(self):
+            self.inner = host.transport()
+
+        def request(self, method, url, **kwargs):
+            result = self.inner.request(method, url, **kwargs)
+            if method == "POST" and url.endswith("/steps/report/admit"):
+                if change == "path":
+                    host.steps["report"]["arguments"]["path"] = "tests/report"
+                if change == "edge":
+                    host.steps["report"]["requires_v1"] = []
+                if change == "grant":
+                    host.runs["r1"]["allowed_tools_json"] = []
+                if change == "mandate":
+                    host.mandate_wire = {**host.mandate_wire, "auto_level": None}
+            if (
+                method == "POST"
+                and url.endswith("/steps/report/state")
+                and change == "started"
+                and host.steps["report"]["status"] == "running"
+            ):
+                host.steps["report"]["arguments"]["path"] = "tests/report"
+            return result
+
+    service = TestClient(create_app(host_client=HostClient(client=ChangeAfterReply())))
+    result = service.post("/agent/runs/r1/execute", json=execution_body())
+    assert result.status_code == 200, result.text
+    sent = [url.split("/")[-2] for method, url in host.callback_log if url.endswith("/invoke")]
+    assert sent == ["evidence"] and result.json()["status"] == "paused"
+    assert not host.retried and len(host.decide_bodies) == 1

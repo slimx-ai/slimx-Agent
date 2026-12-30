@@ -2669,3 +2669,165 @@ def test_recovery_rechecks_a_fresh_snapshot_before_dispatch_and_completion(cut):
         if cut != "finish_drift":
             assert not host.admitted and not host.finish_calls
         assert store.run.status == "paused" and contracts.RUN_COMPLETED not in store.types()
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "unchanged",
+        "protected_at_proposal",
+        "path",
+        "edges",
+        "detached",
+        "consumer_id",
+        "producer",
+        "grant",
+        "policy",
+        "mandate",
+        "version_callback",
+        "start_callback",
+        "late_lease",
+        "late_version",
+        "late_reference",
+        "late_approval",
+        "late_host_error",
+    ],
+)
+def test_dispatch_binds_consumer_and_producer_after_admission(cut):
+    store, host, decider = _setup([])
+    propose = _with_prerequisite(store)
+
+    def create(context):
+        decision = propose(context)
+        if cut == "grant":
+            store.steps[1].type = "run_command"
+            store.steps[1].arguments = {"argv": ["pytest"]}
+        if cut == "protected_at_proposal":
+            store.steps[1].arguments["path"] = "tests/report"
+        return decision
+
+    decider.script = [create, ("finish",)]
+    calls = []
+
+    def invoke(ctx, run, step, profile):
+        calls.append((step.id, step.arguments.get("path", "command")))
+        return {"version": "v1"}
+
+    def version(run, producer):
+        if store.steps[1].status == "running":
+            if cut == "late_version":
+                return "v2"
+            if cut == "late_host_error":
+                raise RuntimeError("no receipt")
+        if cut == "version_callback" and any(key == "report" for key, _ in host.admitted):
+            store.steps[1].arguments["path"] = "tests/report"
+        return "v1"
+
+    host.prerequisite_version = version
+    original = host.admit
+
+    def admit(run, row, verdict):
+        original(run, row, verdict)
+        if row.id != "report":
+            return
+        if cut == "path":
+            row.arguments["path"] = "tests/report"
+        if cut == "edges":
+            row.requires_v1 = []
+        if cut == "detached":
+            from copy import deepcopy
+
+            store.steps[1] = deepcopy(row)
+            store.steps[1].arguments["path"] = "tests/report"
+        if cut == "consumer_id":
+            row.id = "other"
+        if cut == "producer":
+            store.steps[0].arguments["content"] = "different"
+        if cut == "grant":
+            run.allowed_tools_json = []
+        if cut == "policy":
+            run.approval_policy = "manual"
+        if cut == "mandate":
+            host.mandate_value = _mandate(auto_level=EffectLevel.L0)
+
+    host.admit = admit
+    append = store.append_event
+
+    def at_start(*a, **kw):
+        event = append(*a, **kw)
+        if event["type"] == contracts.STEP_STARTED and event["agent_step_id"] == "report":
+            if cut == "start_callback":
+                store.steps[1].requires_v1 = []
+            if cut == "late_reference":
+                store.steps[0].output_refs["version"] = "v2"
+            if cut == "late_approval":
+                store.steps[1].requires_approval = True
+            if cut == "late_lease":
+                host.check_lease = lambda: store.steps[1].arguments.update(path="tests/report")
+        return event
+
+    store.append_event = at_start
+    _drive(store, host, decider, _registry(write_file=invoke, run_command=invoke))
+    if cut == "unchanged":
+        assert calls == [(key, "src/" + key) for key in ("evidence", "report", "other")]
+        assert store.run.status == "completed"
+    elif cut == "protected_at_proposal":
+        assert calls == [("evidence", "src/evidence")] and store.run.status == "awaiting_approval"
+    elif cut == "producer":
+        assert calls == [("evidence", "src/evidence"), ("other", "src/other")]
+        assert store.steps[1].status == "skipped"
+    else:
+        assert calls == [("evidence", "src/evidence")]
+        assert store.run.status == "paused" and not host.finish_calls
+        assert not host.retried and not any(step.status == "running" for step in store.steps)
+        reason = "host_error" if cut == "late_host_error" else "unpersisted_actions"
+        assert _paused_on(store)["reason_code"] == reason
+        if cut == "path":
+            host.admit = original
+            store.steps[1].arguments["path"] = "src/report"
+            store.run.status = "planned"
+            _drive(store, host, decider, _registry(write_file=invoke))
+            assert calls == [(key, "src/" + key) for key in ("evidence", "report", "other")]
+            assert store.run.status == "completed"
+
+
+def test_replay_safe_read_rechecks_the_admission_for_each_generation():
+    store, host, decider = _setup([("act", [("run_command", {"argv": ["pytest"]})]), ("finish",)])
+    calls = []
+
+    def invoke(ctx, run, step, profile):
+        calls.append(list(step.arguments["argv"]))
+        raise StepOutcomeUnknown("interrupted")
+
+    original = host.admit
+
+    def admit(run, step, verdict):
+        original(run, step, verdict)
+        if host.retried:
+            step.arguments["argv"] = ["changed"]
+
+    host.admit = admit
+    _drive(store, host, decider, _registry(run_command=invoke))
+    assert calls == [["pytest"]] and host.retried == ["a1"]
+    assert store.run.status == "paused" and not host.finish_calls
+
+
+def test_an_indirect_write_rechecks_claims_after_the_receipt():
+    store, host, decider = _setup([("act", [("apply_patch_sandbox", {})]), ("finish",)])
+    host.claims["a1"] = ResourceClaims(writes=("src/safe.py",))
+    original = host.admit
+
+    def admit(run, row, verdict):
+        original(run, row, verdict)
+        host.claims["a1"] = ResourceClaims(writes=("tests/changed.py",))
+
+    host.admit = admit
+    calls = []
+    registry = _registry(apply_patch_sandbox=lambda *args: calls.append("applied"))
+    _drive(store, host, decider, registry)
+    assert not calls and store.run.status == "paused"
+    assert store.steps[0].status == "pending" and not host.retried
+    store.run.status = "planned"
+    _drive(store, host, decider, registry)
+    assert not calls and store.run.status == "awaiting_approval"
+    assert store.payloads(contracts.MANDATE_ASKED)[-1]["reason_code"] == "protected_path"

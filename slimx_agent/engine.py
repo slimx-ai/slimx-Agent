@@ -566,6 +566,7 @@ def run_step[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     *,
     profile: ProfileT,
     unexpected_is_unknown: bool = False,
+    _before_invoke: Callable[[], tuple[ContextT, RunT, StepT]] | None = None,
 ) -> StepT:
     """Execute one step. Returns the step as ``completed``/``failed``/``skipped``, or re-read
     at a gate after a prepared action; raises :class:`StepOutcomeUnknown` untouched.
@@ -577,12 +578,19 @@ def run_step[RunT: RunView, StepT: StepView, ContextT, ProfileT](
     store.set_step_state(step_id, "running")
     store.append_event(run.id, contracts.STEP_STARTED, step_id=step_id, payload={"type": step.type})
 
+    # Objective dispatch validates after the running transition and event callbacks.
+    # A withheld call has a known no-entry outcome, outside the handler error path.
+    dispatch = _before_invoke() if _before_invoke is not None else None
+    if dispatch is not None:
+        _, run, step = dispatch
     handler = registry.resolve(step.type)
     if handler is None:
         return _fail_step(store, run, step_id, step.type, f"Unsupported step type {step.type!r}")
 
     try:
-        output_refs = handler(store.handler_context, run, step, profile)
+        output_refs = handler(
+            dispatch[0] if dispatch is not None else store.handler_context, run, step, profile
+        )
     except StepActionPrepared:
         # The host committed a new action generation and re-parked the step. Re-read it rather
         # than writing a false completed/skipped/failed state; the outer loop will apply policy
@@ -626,6 +634,10 @@ class _Control(Enum):
     CONTINUE = "continue"
     COMPLETE = "complete"
     STOP = "stop"
+
+
+class _DispatchChanged(Exception):
+    """The approved generation no longer describes the next invocation."""
 
 
 class _HostCallbackFailed(Exception):
@@ -1949,26 +1961,24 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             row.type, policies.step_arguments(row)
         )
 
-    def _prerequisite_digest(
-        self, run: RunT, step: StepT, steps: Sequence[StepT], mandate: Mandate, digest: str
-    ) -> str | None:
+    def _current_inputs(
+        self, run: RunT, step: StepT, steps: Sequence[StepT], mandate: Mandate
+    ) -> dict[str, StepT] | None:
         required = self.prerequisites.get(str(step.id))
         if not required:
-            return digest
-        current = getattr(self.host, "prerequisite_version", None)
+            return {}
         by_id = {str(row.id): row for row in steps}
-        inputs = {}
+        producers = {}
         for key in required:
-            producer = by_id.get(key)
+            row = by_id.get(key)
             if (
-                producer is None
-                or producer.status != "completed"
+                row is None
+                or row.status != "completed"
                 or key in self.closed
-                or not self._bound_row(producer)
-                or current is None
+                or not self._bound_row(row)
             ):
                 return None
-            descriptor = self.catalog.get(producer.type)
+            descriptor = self.catalog.get(row.type)
             if descriptor is None or (
                 descriptor.grant is not None
                 and (
@@ -1977,6 +1987,37 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 )
             ):
                 return None
+            producers[key] = row
+        return producers
+
+    def _input_references(self, step_id: HostId, steps: Sequence[StepT]) -> str:
+        # Capture the observed references by value. In-process rows can be mutated
+        # through shared objects. Keep this local comparison out of wire receipts.
+        required = self.prerequisites.get(str(step_id))
+        if not required:
+            return ""
+        keys = set(required)
+        return action_digest(
+            "input_references",
+            {
+                str(row.id): getattr(row, "output_refs", None)
+                for row in steps
+                if str(row.id) in keys
+            },
+        )
+
+    def _prerequisite_digest(
+        self, run: RunT, step: StepT, steps: Sequence[StepT], mandate: Mandate, digest: str
+    ) -> str | None:
+        required = self.prerequisites.get(str(step.id))
+        if not required:
+            return digest
+        current = getattr(self.host, "prerequisite_version", None)
+        producers = self._current_inputs(run, step, steps, mandate)
+        if current is None or producers is None:
+            return None
+        inputs = {}
+        for key, producer in producers.items():
             version = self._call(
                 "prerequisite_version", _bound(_checked_text, current, run, producer)
             )
@@ -1985,9 +2026,38 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             inputs[key] = (self.proposed[key][1], version)
         return action_digest("requires_v1", {"action": digest, "inputs": inputs})
 
+    def _current_action(
+        self,
+        run_id: HostId,
+        step_id: HostId,
+        descriptor: ActionDescriptor,
+        review: bool,
+        status: str,
+    ) -> tuple[RunT, StepT, Sequence[StepT]]:
+        # The host can return detached snapshots. Never rely on mutations being
+        # visible through the objects handed to an earlier callback.
+        current = self.reader.get_run(run_id)
+        rows = self.reader.get_steps(run_id)
+        row = next((item for item in rows if item.status not in _SETTLED_OBJECTIVE), None)
+        if (
+            current is None
+            or current.id != run_id
+            or current.status != "running"
+            or row is None
+            or row.id != step_id
+            or row.type != descriptor.name
+            or row.status != status
+            or row.requires_approval != review
+            or not self._matches_publication(rows)
+            or not self._bound_row(row)
+        ):
+            raise _DispatchChanged
+        return current, row, rows
+
     def _act(
         self, run: RunT, step: StepT, steps: Sequence[StepT], drive_started: float
     ) -> _Control:
+        run_id, step_id, review = run.id, step.id, step.requires_approval
         descriptor = self.catalog.get(step.type)
         arguments = getattr(step, "arguments", None)
         if step.status == "running":
@@ -2023,6 +2093,7 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         if not self._bound_row(step):
             return self._pause(run, PAUSE_UNPERSISTED_ACTIONS, "A dependency binding changed.")
         original = verdict.action_digest
+        references = self._input_references(step_id, steps)
         bound = self._prerequisite_digest(run, step, steps, mandate, original)
         if bound is None:
             self._close(
@@ -2054,6 +2125,42 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 return self._ask(run, step, verdict)
             if not self._admit(run, step, verdict, record_state=False):
                 return _Control.STOP
+
+        def before_invoke() -> tuple[ContextT, RunT, StepT]:
+            # Acquire the handler context before the final reads. A host must still
+            # compare its own receipt atomically with the effect at invocation.
+            context = self._call("handler_context", lambda: self.store.handler_context)
+            claims = self._resolve_claims(run, step) if descriptor.host_claims else None
+            inputs = self._prerequisite_digest(run, step, steps, mandate, original)
+            active = self._mandate(run)
+            self.host.check_lease()
+            fresh, consumer, rows = self._current_action(
+                run_id, step_id, descriptor, review, "running"
+            )
+            confirmed = evaluate(
+                descriptor,
+                getattr(consumer, "arguments", None),
+                active.effective(fresh.approval_policy),
+                run_grants=policies.granted_tools(fresh),
+                review_mark=consumer.requires_approval,
+                resolved_claims=claims,
+            )
+            if (
+                inputs != bound
+                or active != mandate
+                or confirmed.action_digest != original
+                or replace(confirmed, action_digest=bound) != verdict
+                or self._current_inputs(fresh, consumer, rows, active) is None
+                or references != self._input_references(step_id, rows)
+            ):
+                raise _DispatchChanged
+            return context, fresh, consumer
+
+        reason = "The admitted action, its inputs or authority changed before invocation. Reconcile and resume."
+        try:
+            run, step, steps = self._current_action(run_id, step_id, descriptor, review, "approved")
+        except _DispatchChanged:
+            return self._pause(run, PAUSE_UNPERSISTED_ACTIONS, reason)
         if (
             original != bound
             and self._prerequisite_digest(run, step, steps, mandate, original) != bound
@@ -2061,8 +2168,15 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
             self._close(run, step, "prerequisite_unmet", "A required input changed at admission.")
             return _Control.CONTINUE
         self.host.check_lease()
+        if (
+            step.id != step_id
+            or step.type != descriptor.name
+            or step.status != "approved"
+            or not self._bound_row(step)
+        ):
+            return self._pause(run, PAUSE_UNPERSISTED_ACTIONS, reason)
         self.drive_actions += 1
-        self.generation[str(step.id)] = _GENERATION_STARTED
+        self.generation[str(step_id)] = _GENERATION_STARTED
         try:
             ran = run_step(
                 self.store,
@@ -2071,7 +2185,17 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
                 step,
                 profile=self.profile,
                 unexpected_is_unknown=True,
+                _before_invoke=before_invoke,
             )
+        except (_DispatchChanged, _HostCallbackFailed) as exc:
+            # No handler was entered. Restore only our own running marker. This
+            # is neither a terminal outcome nor an automatic invocation retry.
+            held = self.reader.get_step(step_id)
+            if held is not None and held.id == step_id and held.status == "running":
+                self.store.set_step_state(step_id, "pending")
+            if isinstance(exc, _HostCallbackFailed):
+                raise
+            return self._pause(run, PAUSE_UNPERSISTED_ACTIONS, reason)
         except StepOutcomeUnknown:
             return self._unknown_outcome(run, step, descriptor, arguments)
         if ran.status == "awaiting_approval":
@@ -2144,10 +2268,14 @@ class _ObjectiveDrive[RunT: RunView, StepT: StepView, ContextT, ProfileT]:
         self, run: RunT, step: StepT, verdict: Verdict, *, record_state: bool = True
     ) -> bool:
         """Bind an automatic verdict on the host, then record it. ``False``: parked instead."""
+        step_id = step.id
         try:
             self._call("admit", lambda: self.host.admit(run, step, verdict))
         except AdmissionRefused:
             self._ask(run, step, replace(verdict, decision=ASK, reason_code=REASON_HOST_REFUSED))
+            return False
+        if step.id != step_id or not self._bound_row(step):
+            self._pause(run, PAUSE_UNPERSISTED_ACTIONS, "The action changed during admission.")
             return False
         if record_state:
             self.store.set_step_state(step.id, "approved")
