@@ -1191,3 +1191,85 @@ def test_an_answered_target_can_still_wait_for_a_change_after_reload():
     done = resolve(replace(request, answer=reply), sources, memory=again.memory)
     assert done.status == "ready" and done.target.ref == SNAKE.ref
     assert done.target.use == "working_copy"
+
+
+_ORDERED = "Add combat.js and load it after game.js, without touching game.js."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _ORDERED,
+        _ORDERED + " Do not change styles.css. One loop only.",
+        "Add theme.css before base.css, without changing base.css.",
+        "Please add x.min.js and load it before core.min.js. Never change core.min.js.",
+        "Insert HUD.js and load it after Game.js, without touching game.js or styles.css.",
+        "Add extra.js, load extra.js after base.js. Do not edit base.js.",
+    ],
+)
+@pytest.mark.parametrize("mode", ["target", "shown", "reply"])
+def test_ordering_a_new_file_does_not_request_a_write_to_its_anchor(text, mode):
+    assert read_request(text).operation == "edit"
+    if mode == "reply":
+        request = ContextRequest("Make it bigger.", target=SNAKE.ref)
+        question = resolve(request, [SNAKE]).clarification
+        request = replace(request, answer=Answer(question.id, text=text))
+    else:
+        request = ContextRequest(text, **{mode: SNAKE.ref})
+    result = resolve(request, [SNAKE])
+    replay = resolve(
+        replace(request, answer=None), [SNAKE], memory=Memory.load(result.memory.dump())
+    )
+    for choice in (result, replay):
+        assert choice.status == "ready" and choice.operation == "edit"
+        assert choice.target.ref == SNAKE.ref and choice.target.use == "working_copy"
+        assert text in choice.request
+    readonly = resolve(ContextRequest(text, "answer", target=SNAKE.ref), [SNAKE])
+    assert readonly.operation == "answer" and readonly.target.use == "evidence"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _ORDERED + " Leave the application as it is.",
+        _ORDERED + " Read-only please.",
+        _ORDERED + " No changes allowed.",
+        _ORDERED + " Do not make any changes.",
+        _ORDERED + " Do not modify snake@v1.",
+        _ORDERED + " Do not edit Pong or Snake.",
+        _ORDERED[:-1] + " or the app.",
+        _ORDERED[:-1] + " or Snake.",
+        _ORDERED[:-1] + " or combat.js.",
+        _ORDERED[:-1] + ", then update game.js.",
+        _ORDERED + " Edit game.js.",
+        "Edit game.js. " + _ORDERED,
+        "Add game.js and load it after game.js, without touching game.js.",
+        "Add combat.js and load it after game.js. Update game.js without editing game.js.",
+        "Add combat.js and edit game.js, without touching game.js.",
+        "Add combat.js after editing game.js, without touching game.js.",
+        "Add combat.js and load it after game.js, without touching anything.",
+        "Change the title after game.js, without touching game.js.",
+    ],
+)
+@pytest.mark.parametrize("reply", [False, True])
+def test_load_order_cannot_hide_a_contradiction_or_revive_a_withdrawn_edit(text, reply):
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest(text, "edit", target=SNAKE.ref)
+    if reply:
+        request = ContextRequest("Make it bigger.", "edit", target=SNAKE.ref)
+        question = resolve(request, sources).clarification
+        request = replace(request, answer=Answer(question.id, text=text))
+    result = resolve(request, sources)
+    replay = resolve(
+        replace(request, answer=None), sources, memory=Memory.load(result.memory.dump())
+    )
+    for choice in (result, replay):
+        assert choice.operation != "edit" and choice.target.use == "evidence"
+        assert text in choice.request
+
+
+def test_a_load_order_reference_never_hides_the_selected_source_identity():
+    source = app("game.js")
+    result = resolve(ContextRequest(_ORDERED, target=source.ref), [source])
+    assert result.operation == "answer" and result.target.use == "evidence"
+    assert result.target.ref == source.ref and result.request == _ORDERED
