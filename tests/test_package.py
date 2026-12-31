@@ -235,6 +235,8 @@ def _module_level_imports(module_name: str, *, full: bool = False) -> set[str]:
 
 CORE_MODULES = (
     "source_text",
+    "verification",
+    "dependencies",
     "context",
     "actions",
     "contracts",
@@ -258,6 +260,8 @@ CORE_MODULES = (
     [
         ("actions", set()),
         ("source_text", set()),
+        ("verification", set()),
+        ("dependencies", set()),
         ("context", set()),
         ("contracts", set()),
         ("mandate", set()),
@@ -277,6 +281,7 @@ CORE_MODULES = (
         ("reference.cli", set()),
         ("reference.host", set()),
         ("reference.run", set()),
+        ("reference.reservations", set()),
         ("reference.state", set()),
         ("reference.store", set()),
         # The model adapter imports its library only when used, so the module itself needs
@@ -301,6 +306,7 @@ CORE_MODULES = (
         ("planner.graph", set()),
         ("planner.prompt", set()),
         ("planner.references", set()),
+        ("planner.review", set()),
         ("planner.schema", {"pydantic"}),
         ("planning", set()),
         ("service", {"fastapi", "pydantic"}),

@@ -1288,3 +1288,183 @@ def test_no_missing_usage_after_refusal_before_first_send(greet, tmp_path):
     assert first.reason_code == "budget_exhausted" and not model.requests
     final = run_objective(OBJECTIVE, **args, resume=True, mandate=reference_mandate(OBJECTIVE))
     assert final.status == "completed" and len(model.requests) == 1
+
+
+def test_a_check_on_the_same_bytes_is_bound_to_the_accepted_fixture(greet):
+    store = InMemoryRunStore()
+    root = Workspace(greet)
+    mandate = reference_mandate(OBJECTIVE, run_commands=True, check=CHECK)
+    run = store.create_run()
+
+    def host(version, checker=CHECK):
+        return ReferenceHost(
+            store,
+            mandate,
+            FileObservations(greet.parent / "o"),
+            workspace=root,
+            check=checker,
+            check_inputs={"expected": version},
+            objective=OBJECTIVE,
+        )
+
+    first = host("A")
+    decision = Decision("finish", "d1", reason="done")
+    assert first.verify_finish(run, decision).deferred
+    (check,) = store.get_steps(run.id)
+    store.set_step_state(check.id, "completed", output_refs={"exit_code": 0})
+    assert host("A").verify_finish(run, decision).accepted
+    assert host("B").evaluation(run).evidence.status == "unverified"
+    assert host("A", ["different"]).evaluation(run).evidence.status == "unverified"
+    assert host("B").verify_finish(run, decision).deferred
+    assert len(store.get_steps(run.id)) == 2
+
+
+@pytest.mark.parametrize("change", ["none", "checker", "fixture", "workspace"])
+def test_interrupt_after_check_before_commit_keeps_exact_credit(
+    greet, tmp_path, monkeypatch, change
+):
+    from slimx_agent.objective import LeaseLost
+
+    (greet / "greet.py").write_text('def greet(name): return "Hello, " + name + "!"\n')
+    model = ScriptedModel([finish("actions")], MODES["actions"])
+    args = {
+        "workspace": greet,
+        "model": model,
+        "state_dir": tmp_path / "state",
+        "runner": _runner(),
+        "check": CHECK,
+        "check_revision": "A",
+        "check_inputs": {"data": "A"},
+    }
+    verify = ReferenceHost.verify_finish
+
+    def interrupt(*args):
+        verdict = verify(*args)
+        if verdict.accepted:
+            raise LeaseLost()
+        return verdict
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReferenceHost, "verify_finish", interrupt)
+        with pytest.raises(LeaseLost):
+            run_objective(OBJECTIVE, **args)
+    if change == "checker":
+        args["check_revision"] = "B"
+    if change == "fixture":
+        args["check_inputs"] = {"data": "B"}
+    if change == "workspace":
+        (greet / "extra").write_text("new input")
+    result = run_objective(OBJECTIVE, **args, resume=True)
+    assert result.verified and result.decisions == len(model.requests) == 1
+    assert result.actions == (1 if change == "none" else 2)
+    assert result.to_json()["verification"]["evidence"]["status"] == "passed"
+
+
+@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize("mode", ["json", "actions"])
+def test_proposal_edges_survive_the_journal_and_select_external_ids(tmp_path, valid, mode):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    if valid:
+        (root / "input.txt").write_text("42")
+    actions = [
+        {"name": "read_file", "arguments": {"path": "input.txt"}},
+        {
+            "name": "write_file",
+            "arguments": {"path": "report.txt", "content": "42"},
+            "requires": [1],
+        },
+        {"name": "write_file", "arguments": {"path": "other.txt", "content": "independent"}},
+    ]
+    reply = (
+        ModelReply(json.dumps({"actions": actions, "notes": "remember this"}))
+        if mode == "json"
+        else ModelReply(
+            "",
+            tuple(
+                ActionCall(a["name"], a["arguments"], requires=tuple(a.get("requires", [])))
+                for a in actions
+            ),
+        )
+    )
+    model = ScriptedModel([reply, finish(mode)], MODES[mode])
+    result = run_objective(
+        "Report the evidence.", workspace=root, model=model, state_dir=tmp_path / "state"
+    )
+    assert result.status == "completed"
+    assert (root / "other.txt").exists()
+    assert (root / "report.txt").exists() == valid
+    steps = JsonlRunStore(tmp_path / "state" / "journal.jsonl").get_steps(result.run_id)
+    assert steps[1].requires_v1 == [steps[0].id]
+    assert steps[1].status == ("completed" if valid else "skipped")
+
+
+@pytest.mark.parametrize("requires", [[True], [2], [1, 1], [0], ["1"], "bad"])
+def test_unrepresentable_prerequisites_are_rejected_before_publication(tmp_path, requires):
+    action = {"name": "write_file", "arguments": {"path": "a", "content": "x"}}
+    reply = ModelReply(json.dumps({"actions": [action, {**action, "requires": requires}]}))
+    model = ScriptedModel([reply, finish("json")], MODES["json"])
+    outcome = run_objective("Report the evidence.", workspace=tmp_path, model=model)
+    assert not (tmp_path / "a").exists() and outcome.actions == 0
+    assert len(model.requests) == 2
+
+
+def test_prerequisite_credit_requires_complete_matching_live_bytes(tmp_path):
+    store = InMemoryRunStore()
+    host = ReferenceHost(
+        store,
+        reference_mandate("Report"),
+        FileObservations(tmp_path / "o"),
+        workspace=Workspace(tmp_path),
+    )
+    run = store.create_run()
+    step = store.add_step(run.id, "write_file", {"path": "input", "content": "42"})
+    assert host.prerequisite_version(run, step) is None
+    store.set_step_state(step.id, "completed", output_refs={"bytes": 2})
+    assert host.prerequisite_version(run, step) is None
+    path = tmp_path / "input"
+    path.write_text("42")
+    version = host.prerequisite_version(run, step)
+    assert version
+    path.write_text("43")
+    assert host.prerequisite_version(run, step) is None
+    path.write_text("42")
+    read = store.add_step(run.id, "read_file", {"path": "input"})
+    store.set_step_state(
+        read.id, "completed", output_refs={"bytes": 2, "sha256": version, "coverage": "partial"}
+    )
+    assert host.prerequisite_version(run, read) is None
+    assert host.prerequisite_version(run, store.add_step(run.id, "run_command", {})) is None
+
+
+def test_changed_fixture_cannot_relabel_a_queued_check(tmp_path, greet, monkeypatch):
+    from slimx_agent.objective import LeaseLost
+
+    (greet / "greet.py").write_text('def greet(name): return "Hello, " + name + "!"\n')
+    model = ScriptedModel([finish("actions")], MODES["actions"])
+    args = {
+        "workspace": greet,
+        "model": model,
+        "state_dir": tmp_path / "state",
+        "runner": _runner(),
+        "check": CHECK,
+    }
+    verify = ReferenceHost.verify_finish
+
+    def interrupt(*args):
+        assert verify(*args).deferred
+        raise LeaseLost()
+
+    with pytest.raises(ValueError, match="nonempty check"):
+        run_objective(OBJECTIVE, **args, check_revision=" ")
+    with monkeypatch.context() as patch:
+        patch.setattr(ReferenceHost, "verify_finish", interrupt)
+        with pytest.raises(LeaseLost):
+            run_objective(OBJECTIVE, **args, check_revision="A")
+    with pytest.raises(ValueError, match="supply the current"):
+        run_objective(OBJECTIVE, **args, resume=True)
+    outcome = run_objective(OBJECTIVE, **args, resume=True, check_revision="B")
+    assert outcome.verified and len(model.requests) == 1
+    first, second = JsonlRunStore(tmp_path / "state" / "journal.jsonl").get_steps(outcome.run_id)
+    assert first.status == "failed" and second.status == "completed"
+    assert first.meta["claim_digest"] != second.meta["claim_digest"]

@@ -357,7 +357,7 @@ def test_read_file_bounds_size_and_refuses_binary_and_directories(ws, monkeypatc
     pack, observations = _workspace_pack(ws)
     assert "binary file" in _text(observations, _call(pack, "read_file", path="blob.bin"))
     text = _text(observations, _call(pack, "read_file", path="README.md"))
-    assert "only the first 10 bytes were read" in text
+    assert "byte_limit" in text and "continuation" in text
     with pytest.raises(WorkspaceError, match="not a file"):
         _call(pack, "read_file", path="src")
     with pytest.raises(WorkspaceError, match="not a file"):
@@ -395,8 +395,98 @@ def test_search_files_finds_literal_matches_within_bounds(ws, monkeypatch):
     (ws / "many.txt").write_text("x\n" * 10, encoding="utf-8")
     capped = _call(pack, "search_files", pattern="x", path="many.txt")
     assert capped["matches"] == 2 and "(stopped at 2 matches)" in _text(observations, capped)
-    monkeypatch.setattr(workspace, "MAX_SEARCH_FILE_BYTES", 4)
-    assert _call(pack, "search_files", pattern="hello")["matches"] == 0
+    assert capped["coverage"] == "partial" and capped["reason"] == "hit_limit"
+    limited = _call(pack, "search_files", pattern="hello", max_file_bytes=4, path="README.md")
+    assert limited["matches"] == 0 and limited["coverage"] == "partial"
+    assert limited["files_skipped"] == 1 and limited["reason"] == "file_limit"
+    assert "inconclusive" in _text(observations, limited)
+
+
+@pytest.mark.parametrize("lines", [9000, 10500, 21000])
+def test_requested_line_and_search_reach_the_end_of_larger_files(ws, lines):
+    path = ws / "large"
+    path.write_bytes((b"A" * 99 + b"\n") * lines + b"NEEDLE\n")
+    pack, observations = _workspace_pack(ws)
+    read = _call(pack, "read_file", path="large", start_line=lines + 1)
+    assert f"{lines + 1}| NEEDLE" in _text(observations, read)
+    assert read["lines"] == lines + 1 and read["bytes_scanned"] == path.stat().st_size
+    search = _call(pack, "search_files", path="large", pattern="NEEDLE")
+    assert f"large:{lines + 1}: NEEDLE" in _text(observations, search)
+    assert search["complete"] is True and search["files_scanned"] == 1
+    assert search["bytes_scanned"] == path.stat().st_size
+
+
+def test_read_continuation_inside_utf8_line_requires_the_same_file_and_access(ws):
+    path = ws / "page"
+    path.write_text("abc🦉xyz\r\nnext", encoding="utf-8")
+    pack, observations = _workspace_pack(ws)
+    first = _call(pack, "read_file", path="page", max_bytes=5)
+    assert "sha256" not in first and first["coverage"] == "partial"
+    assert first["reason"] == "byte_limit" and first["end_column"] == 3
+    assert "1| abc" in _text(observations, first) and "�" not in _text(observations, first)
+    resume = {"path": "page", "continuation": first["continuation"]}
+    assert workspace.READ_FILE.check_arguments(resume) is None
+    second = _call(pack, "read_file", **resume, max_lines=1)
+    assert "1| 🦉xyz" in _text(observations, second) and second["start_column"] == 4
+    assert second["reason"] == "line_limit"
+    last = _call(pack, "read_file", path="page", continuation=second["continuation"])
+    assert "2| next" in _text(observations, last)
+    assert last["complete"] and "continuation" not in last and "sha256" not in last
+    with pytest.raises(WorkspaceError, match="continuation"):
+        _call(pack, "read_file", **resume, start_line=2)
+    with pytest.raises(WorkspaceError, match="continuation"):
+        _call(pack, "read_file", path="page", continuation="malformed")
+    with pytest.raises(WorkspaceError, match="UTF-8"):
+        _call(pack, "read_file", **resume, max_bytes=2)
+    replacement = ws / "replacement"
+    replacement.write_bytes(b"X" * path.stat().st_size)
+    replacement.replace(path)
+    with pytest.raises(WorkspaceError, match="continuation"):
+        _call(pack, "read_file", **resume)
+    path.unlink()
+    with pytest.raises(WorkspaceError, match="not a file"):
+        _call(pack, "read_file", **resume)
+
+
+def test_literal_search_centers_a_hit_across_stream_boundaries_and_reports_column(ws):
+    from io import DEFAULT_BUFFER_SIZE
+
+    prefix = "A" * (DEFAULT_BUFFER_SIZE - 1)
+    (ws / "giant").write_text(prefix + "🔎NEEDLE" + prefix + "\r\n" + "B" * 320 + "NEEDLE")
+    pack, observations = _workspace_pack(ws)
+    results = _call(pack, "search_files", path="giant", pattern="NEEDLE")
+    text = _text(observations, results)
+    assert text.count("NEEDLE") == 2 and f"column {DEFAULT_BUFFER_SIZE + 1}" in text
+    assert "column 321" in text and len(text) < 800
+    split = _call(pack, "search_files", path="giant", pattern="AA🔎N")
+    assert "AA🔎N" in _text(observations, split)
+    page = _call(pack, "read_file", path="giant")
+    assert prefix + "🔎NEEDLE" + prefix in _text(observations, page)
+    assert page["lines"] == 2
+
+
+def test_search_reports_partial_scans_even_with_hits_and_no_denied_name(ws, monkeypatch):
+    (ws / "private.txt").write_text("private text")
+    pack, observations = _workspace_pack(ws)
+    real_open = os.open
+
+    def deny(path, *args, **kwargs):
+        if path == "private.txt":
+            raise PermissionError
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny)
+    result = _call(pack, "search_files", pattern="hello")
+    assert result["coverage"] == "partial" and result["matches"] == 1
+    assert result["files_scanned"] == 2 and result["files_skipped"] == 1
+    assert "private" not in _text(observations, result)
+    assert "unavailable" in _text(observations, result)
+    empty = _call(pack, "search_files", pattern="absent")
+    assert empty["matches"] == 0 and empty["coverage"] == "partial"
+    assert "inconclusive" in _text(observations, empty)
+    absent = _call(pack, "search_files", pattern="absent", glob="*.md")
+    assert absent["matches"] == 0 and absent["coverage"] == "complete"
+    assert _text(observations, absent) == "(no matches)"
 
 
 # --------------------------------------------------------------------------- writes
@@ -590,3 +680,74 @@ def test_the_command_pack_runs_through_the_runner_under_the_effective_mandate(ws
 def test_the_command_pack_reuses_the_contract_descriptor():
     assert command.RUN_COMMAND is contracts.BUILTIN_ACTIONS.get("run_command")
     assert command.RUN_COMMAND.description and command.RUN_COMMAND.returns
+
+
+def test_single_long_line_can_be_resumed_until_done_without_losing_text(ws):
+    path = ws / "giant"
+    line = "x" * (workspace.MAX_READ_BYTES + 5)
+    path.write_text(line + "TAIL")
+    pack, obs = _workspace_pack(ws)
+    first = _call(pack, "read_file", path="giant")
+    second = _call(pack, "read_file", path="giant", continuation=first["continuation"])
+    assert first["end_column"] + 1 == second["start_column"]
+    assert (
+        _text(obs, first).splitlines()[1][8:] + _text(obs, second).splitlines()[1][8:]
+        == line + "TAIL"
+    )
+
+
+def test_read_stops_on_a_line_boundary_and_streams_crlf(ws):
+    from io import DEFAULT_BUFFER_SIZE
+
+    (ws / "lines").write_text("a" * (DEFAULT_BUFFER_SIZE - 1) + "\r\nnext\n")
+    pack, obs = _workspace_pack(ws)
+    first = _call(pack, "read_file", path="lines", max_bytes=DEFAULT_BUFFER_SIZE - 1)
+    assert first["end_line"] == 1 and first["end_column"] == DEFAULT_BUFFER_SIZE - 1
+    rest = _call(pack, "read_file", path="lines", continuation=first["continuation"])
+    assert "2| next" in _text(obs, rest) and rest["lines"] == 2
+    (ws / "too_many").write_bytes(b"0123456789\n" * 100_000)
+    selected = _call(pack, "read_file", path="too_many", max_lines=1)
+    assert "lines" not in selected and selected["bytes_scanned"] < selected["bytes"]
+
+
+def test_search_skips_files_that_fail_mid_read_and_discards_their_hits(ws, monkeypatch):
+    (ws / "fault").write_bytes(b"MATCH\n" + b"r" * 200_000)
+    pack, obs = _workspace_pack(ws)
+    original = Workspace._read_from
+
+    def broken(descriptor, limit):
+        if os.lseek(descriptor, 0, os.SEEK_CUR) > 0:
+            raise OSError("private name")
+        return original(descriptor, limit)
+
+    monkeypatch.setattr(Workspace, "_read_from", staticmethod(broken))
+    result = _call(pack, "search_files", pattern="MATCH", path="fault")
+    assert result["matches"] == 0 and result["files_skipped"] == 1
+    assert "private" not in _text(obs, result) and result["coverage"] == "partial"
+
+
+def test_read_refuses_a_file_that_changed_during_the_read(ws, monkeypatch):
+    pack, _ = _workspace_pack(ws)
+    original = Workspace._read_from
+
+    def raced(descriptor, limit):
+        data = original(descriptor, limit)
+        if limit:
+            (ws / "README.md").write_text("replaced")
+        return data
+
+    monkeypatch.setattr(Workspace, "_read_from", staticmethod(raced))
+    with pytest.raises(WorkspaceError, match="changed while reading"):
+        _call(pack, "read_file", path="README.md")
+    monkeypatch.setattr(Workspace, "_read_from", staticmethod(lambda *_: (b"", 8)))
+    with pytest.raises(WorkspaceError, match="ended before"):
+        _call(pack, "read_file", path="README.md")
+
+
+def test_read_tree_keeps_whole_file_contract_and_search_applies_glob_to_single_file(ws):
+    source = Workspace(ws)
+    found = {name: data for name, data, _ in source.read_tree(".", 20)}
+    assert found == {"README.md": (ws / "README.md").read_bytes(), "src/app.py": None}
+    pack, _ = _workspace_pack(ws)
+    result = _call(pack, "search_files", path="README.md", pattern="hello", glob="*.py")
+    assert result["matches"] == 0 and result["files_scanned"] == 0

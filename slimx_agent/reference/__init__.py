@@ -13,12 +13,14 @@ Standard library and this package only; a model comes from any
 from __future__ import annotations
 
 from slimx_agent.reference.host import ReferenceHost, StoreSink
+from slimx_agent.reference.reservations import BudgetSnapshot, StrictBudget
 from slimx_agent.reference.run import AskedAction, RunOutcome, reference_mandate, run_objective
 from slimx_agent.reference.state import GuidanceInbox
 from slimx_agent.reference.store import InMemoryRunStore, JsonlRunStore, RunRecord, StepRecord
 
 __all__ = [
     "AskedAction",
+    "BudgetSnapshot",
     "GuidanceInbox",
     "InMemoryRunStore",
     "JsonlRunStore",
@@ -27,6 +29,7 @@ __all__ = [
     "RunRecord",
     "StepRecord",
     "StoreSink",
+    "StrictBudget",
     "reference_mandate",
     "run_objective",
 ]

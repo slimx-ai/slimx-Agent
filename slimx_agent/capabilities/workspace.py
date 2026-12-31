@@ -18,9 +18,13 @@ cannot redirect the operation: there is no check-then-open on a path string. The
   renames it over the target. A hard-linked target is therefore replaced, never rewritten, and
   the file's other names (possibly outside the workspace) keep their content. Reading a
   hard-linked file reads its shared content, like any file in the workspace.
-- Sizes are bounded: files read, files written, listings and search results. Search matches
-  literal text only (no regular expressions, which can take exponential time), optionally in
-  files whose path matches a glob.
+- A read returns one bounded page of visible text. Use start_line to select any line, or
+  continuation to resume even within a line. The continuation binds the path, file identity
+  and version. Every request reopens the file and applies host checks and redaction again.
+  The whole-file digest is withheld from partial pages. Line and column positions are one-based.
+- A literal search streams eligible files with overlap. A caller may set max_file_bytes to
+  skip oversized files. Coverage is partial when files could not be scanned or matching lines
+  outnumber the returned hits. Zero hits on a partial scan are inconclusive.
 
 Reads are L0 (the run's own working copy) and replay-safe; writes are L2 draft writes that claim
 the file they change, so the mandate's scope and protected paths decide them. POSIX only.
@@ -31,12 +35,15 @@ them.
 
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import hashlib
+import io
 import os
 import stat
 import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -53,7 +60,14 @@ from slimx_agent.actions import (
     path_claims,
     path_problem,
 )
-from slimx_agent.capabilities.base import Handler, ObservationSink, Pack, observe, safe_text
+from slimx_agent.capabilities.base import (
+    MAX_OBSERVATION_CHARS,
+    Handler,
+    ObservationSink,
+    Pack,
+    observe,
+    safe_text,
+)
 from slimx_agent.source_text import source_text_problem
 from slimx_agent.tools import StepExecutionError
 
@@ -77,6 +91,7 @@ MAX_WRITE_BYTES: Final = 1_000_000
 MAX_READ_LINES: Final = 2_000
 MAX_LIST_ENTRIES: Final = 2_000
 MAX_SEARCH_HITS: Final = 200
+# Compatibility for hosts that still choose their own per-file search policy.
 MAX_SEARCH_FILE_BYTES: Final = 2_000_000
 # Directories a listing or search does not descend into (they can still be read by path).
 SKIPPED_DIRECTORIES: Final = frozenset({".git", ".hg", ".svn", "__pycache__", "node_modules"})
@@ -239,18 +254,23 @@ class Workspace:
             remaining -= len(chunk)
         return b"".join(chunks), size
 
-    def read(self, relative: str, limit: int) -> tuple[bytes, int]:
-        """Up to ``limit`` bytes of the regular file ``relative``, and its size."""
+    @contextmanager
+    def _file(self, relative: str) -> Iterator[int]:
         parts = self._parts(relative)
         try:
             with self._directory(parts[:-1], relative) as parent:
                 descriptor = self._open_regular(parent, parts[-1], relative)
                 try:
-                    return self._read_from(descriptor, limit)
+                    yield descriptor
                 finally:
                     os.close(descriptor)
         except FileNotFoundError:
             raise WorkspaceError(f"{relative!r} is not a file in the workspace") from None
+
+    def read(self, relative: str, limit: int) -> tuple[bytes, int]:
+        """Up to ``limit`` bytes of the regular file ``relative``, and its size."""
+        with self._file(relative) as descriptor:
+            return self._read_from(descriptor, limit)
 
     def is_file(self, relative: str) -> bool:
         try:
@@ -342,19 +362,16 @@ class Workspace:
         except FileNotFoundError:
             raise WorkspaceError(f"{relative!r} is not a directory in the workspace") from None
 
-    def read_tree(
-        self, relative: str, max_size: int, include: Callable[[str], bool] = lambda path: True
-    ) -> Iterator[tuple[str, bytes | None, int]]:
-        """Every regular file under the directory ``relative`` whose path ``include`` accepts,
-        in ONE walk: its workspace path, its content (``None`` past ``max_size``) and its size.
-        Each file is opened through its own directory's handle without following a link, and
-        checked again after opening."""
+    def _tree_files(
+        self, relative: str, include: Callable[[str], bool], unavailable: Callable[[OSError], None]
+    ) -> Iterator[tuple[str, int]]:
+        """Yield borrowed regular file handles from one walk. Release each before advancing."""
         parts = self._parts(relative, directory=True)
         prefix = "" if not parts else relative + "/"
         try:
             with self._directory(parts, relative) as start:
                 for current, directories, names, here in os.fwalk(
-                    ".", dir_fd=start, follow_symlinks=False
+                    ".", dir_fd=start, follow_symlinks=False, onerror=unavailable
                 ):
                     directories[:] = sorted(d for d in directories if d not in SKIPPED_DIRECTORIES)
                     base = prefix + ("" if current == "." else current[2:] + "/")
@@ -363,21 +380,101 @@ class Workspace:
                             continue
                         try:
                             descriptor = os.open(name, _READ_FLAGS, dir_fd=here)
-                        except OSError:
-                            continue  # a link (never followed), or gone
+                        except OSError as exc:
+                            unavailable(exc)
+                            continue
                         try:
-                            found = os.fstat(descriptor)
-                            if not stat.S_ISREG(found.st_mode):
-                                continue
-                            if found.st_size > max_size:
-                                yield base + name, None, found.st_size
-                                continue
-                            data, size = self._read_from(descriptor, max_size)
+                            if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                                yield base + name, descriptor
                         finally:
                             os.close(descriptor)
-                        yield base + name, data, size
         except FileNotFoundError:
             raise WorkspaceError(f"{relative!r} is not a directory in the workspace") from None
+
+    def read_tree(
+        self, relative: str, max_size: int, include: Callable[[str], bool] = lambda path: True
+    ) -> Iterator[tuple[str, bytes | None, int]]:
+        """One walk for callers that require complete files. Oversized content is None."""
+        for path, descriptor in self._tree_files(relative, include, lambda _: None):
+            size = os.fstat(descriptor).st_size
+            if size > max_size:
+                yield path, None, size
+            else:
+                data, size = self._read_from(descriptor, max_size)
+                yield path, data, size
+
+    def visible_text(self, parts: TextParts) -> TextParts:
+        """Host hook for source redaction before selection or matching.
+
+        A line may have multiple consecutive fragments with the same one-based number.
+        Preserve those numbers and apply any multi-line policy from the start of the file.
+        """
+        return parts
+
+    def display_path(self, path: str) -> str:
+        """Hosts can redact a displayed path independently of the exact open."""
+        return path
+
+
+type TextParts = Iterator[tuple[int, str]]
+_BREAKS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def file_revision(descriptor: int) -> str:
+    """Identity of one open version, independent of how much text was observed."""
+    info = os.fstat(descriptor)
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return "version:" + hashlib.sha256(str(identity).encode()).hexdigest()
+
+
+class _Source:
+    """Bounded UTF-8 fragments over one protected descriptor and file revision."""
+
+    def __init__(self, workspace: Workspace, descriptor: int) -> None:
+        self.workspace = workspace
+        self.descriptor = descriptor
+        self.version = file_revision(descriptor)
+        # Revalidate permission even on an empty file, for which there will be no chunks.
+        _, self.size = workspace._read_from(descriptor, 0)
+        self.scanned = 0
+        self.binary = False
+        self.digest = hashlib.sha256()
+
+    def check_version(self) -> None:
+        if self.version != file_revision(self.descriptor):
+            raise WorkspaceError("file changed while reading; retry against the current version")
+
+    def continuation(self, path: str, line: int, column: int) -> str:
+        position = f"{line}.{column}"
+        binding = hashlib.sha256(f"{path}:{self.version}:{position}".encode()).hexdigest()
+        return f"{position}.{binding}"
+
+    def parts(self) -> TextParts:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        number = 1
+        pending = ""
+        while self.scanned < self.size:
+            # Always pass through the host's read seam (e.g. inode and hard-link checks).
+            chunk, _ = self.workspace._read_from(
+                self.descriptor, min(io.DEFAULT_BUFFER_SIZE, self.size - self.scanned)
+            )
+            if not chunk:
+                raise WorkspaceError("file ended before its reported size")
+            if self.scanned == 0 and b"\x00" in chunk[:8192]:
+                self.binary = True
+                self.scanned += len(chunk)
+                return
+            self.scanned += len(chunk)
+            self.digest.update(chunk)
+            last = self.scanned == self.size
+            text = pending + decoder.decode(chunk, final=last)
+            pending = ""
+            if not last and text.endswith("\r"):
+                pending, text = "\r", text[:-1]
+            for part in text.splitlines(keepends=True):
+                yield number, part.rstrip(_BREAKS)
+                if part[-1] in _BREAKS:
+                    number += 1
 
 
 def _text(data: bytes) -> str | None:
@@ -431,6 +528,8 @@ READ_FILE = ActionDescriptor(
         "type": "object",
         "properties": {
             "path": _PATH,
+            "continuation": {"type": "string", "minLength": 1},
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_READ_BYTES},
             "start_line": {"type": "integer", "minimum": 1},
             "max_lines": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES},
         },
@@ -441,8 +540,8 @@ READ_FILE = ActionDescriptor(
     returns="the file's lines, each prefixed with its line number and '| ' (the prefix is not "
     "part of the file)",
     limits=f"at most {MAX_READ_LINES} lines and {MAX_READ_BYTES} bytes per read; use "
-    "start_line for more; links are not followed; bytes that are not valid UTF-8 are shown as "
-    "U+FFFD",
+    "start_line or a returned continuation for more, including within a line. "
+    "Partial reads report the reason. Links are not followed. Invalid UTF-8 displays as U+FFFD.",
 )
 SEARCH_FILES = ActionDescriptor(
     name="search_files",
@@ -456,6 +555,7 @@ SEARCH_FILES = ActionDescriptor(
         "properties": {
             "pattern": {"type": "string", "minLength": 1, "maxLength": 200},
             "path": _PATH,
+            "max_file_bytes": {"type": "integer", "minimum": 1},
             "glob": {"type": "string", "minLength": 1, "maxLength": 200},
         },
         "required": ["pattern"],
@@ -465,7 +565,8 @@ SEARCH_FILES = ActionDescriptor(
     "optionally only in files whose path matches a glob such as '*.py'.",
     returns="path:line: text for each matching line",
     limits=f"literal text only (no regular expressions); at most {MAX_SEARCH_HITS} matches; "
-    f"files over {MAX_SEARCH_FILE_BYTES} bytes and binary files are skipped",
+    "binary files and files over an optional max_file_bytes are skipped. "
+    "Partial coverage is inconclusive, even when there are no matches.",
 )
 _LITERAL_TEXT: Final = {
     "type": "boolean",
@@ -564,64 +665,227 @@ def _list(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]
     return "\n".join(shown) or "(empty)", len(shown)
 
 
-def _read(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-    relative = str(arguments["path"])
-    data, size = workspace.read(relative, MAX_READ_BYTES)
-    # The content digest of the whole file, when the whole file was read: a strategy compares
-    # it with the host's view of the workspace to know whether what it read is still current.
-    whole = {"sha256": "sha256:" + hashlib.sha256(data).hexdigest()} if size == len(data) else {}
-    text = _text(data)
-    if text is None:
-        return f"{relative} is a binary file ({size} bytes); not shown.", {"bytes": size}
-    lines = text.splitlines()
-    start = int(arguments.get("start_line", 1))
-    count = int(arguments.get("max_lines", MAX_READ_LINES))
-    chosen = lines[start - 1 : start - 1 + count]
-    header = f"{relative} ({size} bytes, {len(lines)} lines"
-    if size > MAX_READ_BYTES:
-        header += f"; only the first {MAX_READ_BYTES} bytes were read"
+def _position(source: _Source, path: str, arguments: Mapping[str, Any]) -> tuple[int, int]:
+    token = arguments.get("continuation")
+    if token is None:
+        return int(arguments.get("start_line", 1)), 0
+    if "start_line" in arguments:
+        raise WorkspaceError("use continuation or start_line, never both")
+    try:
+        row, col, _ = str(token).split(".")
+        line, column = int(row), int(col)
+    except ValueError:
+        raise WorkspaceError("invalid read continuation") from None
+    if token != source.continuation(path, line, column):
+        raise WorkspaceError("stale continuation; reopen the authorized file")
+    return line, column
+
+
+def read_page(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """One bounded page of visible text. A continuation always reopens the requested path."""
+    path = str(arguments["path"])
+    with workspace._file(path) as descriptor:
+        source = _Source(workspace, descriptor)
+        start, column = _position(source, path, arguments)
+        text, refs = _page(source, path, start, column, arguments)
+        source.check_version()
+        return text, refs
+
+
+def _page(
+    source: _Source, path: str, start: int, column: int, arguments: Mapping[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    limit = min(int(arguments.get("max_lines", MAX_READ_LINES)), MAX_READ_LINES)
+    name = source.workspace.display_path(path)
+    # Reserve room for the line labels, header, continuation and footer in the observation
+    # store. Otherwise its last-resort clipping could silently swallow a suffix of a page.
+    width = source.size + 1
+    token = source.continuation(path, width, width)
+    overhead = len(
+        f"{name} ({source.size} bytes, {width} lines; partial byte_limit; continuation={token})\n(lines {width}-{width} of {width})\n"
+    )
+    available = MAX_OBSERVATION_CHARS - overhead - limit * len(f"{width:>6}| \n")
+    budget = min(available, MAX_READ_BYTES, int(arguments.get("max_bytes", MAX_READ_BYTES)))
+    rows: list[list[str]] = []
+    end = last = 0
+    next_column = 0
+    remaining = column
+    reason = ""
+    cursor = ""
+    for number, fragment in source.workspace.visible_text(source.parts()):
+        last = number
+        if number < start or reason:
+            continue
+        if remaining:
+            skipped = min(len(fragment), remaining)
+            remaining -= skipped
+            fragment = fragment[skipped:]
+            if not fragment:
+                continue
+        if number != end:
+            if len(rows) == limit:
+                cursor = source.continuation(path, number, 0)
+                reason = "line_limit"
+                if source.size > MAX_READ_BYTES:
+                    break
+                continue
+            next_column = column if number == start else 0
+            rows.append([])
+            end = number
+        encoded = fragment.encode()
+        if len(encoded) > budget:
+            piece = encoded[:budget].decode("utf-8", "ignore")
+            if not piece and len(rows) == 1 and not rows[0]:
+                raise WorkspaceError("the byte budget cannot fit the next UTF-8 character")
+            cursor = source.continuation(path, number, next_column + len(piece))
+            reason = "byte_limit"
+            if piece:
+                rows[-1].append(piece)
+                next_column += len(piece)
+            elif not rows[-1]:
+                rows.pop()
+                end -= 1
+                next_column = len("".join(rows[-1]))
+            break
+        rows[-1].append(fragment)
+        next_column += len(fragment)
+        budget -= len(encoded)
+    if source.binary:
+        return f"{name} is a binary file ({source.size} bytes); not shown.", {
+            "bytes": source.size,
+            "coverage": "partial",
+            "reason": "binary",
+            "complete": False,
+            "bytes_scanned": source.scanned,
+        }
+    refs: dict[str, Any] = {
+        "coverage": "partial" if reason else "complete",
+        "complete": not reason,
+        "bytes": source.size,
+        "bytes_scanned": source.scanned,
+        "start_line": start,
+        "start_column": column + 1,
+    }
+    header = f"{name} ({source.size} bytes"
+    known = not reason or (reason == "line_limit" and source.size <= MAX_READ_BYTES)
+    if known:
+        header += f", {last} lines"
+        refs["lines"] = last
+    if reason:
+        refs.update(reason=reason, continuation=cursor)
+        header += f"; partial {reason}; continuation={cursor}"
+    elif start == 1 and column == 0:
+        refs["sha256"] = "sha256:" + source.digest.hexdigest()
     header += ")"
-    refs = {"bytes": size, "lines": len(lines), **whole}
-    if not chosen:
+    if "sha256" not in refs:
+        refs["source_version"] = source.version
+    if not rows:
         return f"{header}\n(no lines from line {start})", refs
-    end = start + len(chosen) - 1
-    footer = f"\n(lines {start}-{end} of {len(lines)})" if end < len(lines) or start > 1 else ""
-    return f"{header}\n{_numbered(chosen, start)}{footer}", refs
+    refs.update(end_line=end, end_column=next_column)
+    shown = _numbered(["".join(row) for row in rows], start)
+    total = f" of {last}" if known else ""
+    footer = f"\n(lines {start}-{end}{total})" if reason or start > 1 else ""
+    return f"{header}\n{shown}{footer}", refs
 
 
-def _search(workspace: Workspace, arguments: Mapping[str, Any]) -> tuple[str, int]:
+def _matches(parts: TextParts, pattern: str) -> Iterator[tuple[int, str, int]]:
+    """One literal hit per matching line, including hits spanning stream fragments."""
+    last = offset = matched = 0
+    carry = ""
+    for number, fragment in parts:
+        if number == matched:
+            continue
+        if number != last:
+            last, offset, carry = number, 0, ""
+        window = carry + fragment
+        at = window.find(pattern)
+        if at >= 0:
+            matched = number
+            # The descriptor admits at most 200 characters. Keep the existing 300-character
+            # excerpt, shifting it to include the full match and context on each side.
+            left = max(0, min(at - (300 - len(pattern)) // 2, len(window) - 300))
+            yield number, window[left : left + 300], offset - len(carry) + at + 1
+        offset += len(fragment)
+        carry = window[-300:]
+
+
+def search_text(
+    workspace: Workspace,
+    arguments: Mapping[str, Any],
+    *,
+    include: Callable[[str], bool] = lambda _: True,
+) -> tuple[str, dict[str, Any]]:
+    """Search the authorized text scope with explicit coverage and display limits."""
     pattern = str(arguments["pattern"])
     relative = str(arguments.get("path", "."))
     wanted = arguments.get("glob")
+    max_size = arguments.get("max_file_bytes")
+    hits: list[str] = []
+    skipped: Counter[str] = Counter()
+    scanned = inspected = 0
 
     def chosen(path: str) -> bool:
-        return utf8(path) and not (
-            isinstance(wanted, str) and not fnmatch.fnmatchcase(path, wanted)
-        )
+        if not utf8(path):
+            skipped["unavailable"] += 1
+            return False
+        return include(path) and (not isinstance(wanted, str) or fnmatch.fnmatchcase(path, wanted))
 
-    files: Iterator[tuple[str, bytes | None, int]]
-    if relative != "." and workspace.is_file(relative):
-        content, length = workspace.read(relative, MAX_SEARCH_FILE_BYTES + 1)
-        files = iter([(relative, content, length)] if chosen(relative) else [])
-    else:
-        # One walk with directory handles; never a walk from the root per file.
-        files = workspace.read_tree(relative, MAX_SEARCH_FILE_BYTES, chosen)
-    hits: list[str] = []
-    for path, data, size in files:
-        text = _text(data) if data is not None and size <= MAX_SEARCH_FILE_BYTES else None
-        if text is None:
+    def unavailable(_: OSError) -> None:
+        skipped["unavailable"] += 1
+
+    def files() -> Iterator[tuple[str, int]]:
+        if relative != "." and workspace.is_file(relative):
+            if chosen(relative):
+                with workspace._file(relative) as descriptor:
+                    yield relative, descriptor
+        else:
+            yield from workspace._tree_files(relative, chosen, unavailable)
+
+    for path, descriptor in files():
+        source = _Source(workspace, descriptor)
+        if max_size is not None and source.size > max_size:
+            skipped["file_limit"] += 1
             continue
-        for number, line in enumerate(text.splitlines(), start=1):
-            if pattern in line:
-                hits.append(f"{path}:{number}: {line[:300]}")
+        before = len(hits)
+        try:
+            for number, excerpt, column in _matches(
+                workspace.visible_text(source.parts()), pattern
+            ):
+                position = f" (column {column})" if column != 1 else ""
+                hits.append(f"{workspace.display_path(path)}:{number}: {excerpt}{position}")
                 if len(hits) > MAX_SEARCH_HITS:
                     break
+            source.check_version()
+        except OSError:
+            del hits[before:]
+            skipped["unavailable"] += 1
+            continue
+        inspected += source.scanned
         if len(hits) > MAX_SEARCH_HITS:
             break
+        if source.binary:
+            skipped["binary"] += 1
+        else:
+            scanned += 1
     shown = hits[:MAX_SEARCH_HITS]
+    reasons = list(skipped)
+    if len(hits) > MAX_SEARCH_HITS:
+        reasons.append("hit_limit")
+    refs: dict[str, Any] = {
+        "coverage": "partial" if reasons else "complete",
+        "complete": not reasons,
+        "matches": len(shown),
+        "files_scanned": scanned,
+        "files_skipped": sum(skipped.values()),
+        "bytes_scanned": inspected,
+    }
+    if reasons:
+        refs["reason"] = ", ".join(sorted(reasons))
+        outcome = "partial search" if shown else "inconclusive search"
+        shown.insert(0, f"({outcome}: {refs['reason']})")
     if len(hits) > MAX_SEARCH_HITS:
         shown.append(f"(stopped at {MAX_SEARCH_HITS} matches)")
-    return "\n".join(shown) or "(no matches)", min(len(hits), MAX_SEARCH_HITS)
+    return "\n".join(shown) or "(no matches)", refs
 
 
 def _linked_note(written: Written) -> str:
@@ -702,11 +966,11 @@ def _handler(workspace: Workspace, sink: ObservationSink, action: str) -> Handle
                 text, entries = _list(workspace, arguments)
                 return observe(sink, text, entries=entries)
             if action == "read_file":
-                text, refs = _read(workspace, arguments)
+                text, refs = read_page(workspace, arguments)
                 return observe(sink, text, **refs)
             if action == "search_files":
-                text, matches = _search(workspace, arguments)
-                return observe(sink, text, matches=matches)
+                text, refs = search_text(workspace, arguments)
+                return observe(sink, text, **refs)
             if action == "write_file":
                 text, refs = _write(workspace, arguments)
             else:

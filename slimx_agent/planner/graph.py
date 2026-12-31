@@ -9,6 +9,7 @@ and never a claim that anything is built.
 from __future__ import annotations
 
 import copy
+import heapq
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -278,32 +279,78 @@ def apply_edit(
     return result
 
 
-def component_order(plan: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Providers before consumers (topological over `depends_on`, ties by declared order).
-
-    Returns `(order, cyclic)`; a cycle is broken by declared order and its members reported.
-    """
-    declared = [component["id"] for component in plan["components"]]
-    deps = {c["id"]: list(c["depends_on"]) for c in plan["components"]}
-    cyclic = [cid for cid in declared if _reaches(deps, cid, cid)]
-    order: list[str] = []
-    while len(order) < len(declared):
-        ready = [c for c in declared if c not in order and all(d in order for d in deps[c])]
-        order.append(ready[0] if ready else next(c for c in declared if c not in order))
-    return order, cyclic
-
-
-def _reaches(deps: dict[str, list[str]], start: str, goal: str) -> bool:
+def _groups(deps: dict[str, list[str]]) -> dict[str, str]:
+    """Iterative Kosaraju passes. Deep plans need no interpreter recursion."""
+    consumers: dict[str, list[str]] = {cid: [] for cid in deps}
+    for cid, providers in deps.items():
+        for provider in providers:
+            consumers[provider].append(cid)
     seen: set[str] = set()
-    stack = list(deps[start])
-    while stack:
-        node = stack.pop()
-        if node == goal:
-            return True
-        if node not in seen:
-            seen.add(node)
-            stack.extend(deps[node])
-    return False
+    finished: list[str] = []
+    for root, providers in deps.items():
+        if root in seen:
+            continue
+        seen.add(root)
+        stack = [(root, iter(providers))]
+        while stack:
+            node, edges = stack[-1]
+            child = next(edges, None)
+            if child is None:
+                finished.append(node)
+                stack.pop()
+            elif child not in seen:
+                seen.add(child)
+                stack.append((child, iter(deps[child])))
+
+    group: dict[str, str] = {}
+    for root in reversed(finished):
+        if root in group:
+            continue
+        group[root] = root
+        pending = [root]
+        while pending:
+            for node in consumers[pending.pop()]:
+                if node not in group:
+                    group[node] = root
+                    pending.append(node)
+    return group
+
+
+def component_order(plan: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Schedule whole cycles before their consumers, breaking ties by declaration.
+
+    Members of a cycle stay together in declaration order. The second list reports
+    all and only cycle members (including self-loops) in document order.
+    """
+    deps = {c["id"]: c["depends_on"] for c in plan["components"]}
+    group = _groups(deps)
+    members: dict[str, list[str]] = {}
+    for cid in deps:
+        members.setdefault(group[cid], []).append(cid)
+    cyclic = [c for c in deps if len(members[group[c]]) > 1 or c in deps[c]]
+
+    # Multiple members may consume the same group's output. Count each edge once.
+    consumers: dict[str, set[str]] = {g: set() for g in members}
+    waiting = dict.fromkeys(members, 0)
+    for cid, providers in deps.items():
+        target = group[cid]
+        for provider in providers:
+            source = group[provider]
+            if source != target and target not in consumers[source]:
+                consumers[source].add(target)
+                waiting[target] += 1
+    priority = {g: i for i, g in enumerate(members)}
+    ready = [(priority[g], g) for g in members if waiting[g] == 0]
+    heapq.heapify(ready)
+    order: list[str] = []
+    while ready:
+        _, current = heapq.heappop(ready)
+        order.extend(members[current])
+        for target in consumers[current]:
+            waiting[target] -= 1
+            if waiting[target] == 0:
+                heapq.heappush(ready, (priority[target], target))
+    return order, cyclic
 
 
 def stages(plan: dict[str, Any], mode: str) -> dict[str, Any]:
@@ -459,8 +506,10 @@ def graph_prompt(request: PlanRequest) -> str:
 
 
 def rerun_stage(plan: dict[str, Any], only: Sequence[str]) -> dict[str, Any]:
-    """The one stage of a rerun: just these components, in the document's order."""
-    ordered = [c["id"] for c in plan["components"] if c["id"] in only]
+    """Filter the full order so paths via unchanged components still constrain a rerun."""
+    selected = set(only)
+    order, _ = component_order(plan)
+    ordered = [cid for cid in order if cid in selected]
     return {"id": RERUN, "kind": RERUN, "components": ordered, "status": "pending"}
 
 
@@ -468,10 +517,11 @@ def derive_steps(plan: dict[str, Any], mode: str, only: Sequence[str] | None = N
     """Ordinary plan steps for the document's stages, one per planned file; no model call.
 
     ``only`` (a stale-only rerun): one stage that rewrites just those components, then one check.
+    An empty selection runs only the check. Only an omitted selection plans a full build.
     """
     components = {c["id"]: c for c in plan["components"]}
     steps: list[AgentPlanStep] = []
-    derived = [rerun_stage(plan, only)] if only else stages(plan, mode)["stages"]
+    derived = [rerun_stage(plan, only)] if only is not None else stages(plan, mode)["stages"]
     for stage in derived:
         for cid in stage["components"]:
             against = {i["id"]: i["version"] for i in related_interfaces(plan, cid)}
@@ -521,16 +571,29 @@ def admit(
     required_paths: Sequence[str] = (),
     existing_paths: Sequence[str] = (),
     checks: BuildChecks | None = None,
+    check_only: bool = False,
 ) -> AgentPlan:
     """``derived`` after the ordinary checks, with its own order and stage checks kept.
 
-    The build repair runs for its guarantees only. A problem refuses the plan, and so does a file
+    A host that verified an existing bundle may explicitly request a check-only rerun.
+    It still requires a single offered, available check and all requested files present.
+    For generation the build repair runs for its guarantees only. A problem refuses the plan, and so does a file
     the member asked for that no component owns: the repair would add a write nobody reviewed.
     The document's file list stands otherwise, at any size, with or without a page. Each write
     takes the file operation the repair assigns.
     """
     blocked = tuple(unavailable)
     checked = validate_plan(derived.model_dump(), offered=offered, unavailable=blocked)
+    if check_only:
+        if (
+            len(checked.steps) != 1
+            or checked.steps[0].type != "package_artifact"
+            or (checked.steps[0].params or {}).get(STAGE_KEY) != {"stage": RERUN}
+            or not existing_paths
+            or not set(required_paths).issubset(existing_paths)
+        ):
+            raise PlanValidationError("development check needs an existing, complete rerun source")
+        return checked
     repaired, problems = repair_build(
         checked,
         checks=checks,

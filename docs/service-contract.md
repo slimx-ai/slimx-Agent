@@ -140,6 +140,25 @@ An **event** is an object with an integer `sequence`.
 **Presence flags.** `error_set`/`output_refs_set` make "leave unchanged" (`false`) distinct
 from "clear" (`true` with `null`).
 
+### Incremental plan reads
+
+A plan host can advertise `"plan_window": "v1"` on the run snapshot. Without this field
+the engine uses the existing step list. Objective execution continues to use its full history.
+Paths below use the same callback prefix and execution-attempt headers as the other run routes.
+
+* `GET /runs/{id}/plan-window` returns `{"step": null, "executed": 4, "revision": "2"}`.
+  Replace `null` with the first step outside completed and skipped, in plan order.
+  A failure still needs handling. Count completed and failed actions in the same snapshot.
+* `POST /runs/{id}/plan-completion` accepts `{"revision": "2"}`. Under the current worker
+  fence, recheck the run is running, the plan revision matches and no step is open. Commit
+  completion and its single terminal event together. Reply `{"completed": true}` only for
+  that transition. A false result makes the worker read again, including earlier reopened rows.
+
+Reject unknown versions, foreign steps, malformed replies and ambiguous transport failures.
+Never downgrade a failed negotiated read into a list read. If a completion response is lost,
+inspect durable status before recovery. Hosts must separately reconcile post-completion work.
+The terminal event alone cannot establish that the end hook or delivery succeeded.
+
 ### Outcome envelopes
 
 | Host answer | Engine outcome |
@@ -277,6 +296,35 @@ pauses the run with `unpersisted_actions` before anything is recorded or dispatc
 the `ProposalSink` port is that owner: a decider proposes `Proposal(type, arguments, title,
 rationale)` and returns exactly the steps the sink created.
 
+**Success dependencies (optional, version 1).** On `/decide`, the engine advertises
+`X-SlimX-Agent-Dependencies: 1`. A capable host may reply with `dependencies_v1`,
+an array ordered like `actions`, containing one list of earlier step IDs per action.
+For example, `[[], ["collect"], []]` requires the first step named `collect` for the
+second and leaves the third independent. Persist the corresponding `requires_v1`
+array on **every** step snapshot before returning. Without engine support, split the
+proposal at the dependency and wait for the outcome. Never drop a required edge.
+
+Only a completed producer with a current result qualifies. A host supporting this
+operation must return `verified_input_version_v1` on the producer's fresh step read
+only while the original result, current input bytes and access still match. Bind that
+version to the admitted effect and compare it atomically at invocation. Missing
+proof causes a `prerequisite_unmet` skip. An uncertain invocation still pauses.
+In process, expose `prerequisite_version(run, producer)` with the same guarantee.
+A compatible sink advertises `supports_dependencies_v1 = True` and binds each
+`Proposal.requires` tuple of one-based earlier external positions to persistent IDs.
+The reference host verifies file reads and writes. Other inputs require a host
+that can attest their current versions. Legacy ordered batches are unchanged.
+
+**Recovery after publication.** Keep each decision's ordered step IDs, argument
+digests and prerequisite lists together in the journal. Return the same step
+order on every read. A missing, extra, duplicate, reordered or changed pending
+proposal pauses the run before admission or finish, including when the host
+persisted the publication but its acknowledgement was lost. Restore the
+complete batch from the host's authoritative records and resume. A terminal
+event or explicit skip accounts for the corresponding retired action. It cannot
+substitute for a missing pending action. Keep separately queued verification
+steps marked with origin `host` or `check` when interleaving them with proposals.
+
 **Deferred finish.** A `/finish` answer with `deferred: true` says verification is queued (the
 host added the actions it needs to check the finish): the finish is neither accepted nor
 rejected, does not count toward the three rejected finishes, and the loop continues. Three
@@ -309,7 +357,7 @@ same iteration and a separate send reservation. Hosts own physical send accounti
 proposal and checkpoint writes and must persist and replay these events in order. Remote hosts
 also bind their strategy configuration and checkpoint version to the run.
 
-Only `act` carries actions. Persist its entire ordered batch (at most 64) as pending.
+Only `act` carries actions. Persist its entire ordered batch as pending. Do not truncate membership or dependency rows.
 `agent.decision.made` publishes that batch and its disposition. A repeat stays skipped across
 interruptions. A lost or malformed reply pauses with `decision_unobserved`. On resume the engine
 skips unpublished proposals before draining the queue. An unresolved legacy proposal needs host
@@ -425,9 +473,21 @@ evaluated again. Visible arguments that do not match the action's descriptor are
 any ask, so an approval never makes them dispatchable. A refused action is skipped with
 `agent.mandate.refused`.
 
+**Dispatch after admission.** In objective mode the engine rereads the ordered queue
+after admission and again before entering the handler, after recording the running
+transition. It checks the consumer identity, arguments, required edges, producer
+references and versions, current grants, effective mandate and policy verdict.
+A changed binding can withhold dispatch even after a start event. If the handler
+was never entered, the engine can return its own running marker to pending and
+pause without spending an invocation retry. Restore the authoritative proposal or
+obtain a fresh decision as appropriate. These reads cannot close a race between
+the last read and the effect. At invocation, the host must atomically compare the
+current action and input versions with the exact receipt and authorization.
+
 **Indirect writes: the host MUST execute exactly what it admitted.** For an action whose claims
-the host declares (`apply_patch_sandbox`), the engine reads `/steps/{step}/claims` once per
-dispatch and binds the answer into the `action_digest` it sends to `/admit` (or that a member's
+the host declares (`apply_patch_sandbox`), the engine reads `/steps/{step}/claims` for the
+initial verdict and rechecks the claims just before invocation. It binds them into the
+`action_digest` it sends to `/admit` (or that a member's
 approval carries). The engine cannot see what the handler applies. The host MUST therefore
 freeze the staged content at admission and, when `/invoke` finds content that differs from what
 was admitted, refuse to run it (answer with no observable outcome, or `failed` when nothing was

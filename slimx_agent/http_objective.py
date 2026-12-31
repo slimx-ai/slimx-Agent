@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from slimx_agent import dependencies
 from slimx_agent.actions import ResourceClaims
 from slimx_agent.host_client import HostClient, HostError, HostProtocolError
 from slimx_agent.http_store import RunSnapshot, StepSnapshot
@@ -212,6 +213,20 @@ class RemoteObjectiveHost:
     def retry(self, run: RunSnapshot, step: StepSnapshot, /) -> StepSnapshot:
         return StepSnapshot.from_wire(self._client.retry_step(run.id, step.id))
 
+    def prerequisite_version(self, run: RunSnapshot, producer: StepSnapshot, /) -> str | None:
+        current = self._client.get_step(producer.id)
+        if current is None:
+            return None
+        row = StepSnapshot.from_wire(current)
+        version = current.get("verified_input_version_v1")
+        if (
+            row.id != producer.id
+            or row.status != "completed"
+            or row.output_refs != producer.output_refs
+        ):
+            return None
+        return version if isinstance(version, str) else None
+
     def check_lease(self) -> None:
         """No callback: every protocol callback carries the attempt's lease headers."""
 
@@ -232,10 +247,20 @@ def _decision(data: Mapping[str, Any]) -> Decision[StepSnapshot]:
     problem = decision_problem(kind, actions)
     if problem is not None:
         raise HostProtocolError(problem)
+    rows = tuple(StepSnapshot.from_wire(item) for item in actions)
+    edges = None
+    if "dependencies_v1" in data:
+        try:
+            edges = dependencies.decode([row.id for row in rows], data["dependencies_v1"])
+        except ValueError as exc:
+            raise HostProtocolError(str(exc)) from exc
+    if not dependencies.matches(rows, edges):
+        raise HostProtocolError("decision and row dependencies disagree")
     return Decision(
         kind=kind,
         decision_id=decision_id,
-        actions=tuple(StepSnapshot.from_wire(item) for item in actions),
+        actions=rows,
+        dependencies_v1=edges,
         reason=_text(data.get("reason"), ""),
         independent=independent,
         rationale=_text(data.get("rationale"), ""),

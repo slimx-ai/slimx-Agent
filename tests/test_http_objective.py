@@ -78,9 +78,12 @@ class ObjectiveFakeHost(FakeHost):
                 raise HTTPException(status_code=answer, detail="decider unavailable")
             for action in answer.get("actions", []) if isinstance(answer, dict) else []:
                 if isinstance(action, dict) and action.get("id") not in host.steps:
-                    host.add_step(
+                    row = host.add_step(
                         run_id, action["id"], action["type"], arguments=action.get("arguments")
                     )
+                    if "requires_v1" in action:
+                        row["requires_v1"] = action["requires_v1"]
+                        row["verified_input_version_v1"] = action.get("verified_input_version_v1")
             return answer
 
         @api.get("/internal/agent-host/runs/{run_id}/guidance")
@@ -796,3 +799,180 @@ def test_step_snapshots_carry_arguments_and_runs_their_drive_mode_strictly():
     host.runs["r1"]["drive_mode"] = 3
     with pytest.raises(HostProtocolError):
         store.get_run("r1")
+
+
+@pytest.mark.parametrize(
+    "outcome", ["failed", "success", "changed", "unknown", "stripped", "invalid"]
+)
+def test_objective_dependencies_over_http(outcome):
+    host = _objective_host()
+    actions = [
+        _action(key, "write_file", {"path": f"src/{key}", "content": key})
+        for key in ["evidence", "report", "other"]
+    ]
+    edges = [[], ["evidence"], []]
+    for action, required in zip(actions, edges, strict=True):
+        action["requires_v1"] = required
+    if outcome == "stripped":
+        del actions[1]["requires_v1"]
+    if outcome == "invalid":
+        edges[1].append("report")
+    if outcome != "changed":
+        actions[0]["verified_input_version_v1"] = "file@v1"
+    host.decisions = [
+        {"kind": "act", "decision_id": "d1", "actions": actions, "dependencies_v1": edges},
+        {"kind": "finish", "decision_id": "d2"},
+    ]
+    replies = iter(
+        [
+            {"outcome": outcome, "error": "failed"}
+            if outcome in ("failed", "unknown")
+            else {"outcome": "completed"},
+            {"outcome": "completed"},
+            {"outcome": "completed"},
+        ]
+    )
+    host.behaviors["write_file"] = lambda: next(replies)
+    response = _service(host).post("/agent/runs/r1/execute", json=execution_body())
+    assert response.status_code == 200
+    calls = [path.split("/")[-2] for method, path in host.callback_log if path.endswith("/invoke")]
+    assert any(h.get("x-slimx-agent-dependencies") == "1" for _, h in host.callback_requests)
+    if outcome in ("stripped", "invalid"):
+        assert not calls and response.json()["status"] == "paused"
+    elif outcome == "unknown":
+        assert calls == ["evidence"] and response.json()["status"] == "paused"
+    elif outcome == "success":
+        assert calls == ["evidence", "report", "other"]
+    else:
+        assert calls == ["evidence", "other"]
+        assert host.steps["report"]["status"] == "skipped"
+        assert host.event_types("r1").count(contracts.STEP_SKIPPED) == 1
+        assert contracts.MANDATE_REFUSED not in host.event_types("r1")
+        assert (
+            host.decide_bodies[-1]["context"]["observations"][1]["reason_code"]
+            == "prerequisite_unmet"
+        )
+
+
+def test_http_host_cannot_certify_missing_or_no_longer_settled_producer():
+    from slimx_agent.http_store import StepSnapshot
+
+    host = _objective_host()
+    remote, run = _remote(host)
+    producer = StepSnapshot.from_wire(_action("a", "run_command", {"argv": ["pytest"]}))
+    assert remote.prerequisite_version(run, producer) is None
+    host.add_step("r1", "a", "run_command", verified_input_version_v1="old")
+    assert remote.prerequisite_version(run, producer) is None
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "missing",
+        "swapped",
+        "duplicate",
+        "short_digests",
+        "wrong_digest",
+        "stripped_edge",
+        "wrong_edge",
+    ],
+)
+def test_http_lost_publication_ack_validates_every_row_before_admission(fault):
+    from _fake_host import LossyClient
+
+    host = _objective_host()
+    actions = []
+    edges = [[], ["evidence"], []]
+    for key, required in zip(("evidence", "report", "other"), edges, strict=True):
+        action = _action(key, "write_file", {"path": f"src/{key}", "content": key})
+        action.update(requires_v1=required, verified_input_version_v1="file@v1")
+        actions.append(action)
+    host.decisions = [
+        {"kind": "act", "decision_id": "d1", "actions": actions, "dependencies_v1": edges},
+        {"kind": "finish", "decision_id": "d2"},
+    ]
+    lossy = LossyClient(host.transport(), method="POST", path_suffix="/events", nth=2)
+    first = TestClient(create_app(host_client=HostClient(client=lossy)))
+    path = "/agent/runs/r1/execute"
+    interrupted = first.post(path, json=execution_body())
+    assert interrupted.status_code == 502
+    assert host.event_types("r1") == [contracts.DECISION_STARTED, contracts.DECISION_MADE]
+    assert not host.admitted
+    payload = host.events["r1"][-1]["payload_json"]
+    order = host.step_order["r1"]
+    if fault == "missing":
+        order.pop(1)
+    if fault == "swapped":
+        order[:2] = reversed(order[:2])
+    if fault == "duplicate":
+        order.append("evidence")
+    if fault == "short_digests":
+        payload["action_digests"].pop()
+    if fault == "wrong_digest":
+        payload["action_digests"][2] = "wrong"
+    if fault == "stripped_edge":
+        host.steps["report"]["requires_v1"] = []
+    if fault == "wrong_edge":
+        payload["dependencies_v1"][2] = ["report"]
+    resumed = _service(host).post(path, json=execution_body(2))
+    assert resumed.status_code == 200, resumed.text
+    calls = [url.split("/")[-2] for _, url in host.callback_log if url.endswith("/invoke")]
+    if fault == "none":
+        assert calls == ["evidence", "report", "other"] and resumed.json()["status"] == "completed"
+    else:
+        assert not calls and not host.admitted and len(host.decide_bodies) == 1
+        assert not any(url.endswith("/finish") for _, url in host.callback_log)
+        assert resumed.json()["status"] == "paused"
+        assert host.events["r1"][-1]["payload_json"]["reason_code"] == "decider_failed"
+
+
+@pytest.mark.parametrize("change", ["path", "edge", "grant", "mandate", "started"])
+def test_http_admission_cannot_authorize_a_changed_detached_row(change):
+    host = _objective_host()
+    producer = _action("evidence", "write_file", {"path": "src/evidence", "content": "one"})
+    producer.update(requires_v1=[], verified_input_version_v1="file@v1")
+    consumer = _action("report", "write_file", {"path": "src/report", "content": "two"})
+    if change == "grant":
+        consumer = _action("report", "run_command", {"argv": ["pytest"]})
+    consumer.update(requires_v1=["evidence"])
+    host.decisions = [
+        {
+            "kind": "act",
+            "decision_id": "d1",
+            "actions": [producer, consumer],
+            "dependencies_v1": [[], ["evidence"]],
+        },
+        {"kind": "finish", "decision_id": "d2"},
+    ]
+
+    class ChangeAfterReply:
+        def __init__(self):
+            self.inner = host.transport()
+
+        def request(self, method, url, **kwargs):
+            result = self.inner.request(method, url, **kwargs)
+            if method == "POST" and url.endswith("/steps/report/admit"):
+                if change == "path":
+                    host.steps["report"]["arguments"]["path"] = "tests/report"
+                if change == "edge":
+                    host.steps["report"]["requires_v1"] = []
+                if change == "grant":
+                    host.runs["r1"]["allowed_tools_json"] = []
+                if change == "mandate":
+                    host.mandate_wire = {**host.mandate_wire, "auto_level": None}
+            if (
+                method == "POST"
+                and url.endswith("/steps/report/state")
+                and change == "started"
+                and host.steps["report"]["status"] == "running"
+            ):
+                host.steps["report"]["arguments"]["path"] = "tests/report"
+            return result
+
+    service = TestClient(create_app(host_client=HostClient(client=ChangeAfterReply())))
+    result = service.post("/agent/runs/r1/execute", json=execution_body())
+    assert result.status_code == 200, result.text
+    sent = [url.split("/")[-2] for method, url in host.callback_log if url.endswith("/invoke")]
+    assert sent == ["evidence"] and result.json()["status"] == "paused"
+    assert not host.retried and len(host.decide_bodies) == 1

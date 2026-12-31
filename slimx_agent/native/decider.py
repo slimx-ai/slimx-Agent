@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 import shlex
@@ -36,6 +37,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Final
 
+from slimx_agent import dependencies
 from slimx_agent.actions import (
     PERSISTENT,
     READ,
@@ -117,6 +119,7 @@ from slimx_agent.objective import (
     ProposalSink,
     empty_workspace_search,
 )
+from slimx_agent.verification import VerificationFact
 
 STATE_VERSION: Final = 1
 _OPEN = "<<<OBSERVATION"
@@ -259,6 +262,8 @@ class _State:
     # drive stopped first: a budget, an interrupt, a refusal): shown with the next request,
     # whichever drive makes it. Kept until then.
     unshown: list[str] = field(default_factory=list)
+    # Acknowledging a message never settles a check. Only current host facts do.
+    checks: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def restore(cls, saved: Mapping[str, Any] | None, mode: str) -> _State:
@@ -275,6 +280,7 @@ class _State:
             log=list(saved.get("log", [])),
             earlier=dict(saved.get("earlier", {})),
             proposed=dict(saved.get("proposed", {})),
+            checks=dict(saved.get("checks_v1", {})),
             seen=list(saved.get("seen", [])),
             guidance=list(saved.get("guidance", [])),
             guidance_ids=list(saved.get("guidance_ids", [])),
@@ -318,6 +324,7 @@ class _State:
             "fingerprint": self.fingerprint,
             "reads": self.reads,
             "unshown": self.unshown[-_MAX_UNSHOWN:],
+            "checks_v1": self.checks,
         }
 
 
@@ -348,6 +355,7 @@ class NativeDecider[RunT, StepT]:
     without it, those files are dropped. ``request_fits`` optionally sizes the entire request
     through the host's serializer and tokenizer. It is preparation, never dispatch authority;
     a host must still enforce capacity and policy freshly on each actual send.
+    The optional minimum_reply_tokens(mode) supplies the host's measured smallest reply.
 
     An optional ``save_result(run, decision_id, text)`` stages the full proposed result before
     the finish claim. The host must fence the write, protect sensitive content and use the run
@@ -369,6 +377,9 @@ class NativeDecider[RunT, StepT]:
         workspace: Callable[[], WorkspaceView] | None = None,
         request_fits: Callable[[ModelRequest], bool] | None = None,
         save_result: Callable[[RunT, str, str], None] | None = None,
+        minimum_reply_tokens: Callable[[str], int] | None = None,
+        verification: Callable[[RunT, WorkspaceView | None], Sequence[VerificationFact]]
+        | None = None,
     ) -> None:
         if not objective.strip():
             raise ValueError("a native decider needs an objective")
@@ -382,7 +393,9 @@ class NativeDecider[RunT, StepT]:
         self._check = list(check) if check else None
         self._probe = workspace
         self._request_fits = request_fits
+        self._minimum_reply_tokens = minimum_reply_tokens
         self._save_result = save_result
+        self._verification = verification
         self._output_tokens: int | None = None
         self._expandable_ceiling: int | None = None
         # The probe's answer for the current decision (taken at most once per decision, at every
@@ -431,6 +444,7 @@ class NativeDecider[RunT, StepT]:
             # earlier drive is shown as the latest content unless the host's view of the
             # workspace shows it unchanged.
             self._recheck_files(state)
+        self._refresh_checks(run, state, context.observations)
         new = self._ingest(state, context.observations)
         # The host's view now, whenever it has one: a fingerprint that moved since the last one
         # with no change the run knows of means something changed the workspace (a person, an
@@ -515,6 +529,9 @@ class NativeDecider[RunT, StepT]:
             # capability downgrade can assemble a different subset on its next request.
             state.unshown = [key for key in state.unshown if key not in self._shown_observations]
             state.reads = [item for item in state.reads if item not in self._shown_reads]
+            for check in state.checks.values():
+                if check["step"] in self._shown_observations:
+                    check["delivered"] = True
             for entry in state.log:
                 if str(entry.get("id")) not in state.unshown:
                     entry.pop("unshown_text", None)
@@ -614,6 +631,7 @@ class NativeDecider[RunT, StepT]:
                     call.name,
                     dict(call.arguments),
                     title=_title(call),
+                    requires=call.requires,
                     rationale=clip(rationale, MAX_RATIONALE_CHARS),
                 )
                 for call in calls
@@ -634,7 +652,18 @@ class NativeDecider[RunT, StepT]:
                     **({"path": path} if isinstance(path, str) else {}),
                     **self._command_identity(proposal),
                 }
-            return Decision(ACT, decision_id, steps, rationale=clip(rationale, MAX_RATIONALE_CHARS))
+            edges = None
+            if any(p.requires for p in proposals):
+                edges = dependencies.bind(
+                    [str(getattr(row, "id", "")) for row in steps], [p.requires for p in proposals]
+                )
+            return Decision(
+                ACT,
+                decision_id,
+                steps,
+                rationale=clip(rationale, MAX_RATIONALE_CHARS),
+                dependencies_v1=edges,
+            )
         raise DecisionFailed(f"no decision within {self._settings.max_model_turns} model turns")
 
     def _complete(
@@ -686,7 +715,7 @@ class NativeDecider[RunT, StepT]:
                 reason = arguments.pop(REASON_ARGUMENT, None)
                 if isinstance(reason, str) and reason.strip():
                     reasons.append(f"{call.name}: {reason.strip()}")
-                call = ActionCall(call.name, arguments, call.call_id)
+                call = ActionCall(call.name, arguments, call.call_id, call.requires)
             calls.append(call)
         for call in calls:
             spec = internal.get(call.name)
@@ -706,6 +735,17 @@ class NativeDecider[RunT, StepT]:
         names = [call.name for call in calls]
         terminal = [name for name in names if name in (FINISH_ACTION, ASK_MEMBER)]
         external = [name for name in names if name not in INTERNAL_ACTIONS]
+        if any(c.requires for c in calls):
+            if not getattr(self._sink, "supports_dependencies_v1", False):
+                raise ReplyProblem("this host needs prerequisites in a separate prior turn")
+            if any(c.name in INTERNAL_ACTIONS and c.requires for c in calls):
+                raise ReplyProblem("internal actions cannot carry dependencies")
+            try:
+                dependencies.validate_positions(
+                    [c.requires for c in calls if c.name not in INTERNAL_ACTIONS]
+                )
+            except ValueError as exc:
+                raise ReplyProblem(str(exc)) from exc
         if len(terminal) > 1 or (terminal and external):
             raise ReplyProblem("finish or ask_member must be the only call in a reply")
         if mode == MODE_FENCED:
@@ -857,6 +897,38 @@ class NativeDecider[RunT, StepT]:
 
     # --- state ----------------------------------------------------------------------------
 
+    def _refresh_checks(
+        self, run: RunT, state: _State, observations: Sequence[Observation]
+    ) -> None:
+        """Refresh credit from the host, never from model text or action novelty.
+        Persist only compact identities. Lost authority reopens the condition.
+        """
+        if self._verification is None:
+            current: dict[str, dict[str, Any]] = {
+                key: {**prior, "ref": None, "status": "unverified", "unavailable": True}
+                for key, prior in state.checks.items()
+            }
+        else:
+            current = {}
+            for fact in self._verification(run, self._current_view()):
+                if fact.key in current:
+                    raise DecisionFailed("Conflicting current verification records.")
+                current[fact.key] = fact.progress(
+                    state.checks.get(fact.key, {}), self._size(fact.observation_ref) is not None
+                )
+        state.checks = current
+        incoming = {str(item.action_id) for item in observations} - set(state.seen)
+        for item in current.values():
+            key = item["step"]
+            if (
+                key
+                and item["ref"]
+                and not item["delivered"]
+                and key not in state.unshown
+                and key not in incoming
+            ):
+                state.unshown.append(key)
+
     def _ingest(self, state: _State, observations: Sequence[Observation]) -> list[_New]:
         """Fold the engine's observations into the log; keep this turn's for display, after the
         ones folded in earlier that no request has carried yet (a drive stopped before)."""
@@ -889,6 +961,12 @@ class NativeDecider[RunT, StepT]:
                 and v not in ([], None)
                 and not (k.endswith("_count") and v == 0)
             }
+            # Partial results can contain real hits. Keep the coverage warning ahead
+            # of long metadata, even on a replay where no observation text remains.
+            summary = _json(shown) if shown else ""
+            if refs.get("coverage") == "partial" or refs.get("complete") is False:
+                coverage = _json({"coverage": "partial", "reason": refs.get("reason", "unknown")})
+                summary = f"{coverage} {summary}"
             entry = {
                 "n": state.counter,
                 "id": key,
@@ -897,7 +975,7 @@ class NativeDecider[RunT, StepT]:
                 "status": observation.status,
                 "detail": clip(observation.detail, 300),
                 "reason_code": observation.reason_code,
-                "refs": clip(_json(shown), 200) if shown else "",
+                "refs": clip(summary, 200),
                 "ref": ref,
                 "size": size,
             }
@@ -913,6 +991,8 @@ class NativeDecider[RunT, StepT]:
                 text = self._observations.read(
                     ref, 0, size if self._request_fits is not None else min(size, self._budget())
                 )
+            if ref is not None and size is None and self._observations is not None:
+                text = ""  # A withdrawn reference never falls back to a cached body.
             if text and (ref is None or size is None):
                 # Without a readable store reference this bounded excerpt is the only way
                 # to carry an omitted observation after the engine's cursor advances.
@@ -931,16 +1011,30 @@ class NativeDecider[RunT, StepT]:
 
     def _undelivered(self, state: _State, key: str, observation: Observation | None) -> _New | None:
         """An observation folded into the log before that no request carried (``None`` when it
-        has left the log): its text from the engine when it gives it again, else from the
-        observation store. Shown whole (what the working set held then may have changed)."""
+        has left the log without a recoverable check): refresh the authorized reference
+        and never substitute an old body when access has been lost."""
         entry = next((each for each in state.log if each.get("id") == key), None)
         if entry is None:
-            return None
+            check = next(
+                (fact for fact in state.checks.values() if fact["step"] == key and fact["ref"]),
+                None,
+            )
+            if check is None:
+                return None
+            entry = {
+                "id": key,
+                "ref": check["ref"],
+                "status": check["status"],
+                "name": "verification",
+                "n": key,
+            }
         text = str(entry.get("unshown_text", ""))
         if observation is not None and observation.text is not None:
             text = observation.text.text
         ref = entry.get("ref")
         size = self._size(ref) if isinstance(ref, str) else None  # None: the store lost it
+        if isinstance(ref, str) and self._observations is not None and size is None:
+            text = ""
         if not text and isinstance(ref, str) and self._observations is not None and size:
             text = self._observations.read(
                 ref, 0, size if self._request_fits is not None else min(size, self._budget())
@@ -1227,7 +1321,7 @@ class NativeDecider[RunT, StepT]:
             return None
         try:
             return self._observations.size(ref)
-        except KeyError:
+        except (KeyError, PermissionError):
             return None
 
     def _strongest_mode(self) -> str:
@@ -1345,15 +1439,72 @@ class NativeDecider[RunT, StepT]:
         new: Sequence[_New],
         offered: Sequence[ActionDescriptor],
     ) -> list[ModelMessage]:
-        while True:
+        # The smallest decision is a request for clarification. Hosts with a tokenizer
+        # can size its exact wire encoding, including native-tool framing. The portable
+        # fallback uses the same estimate as input fitting. A fit never authorizes a send.
+        if self._minimum_reply_tokens is not None:
+            minimum = self._minimum_reply_tokens(state.mode)
+            if type(minimum) is not int or minimum <= 0:
+                raise ValueError("minimum_reply_tokens must return a positive integer")
+        else:
+            envelope = '{"ask":"?"}'
+            if state.mode == MODE_ACTIONS:
+                envelope = '{"name":"ask_member","arguments":{"question":"?"}}'
+            minimum = math.ceil(len(envelope) / self._settings.chars_per_token)
+        hard_cap = self._model.capabilities.max_output_tokens
+        if hard_cap is not None and hard_cap < minimum:
+            raise DeciderBudgetExhausted("context", "the output allowance cannot hold one reply")
+        target = self._output_tokens
+        if target is not None:
+            target = max(minimum, target)
+        elif self._minimum_reply_tokens is not None:
+            # Unknown provider maximum is different from a hard ceiling of zero.
+            target = max(minimum, 1024)
+
+        def probe(tokens: int | None) -> _Assembly | None:
+            self._output_tokens = tokens
             try:
                 return self._messages_once(context, state, new, offered)
-            except DeciderBudgetExhausted:
-                # The adaptive reservation is negotiable; required instructions are not.
-                # A ceiling set by the host is never raised by this fallback.
-                if self._output_tokens is None or self._output_tokens <= 1024:
+            except DeciderBudgetExhausted as error:
+                if error.limit != "context":
                     raise
-                self._output_tokens = max(1024, self._output_tokens // 2)
+                return None
+
+        def capacity(selection: _Assembly) -> int:
+            ordered = _ordered(offered, state.described)
+            return len(self._menu(ordered, selection.menu_chars, state.mode)[0])
+
+        def select(tokens: int | None, selection: _Assembly) -> list[ModelMessage]:
+            self._output_tokens = tokens
+            self._menu_chars = selection.menu_chars
+            self._shown_observations = selection.shown_observations
+            self._shown_reads = selection.shown_reads
+            return selection.messages
+
+        # No model maximum and no host serializer means the port owns the
+        # default. A heuristic cannot promise an explicit override is supported.
+        if target is None and self._request_fits is None:
+            return select(None, self._messages_once(context, state, new, offered))
+        initial = probe(target)
+        if initial is not None and capacity(initial) == len(offered):
+            return select(target, initial)
+
+        # A soft output preference must not hide a usable action. Test the smallest
+        # complete reply, then grow it while preserving the best measured menu.
+        self._output_tokens = minimum
+        best = self._messages_once(context, state, new, offered)
+        count = capacity(best)
+        if initial is not None and capacity(initial) >= count:
+            return select(target, initial)
+        low, high = minimum, target if target is not None else max(minimum, 1024) + 1
+        while high - low > 1:
+            candidate = (low + high) // 2
+            trial = probe(candidate)
+            if trial is None or capacity(trial) < count:
+                high = candidate
+            else:
+                low, best = candidate, trial
+        return select(low, best)
 
     def _messages_once(
         self,
@@ -1361,7 +1512,7 @@ class NativeDecider[RunT, StepT]:
         state: _State,
         new: Sequence[_New],
         offered: Sequence[ActionDescriptor],
-    ) -> list[ModelMessage]:
+    ) -> _Assembly:
         """Fit one complete request, including schemas, against one input/output budget.
         Objective, mandate and all accepted member guidance are mandatory. Optional evidence,
         observations and sources compete for the remaining space; there are no fixed per-file
@@ -1413,11 +1564,7 @@ class NativeDecider[RunT, StepT]:
                 f"{target} assembly units) cannot hold the required instructions and one action; "
                 "shorten the required input or give the model a larger context",
             )
-        # The decision's later requests declare their tools within the same share.
-        self._menu_chars = fits.menu_chars
-        self._shown_observations = fits.shown_observations
-        self._shown_reads = fits.shown_reads
-        return fits.messages
+        return fits
 
     def _weight(self, messages: Sequence[ModelMessage], specs: Sequence[ActionSpec]) -> int:
         """What a request weighs in the budget's units: its messages and declared tools."""
@@ -1446,12 +1593,17 @@ class NativeDecider[RunT, StepT]:
         rules = _RULES
         if any("literal_text" in each.arguments_schema.get("properties", {}) for each in ordered):
             rules += _SOURCE_RULE
+        reply_format = _FORMATS[mode] + (
+            'Use "requires":[1] on a dependent action to require success of the first external action. '
+            if mode == MODE_JSON and getattr(self._sink, "supports_dependencies_v1", False)
+            else ""
+        )
         fixed = [
             rules,
             "## Objective",
             _MANDATE_HEADING,
             "## Reply format",
-            _FORMATS[mode],
+            reply_format,
             "## Actions",
             tools,
             _NOTES_HEADING,
@@ -1542,7 +1694,7 @@ class NativeDecider[RunT, StepT]:
             clip(summary, mandate_chars),
             *guidance,
             "## Reply format",
-            _FORMATS[mode],
+            reply_format,
             "## Actions",
             tools,
         ]
@@ -1624,6 +1776,21 @@ class NativeDecider[RunT, StepT]:
     def _closing(self, context: DecisionContext, state: _State) -> list[str]:
         """The lines that end every request: what the last decisions came to, and the ask."""
         lines: list[str] = []
+        if state.checks:
+            lines.append("Current host checks. A failed or unverified condition remains open.")
+            for key, check in state.checks.items():
+                status = str(check["status"])
+                if check["unavailable"]:
+                    status += " (observation unavailable)"
+                elif check["regressed"]:
+                    status += " (regressed)"
+                if check.get("ref"):
+                    status += " ref=" + json.dumps(check["ref"])
+                lines.append(f"{key} {status}")
+            if context.reflection:
+                lines.append(
+                    "Target the unresolved condition with new evidence, or ask for help and report the gap."
+                )
         _deprioritized, hint = self._adaptation(context, state)
         if hint:
             lines.append(hint)

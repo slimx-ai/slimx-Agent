@@ -759,3 +759,435 @@ def test_a_new_listing_cannot_loosen_a_frozen_decision():
 
 def test_a_target_is_never_a_working_copy_by_default():
     assert Target(SNAKE.ref, "snake", "Snake", "v1", "inferred").use == "evidence"
+
+
+@pytest.mark.parametrize(
+    "option,words,status,operation",
+    [
+        ("answer", "", "ready", "answer"),
+        ("", "No, only explain it.", "ready", "answer"),
+        ("", "لا تعدّل، فقط اشرح", "ready", "answer"),
+        ("", "Bitte nur erklären.", "ready", "answer"),
+        ("", "Enlarge the title font.", "ready", "edit"),
+        ("", "Make the title blue, leave the footer alone.", "ready", "edit"),
+        ("", "The drawing canvas", "ready", "edit"),
+        ("1", "No, only explain it.", "clarify", ""),
+        ("answer", "Enlarge the title font.", "clarify", ""),
+        ("", "perhaps", "clarify", ""),
+        ("", "How do I change it?", "ready", "answer"),
+        ("", "“Enlarge the title font.”", "clarify", ""),
+        ("", "No, only explain it. Change it too.", "clarify", ""),
+    ],
+)
+def test_change_reply_is_scoped_to_the_question_and_does_not_grant_an_edit(
+    option, words, status, operation
+):
+    request = ContextRequest("Make it bigger.", "edit", target=SNAKE.ref)
+    question = resolve(request, [SNAKE]).clarification
+    answered = replace(request, answer=Answer(question.id, option, words))
+    result = resolve(answered, [SNAKE])
+    assert (result.status, result.operation) == (status, operation)
+    assert result.target.ref == SNAKE.ref
+    assert result.target.use == ("working_copy" if operation == "edit" else "evidence")
+    assert result.request.startswith(request.text) and words in result.request
+    saved = Memory.load(json.loads(json.dumps(result.memory.dump())))
+    again = resolve(request, [SNAKE], memory=saved)
+    assert (again.operation, again.status, again.target) == (operation, status, result.target)
+    assert resolve(answered, [app("Snake", "v2")], memory=saved).status == "blocked"
+    assert resolve(answered, [replace(SNAKE, editable=False)], memory=saved).status == "blocked"
+    if status == "ready":
+        provider = Host((replace(SNAKE, withheld="revoked"), "PRIVATE"))
+        assert assemble(again, provider, fits=room(999)).status == "blocked"
+        assert not provider.reads
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Change the title to blue. Do not edit it.", "answer"),
+        ("Change the title to blue, but don't change the title.", "answer"),
+        ("غيّر لون العنوان إلى الأزرق.", "edit"),
+        ("Ändere die Titelfarbe zu Blau.", "edit"),
+        ("Change لون العنوان to blue.", "edit"),
+        ("Wie ändere ich die Titelfarbe?", "answer"),
+        ("لا تعدّل، فقط اشرح", "answer"),
+        ("غيّر لون العنوان. Do not edit it.", "answer"),
+        ("Explain “Change the title to blue.”", "answer"),
+        ('Make the title say "Do not edit it".', "edit"),
+    ],
+)
+def test_only_an_unopposed_change_can_select_a_working_copy(text, expected):
+    request = ContextRequest(text, target=SNAKE.ref)
+    result = resolve(request, [SNAKE])
+    assert (result.status, result.request, result.operation) == ("ready", text, expected)
+    assert result.target.use == ("working_copy" if expected == "edit" else "evidence")
+    readonly = resolve(replace(request, operation="answer"), [SNAKE])
+    assert readonly.operation == "answer" and readonly.target.use == "evidence"
+
+
+@pytest.mark.parametrize("operation", ["", "edit"])
+@pytest.mark.parametrize(
+    "words",
+    [
+        "Delete the title. Do not delete it.",
+        "Change the title to blue. Never update it.",
+        "Change the title to blue. No edits please.",
+        "Change the title. Only explain it.",
+        "Ändere die Titelfarbe nicht.",
+        "غير متاح حالياً.",
+        "Change nothing.",
+    ],
+)
+def test_a_mixed_request_or_negative_statement_cannot_supply_a_working_copy(words, operation):
+    result = resolve(ContextRequest(words, operation, target=SNAKE.ref), [SNAKE])
+    assert result.request == words and result.operation != "edit"
+    assert result.target.use == "evidence" and result.status in ("ready", "clarify")
+
+
+@pytest.mark.parametrize(
+    "option,words",
+    [
+        ("snake@v1", "Do not edit Snake."),
+        ("", "Snake. Only explain it."),
+        ("snake@v1", "Perhaps."),
+        ("", "Snake. I am undecided."),
+        ("snake@v1", "Pong"),
+    ],
+)
+def test_choosing_a_target_does_not_override_a_correction(option, words):
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Change the title to blue.")
+    question = resolve(request, sources).clarification
+    answered = replace(request, answer=Answer(question.id, option, words))
+    result = resolve(answered, sources)
+    assert result.status == "clarify" and result.operation == ""
+    assert result.target is None or result.target.use == "evidence"
+    assert result.request.startswith(request.text) and words in result.request
+    again = resolve(request, sources, memory=Memory.load(result.memory.dump()))
+    assert again.status == "clarify" and again.request == result.request
+    with pytest.raises(ValueError):
+        assemble(again, Host((SNAKE, "SECRET")), fits=room(999))
+
+
+@pytest.mark.parametrize(
+    "option,words",
+    [
+        ("", "Enlarge the title font of Pong."),
+        ("", "The decision is still pending."),
+        ("", "The font should stay unchanged."),
+        ("1", "Each item larger"),
+        ("1", "Enlarge the title font."),
+    ],
+)
+def test_size_answers_need_a_compatible_change_and_the_same_target(option, words):
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Make it bigger.", "edit", target=SNAKE.ref)
+    question = resolve(request, sources).clarification
+    result = resolve(replace(request, answer=Answer(question.id, option, words)), sources)
+    assert result.status == "clarify" or result.operation == "answer"
+    assert result.target.ref == SNAKE.ref and result.target.use == "evidence"
+    assert result.request.startswith(request.text) and words in result.request
+    again = resolve(request, sources, memory=Memory.load(result.memory.dump()))
+    assert (again.status, again.request, again.target) == (
+        result.status,
+        result.request,
+        result.target,
+    )
+
+
+def test_remembered_edit_cannot_reopen_a_withdrawn_working_copy():
+    base = resolve(ContextRequest(CLEAR, target=SNAKE.ref), [SNAKE])
+    recalled = resolve(ContextRequest(CLEAR), [replace(SNAKE, editable=False)], memory=base.memory)
+    assert recalled.status == "blocked" and recalled.target is None
+
+
+def test_a_named_confirmed_target_and_an_unrelated_prohibition_survive():
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Change the title to blue. Do not delete the footer.")
+    question = resolve(request, sources).clarification
+    result = resolve(replace(request, answer=Answer(question.id, text="Snake.")), sources)
+    assert result.status == "ready" and result.target.ref == SNAKE.ref
+    assert result.target.use == "working_copy" and request.text in result.request
+    assert read_request("غير لون العنوان إلى الأزرق.").operation == "edit"
+
+
+@pytest.mark.parametrize("selection", [None, "shown", "target"])
+def test_target_correction_replaces_a_remembered_affirmative_reply(selection):
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Change the title to blue.")
+    question = resolve(request, sources).clarification
+    choice = Answer(question.id, "snake@v1")
+    yes = resolve(replace(request, answer=choice), sources)
+    assert yes.target.use == "working_copy"
+    correction = replace(choice, text="Do not edit Snake.")
+    selected = replace(request, **{selection: SNAKE.ref}) if selection else request
+    no = resolve(
+        replace(selected, answer=correction), sources, memory=Memory.load(yes.memory.dump())
+    )
+    for result in (
+        no,
+        *(
+            resolve(retry, sources, memory=Memory.load(no.memory.dump()))
+            for retry in (request, selected)
+        ),
+    ):
+        assert result.status == "clarify" and correction.text in result.request
+        assert result.clarification.id == question.id and not result.operation
+        assert result.memory.target is None and choice not in result.memory.answers
+        assert result.target is None or result.target.use == "evidence"
+
+
+@pytest.mark.parametrize("selection", ["target", "shown"])
+def test_a_withdrawn_single_choice_survives_reloads_and_catalog_changes(selection):
+    request = ContextRequest("Change the title to blue.")
+    question = resolve(request, [SNAKE]).clarification
+    choice = Answer(question.id, "snake@v1")
+    yes = resolve(replace(request, answer=choice), [SNAKE])
+    selected = replace(request, **{selection: SNAKE.ref})
+    correction = replace(choice, text="Do not edit Snake.")
+    stopped = resolve(replace(selected, answer=correction), [SNAKE], memory=yes.memory)
+    assert stopped.status == "clarify" and stopped.clarification == question
+    assert correction.text in stopped.request and stopped.memory.target is None
+    newer = app("Snake", "v2")
+    fresh = replace(request, **{selection: newer.ref})
+    replay = resolve(fresh, [newer], memory=Memory.load(stopped.memory.dump()))
+    assert replay.status == "clarify" and replay.clarification.id != question.id
+    assert correction.text in replay.request
+    with pytest.raises(ValueError):
+        assemble(replay, Host((newer, "PRIVATE")), fits=room(999))
+    # A new request and an explicit new answer are both still possible.
+    assert resolve(replace(fresh, text=CLEAR), [newer], memory=replay.memory).status == "ready"
+    renewed = Answer(replay.clarification.id, "snake@v2")
+    confirmed = resolve(replace(fresh, answer=renewed), [newer], memory=replay.memory)
+    again = resolve(fresh, [newer], memory=Memory.load(confirmed.memory.dump()))
+    assert again.status == "ready" and again.target.ref == newer.ref
+
+
+@pytest.mark.parametrize("availability", ["gone", "withheld", "forged"])
+def test_invalidated_confirmation_does_not_restore_authority_when_access_returns(availability):
+    request = ContextRequest("Change the title to blue.")
+    question = resolve(request, [SNAKE]).clarification
+    choice = Answer(question.id, "snake@v1")
+    yes = resolve(replace(request, answer=choice), [SNAKE])
+    selected = replace(request, target=SNAKE.ref)
+    sources = {"gone": [], "withheld": [replace(SNAKE, withheld="revoked")], "forged": [SNAKE]}
+    correction = replace(choice, text="Do not edit Snake.")
+    if availability == "forged":
+        correction = replace(correction, clarification_id="unknown")
+    stopped = resolve(
+        replace(selected, answer=correction), sources[availability], memory=yes.memory
+    )
+    assert stopped.status == "blocked" and stopped.invalidated[-1][0] == "answer"
+    replay = resolve(selected, [SNAKE], memory=Memory.load(stopped.memory.dump()))
+    assert replay.status == "clarify" and replay.memory.target is None
+    assert correction.text in replay.request
+
+
+@pytest.mark.parametrize("selection", ["shown", "target"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_target_reply_cannot_authorize_a_different_selection_or_version(selection, changed):
+    pong = app("Pong")
+    sources = [SNAKE, pong]
+    request = ContextRequest("Change the title to blue.")
+    question = resolve(request, sources).clarification
+    choice = Answer(question.id, "snake@v1")
+    yes = resolve(replace(request, answer=choice), sources)
+    if changed:
+        sources = [app("Snake", "v2"), pong]
+    selected = replace(request, **{selection: sources[0].ref if changed else pong.ref})
+    for reply in (choice, replace(choice, text="Do not edit Snake.")):
+        stopped = resolve(
+            replace(selected, answer=reply), sources, memory=Memory.load(yes.memory.dump())
+        )
+        replay = resolve(selected, sources, memory=Memory.load(stopped.memory.dump()))
+        for result in (stopped, replay):
+            assert result.status == "clarify" and not result.operation
+            assert reply.text in result.request
+            assert result.memory.target is None and choice not in result.memory.answers
+        if changed:
+            assert ("answer", "the question it answered no longer applies") in stopped.invalidated
+
+
+@pytest.mark.parametrize("selection", ["shown", "target"])
+def test_a_matching_target_reply_preserves_an_unrelated_exclusion(selection):
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Change the title to blue. Do not edit the footer.")
+    choice = Answer(resolve(request, sources).clarification.id, "snake@v1")
+    selected = replace(request, **{selection: SNAKE.ref})
+    yes = resolve(replace(selected, answer=choice), sources)
+    for result in (yes, resolve(selected, sources, memory=Memory.load(yes.memory.dump()))):
+        assert result.status == "ready" and result.operation == "edit" and not result.invalidated
+        assert result.target.ref == SNAKE.ref and result.target.use == "working_copy"
+        assert result.request == request.text
+
+
+@pytest.mark.parametrize("text", ["Change the title of Pong.", "Change the title if I approve."])
+def test_a_selected_version_cannot_resolve_a_conflicting_instruction(text):
+    result = resolve(ContextRequest(text, "edit", target=SNAKE.ref), [SNAKE, app("Pong")])
+    assert result.status == "clarify" and result.target.use == "evidence"
+    quoted = resolve(
+        ContextRequest("Change the title to 'Pong'.", target=SNAKE.ref), [SNAKE, app("Pong")]
+    )
+    assert quoted.status == "ready" and quoted.target.use == "working_copy"
+
+
+@pytest.mark.parametrize(
+    "negative",
+    [
+        "Do not edit Snake.",
+        "Do not edit SNAKE!",
+        "Do not edit Pong or Snake.",
+        "Do not edit Snake or Pong.",
+        "Do not make any changes to Snake.",
+        "Do not make any changes.",
+        "Do not make any changes at all.",
+        "Do not edit Pong and do not make any changes.",
+        "Do not modify snake@v1.",
+        "No changes allowed.",
+        "No edits permitted.",
+        "Do not touch v1.",
+        "Do not edit the game.",
+        'Do not edit "Snake".',
+        "No changes to Snake.",
+    ],
+)
+@pytest.mark.parametrize("selection", ["target", "shown", "memory", "reply"])
+def test_a_named_or_global_veto_survives_resolution_and_replay(negative, selection):
+    source = replace(SNAKE, ref=SourceRef("snake", "v1"))
+    words = "Change the title to blue. " + negative
+    memory = resolve(ContextRequest(CLEAR, target=source.ref), [source]).memory
+    request = (
+        ContextRequest(words, "edit", **{selection: source.ref})
+        if selection in ("target", "shown")
+        else ContextRequest(words, "edit")
+    )
+    if selection == "reply":
+        request = ContextRequest("Make it bigger.", "edit", target=source.ref)
+        question = resolve(request, [source]).clarification
+        request = replace(request, answer=Answer(question.id, text=words))
+    decision = resolve(request, [source], memory=Memory.load(memory.dump()))
+    replay = resolve(
+        replace(request, answer=None), [source], memory=Memory.load(decision.memory.dump())
+    )
+    for result in (decision, replay):
+        assert result.status == "ready" and result.operation == "answer"
+        assert result.target.ref == source.ref and result.target.use == "evidence"
+        assert words in result.request
+
+
+def test_a_prohibition_is_bound_to_the_source_not_just_a_word():
+    current = Source(
+        SourceRef("record-7", "version-4"),
+        "Drawing Board",
+        task="canvas",
+        label="v4",
+        editable=True,
+    )
+    old = replace(current, ref=SourceRef("record-7", "version-3"), label="v3", current=False)
+    other = app("Pong")
+    for excluded in (
+        "Drawing Board",
+        "record-7",
+        "canvas",
+        "v4",
+        "version-4",
+        "record-7@version-4",
+    ):
+        text = f"غيّر لون العنوان إلى الأزرق. Do not edit {excluded}."
+        result = resolve(ContextRequest(text, target=current.ref), [current, old, other])
+        assert result.target.use == "evidence" and result.operation == "answer", excluded
+    for excluded in ("the footer", "Pong", "Drawing Board v3", "record-7@version-3", "v3"):
+        text = f"Change the title to blue. Do not edit {excluded}."
+        result = resolve(ContextRequest(text, target=current.ref), [current, old, other])
+        assert result.target.use == "working_copy" and result.operation == "edit", excluded
+        assert result.target.ref == current.ref and result.request == text
+    quoted = 'Change the title to "Do not edit Drawing Board."'
+    assert (
+        resolve(ContextRequest(quoted, target=current.ref), [current, old]).target.use
+        == "working_copy"
+    )
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "Do not edit Snake or Pong.",
+        "Do not edit Pong or Snake.",
+        "Do not edit Pong, Snake, or Paint.",
+        "Do not make any changes to Pong or Snake.",
+    ],
+)
+@pytest.mark.parametrize("as_reply", [True, False])
+def test_exclusions_bind_all_named_applications_in_either_order(words, as_reply):
+    sources = [SNAKE, app("Pong"), app("Paint")]
+    text = "Change the title to blue. " + words
+    for target in sources[:2]:
+        request = ContextRequest(text, target=target.ref)
+        if as_reply:
+            request = ContextRequest("Make it bigger.", target=target.ref)
+            question = resolve(request, sources).clarification
+            request = replace(request, answer=Answer(question.id, text=text))
+        result = resolve(request, sources)
+        assert result.status == "ready" and result.operation == "answer"
+        assert result.target.use == "evidence" and text in result.request
+
+
+@pytest.mark.parametrize(
+    "negative",
+    [
+        "Do not edit Pong or Paint.",
+        "Do not make any changes to the footer.",
+        "Do not edit Pong or the footer.",
+    ],
+)
+def test_an_unrelated_object_list_cannot_nominate_a_target(negative):
+    sources = [SNAKE, app("Pong"), app("Paint")]
+    text = "Change the title to blue. " + negative
+    result = resolve(ContextRequest(text, target=SNAKE.ref), sources)
+    assert result.status == "ready" and result.operation == "edit" and result.request == text
+    assert result.target.ref == SNAKE.ref and result.target.use == "working_copy"
+
+
+@pytest.mark.parametrize("selection", ["shown", "target"])
+def test_a_preexisting_unresolved_reply_survives_a_window_selection(selection):
+    request = ContextRequest("Change the title to blue.")
+    sources = [SNAKE, app("Pong")]
+    question = resolve(request, sources).clarification
+    correction = Answer(question.id, "snake@v1", "Do not edit Snake.")
+    saved = Memory(answers=(correction,))
+    selected = replace(request, **{selection: SNAKE.ref})
+    result = resolve(selected, sources, memory=Memory.load(saved.dump()))
+    assert result.clarification == question and not result.operation
+    assert correction.text in result.request and result.memory.target is None
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+@pytest.mark.parametrize("selection", [None, "shown", "target"])
+def test_a_lost_target_confirmation_never_returns_as_consent(withdrawn, selection):
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Change the title to blue.")
+    question = resolve(request, sources).clarification
+    choice = Answer(question.id, "snake@v1", "Do not edit Snake." if withdrawn else "")
+    first = resolve(replace(request, answer=choice), sources)
+    empty = resolve(request, [], memory=Memory.load(first.memory.dump()))
+    assert empty.status == "blocked" and not empty.operation and empty.target is None
+    selected = replace(request, **{selection: SNAKE.ref}) if selection else request
+    back = resolve(selected, sources, memory=Memory.load(empty.memory.dump()))
+    assert back.status == "clarify" and back.clarification.id == question.id
+    assert choice.text in back.request and back.memory.target is None
+    assert back.target is None or back.target.use == "evidence"
+
+
+def test_an_answered_target_can_still_wait_for_a_change_after_reload():
+    sources = [SNAKE, app("Pong")]
+    request = ContextRequest("Make it bigger.")
+    first = resolve(request, sources).clarification
+    choice = Answer(first.id, "snake@v1")
+    asked = resolve(replace(request, answer=choice), sources)
+    assert asked.clarification.code == "change" and asked.target.use == "evidence"
+    again = resolve(request, sources, memory=Memory.load(asked.memory.dump()))
+    assert again.clarification == asked.clarification and again.target.use == "evidence"
+    reply = Answer(again.clarification.id, text="Enlarge the title font.")
+    done = resolve(replace(request, answer=reply), sources, memory=again.memory)
+    assert done.status == "ready" and done.target.ref == SNAKE.ref
+    assert done.target.use == "working_copy"

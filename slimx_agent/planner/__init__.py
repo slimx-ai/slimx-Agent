@@ -40,6 +40,7 @@ from slimx_agent.planner.prompt import (
     conversation_thread_section,
     render,
 )
+from slimx_agent.planner.review import MissingEvidence, PlanChange, PlanReview, read_review
 from slimx_agent.planner.schema import (
     AgentPlan,
     AgentPlanStep,
@@ -57,11 +58,14 @@ __all__ = [
     "AgentPlanStep",
     "BuildChecks",
     "BuildFacts",
+    "MissingEvidence",
+    "PlanChange",
     "PlanContext",
     "PlanContractError",
     "PlanGenerationError",
     "PlanPrompt",
     "PlanRequest",
+    "PlanReview",
     "PlanValidationError",
     "RequirementLimits",
     "RetryablePlanValidationError",
@@ -75,6 +79,7 @@ __all__ = [
     "extend",
     "ordered_build_proposal",
     "read",
+    "read_review",
     "render",
     "repair_build",
     "repair_plan_data",

@@ -548,6 +548,44 @@ def test_a_read_left_running_is_repeated_on_resume_instead_of_asking(ws, tmp_pat
     assert JsonlRunStore(state / "journal.jsonl").get_step(read.id).status == "completed"
 
 
+@pytest.mark.parametrize(
+    "kind, status, retry",
+    [
+        ("write_file", "running", {"type": "read_file", "reason_code": "outcome_unknown"}),
+        ("write_file", "running", {}),
+        ("write_file", "pending", {}),
+        ("read_file", "pending", {}),
+        ("read_file", "running", None),
+        ("read_file", "running", {"type": "write_file", "reason_code": "outcome_unknown"}),
+        ("read_file", "running", {"reason_code": "not_a_retry"}),
+    ],
+)
+def test_a_retry_record_cannot_reopen_a_settled_effect_or_substitute_for_a_running_read(
+    ws, tmp_path, kind, status, retry
+):
+    state = tmp_path / "state"
+    action = (
+        _read("a.txt")
+        if kind == "read_file"
+        else ("write_file", {"path": "b.txt", "content": "first"})
+    )
+    first = ScriptedModel([say("actions", action), ModelRefused("pause")], MODES["actions"])
+    run_objective(OBJECTIVE, workspace=ws, model=first, state_dir=state)
+    store = JsonlRunStore(state / "journal.jsonl")
+    run_id = store.runs()[0].id
+    (step,) = store.get_steps(run_id)
+    assert step.status == "completed"
+    store.set_step_state(step.id, status)
+    if retry is not None:
+        store.append_event(run_id, contracts.ACTION_RETRIED, step_id=step.id, payload=retry)
+    resumed = ScriptedModel([finish("actions")], MODES["actions"])
+    outcome = run_objective(OBJECTIVE, workspace=ws, model=resumed, state_dir=state, resume=True)
+    assert outcome.status == "paused" and outcome.reason_code == "decider_failed"
+    assert not resumed.requests
+    events = JsonlRunStore(state / "journal.jsonl").events(run_id)
+    assert sum(e["type"] == contracts.STEP_STARTED for e in events) == 1
+
+
 def test_an_interrupted_command_settles_failed_and_the_drive_stops(ws, tmp_path):
     from slimx_agent.objective import LeaseLost
     from slimx_agent.tools import StepExecutionError

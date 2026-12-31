@@ -18,14 +18,16 @@ decider's word, and the outcome says so.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shlex
 import stat
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from slimx_agent import contracts
+from slimx_agent import contracts, dependencies
 from slimx_agent.actions import WRITE, ActionDescriptor, EffectLevel, Idempotency
 from slimx_agent.capabilities.base import ObservationSink, Pack
 from slimx_agent.capabilities.command import (
@@ -37,7 +39,7 @@ from slimx_agent.capabilities.command import (
     run_observed,
     runs_isolated,
 )
-from slimx_agent.capabilities.workspace import SKIPPED_DIRECTORIES, Workspace
+from slimx_agent.capabilities.workspace import SKIPPED_DIRECTORIES, Workspace, WorkspaceError
 from slimx_agent.mandate import Mandate
 from slimx_agent.native.ports import OBSERVATION_REF, ObservationReader, WorkspaceView
 from slimx_agent.objective import (
@@ -53,6 +55,13 @@ from slimx_agent.objective import (
 )
 from slimx_agent.reference.state import GuidanceInbox, UsageMeter
 from slimx_agent.reference.store import InMemoryRunStore, RunRecord, StepRecord
+from slimx_agent.tools import StepExecutionError
+from slimx_agent.verification import (
+    VerificationClaim,
+    VerificationEvidence,
+    VerificationFact,
+    evaluate,
+)
 
 ORIGIN_CHECK: Final = "check"
 FINISH_CHECK: Final = "finish_check"
@@ -169,6 +178,7 @@ def finish_check_pack(
     check: Sequence[str],
     observations: ObservationSink,
     *,
+    claim_for: Callable[[], VerificationClaim] | None = None,
     wall_seconds: int = DEFAULT_WALL_SECONDS,
     remaining: Callable[[], float | None] = lambda: None,
     repeats: CommandRepeats | None = None,
@@ -198,6 +208,8 @@ def finish_check_pack(
     )
 
     def handle(context: Any, run: Any, step: Any, profile: Any, /) -> dict[str, Any] | None:
+        if claim_for is not None and step.meta.get("claim_digest") != claim_for().digest:
+            raise StepExecutionError("the queued check no longer matches this claim")
         request = CommandRequest(argv=argv, shown=check_line(argv), wall_seconds=wall_seconds)
 
         def keeps_nothing(paths: Sequence[str]) -> str:
@@ -226,22 +238,53 @@ class StoreSink:
     """A :class:`~slimx_agent.objective.ProposalSink` that persists proposals as new pending
     steps in a reference store, in order."""
 
+    supports_dependencies_v1 = True
+
     def __init__(self, store: InMemoryRunStore) -> None:
         self._store = store
 
     def propose(
         self, run: RunRecord, decision_id: str, proposals: Sequence[Proposal], /
     ) -> list[StepRecord]:
-        return [
-            self._store.add_step(
-                run.id,
-                proposal.type,
-                proposal.arguments,
-                title=proposal.title,
-                decision_id=decision_id,
+        positions = [item.requires for item in proposals]
+        dependencies.validate_positions(positions)
+        bound = any(positions)
+        steps: list[StepRecord] = []
+        for proposal in proposals:
+            required = [steps[index - 1].id for index in proposal.requires]
+            steps.append(
+                self._store.add_step(
+                    run.id,
+                    proposal.type,
+                    proposal.arguments,
+                    title=proposal.title,
+                    decision_id=decision_id,
+                    meta={"requires_v1": required} if bound else None,
+                )
             )
-            for proposal in proposals
-        ]
+        return steps
+
+
+@dataclass(frozen=True)
+class CheckEvaluation:
+    """One view for finish, reporting and recovery. Raw results remain in the journal."""
+
+    claim: VerificationClaim
+    evidence: VerificationEvidence
+    last: StepRecord | None
+    consecutive: int
+    count: int
+
+    def summary(self) -> str:
+        if self.last is None or self.evidence.status == "unverified":
+            return f"finish check unverified ({self.evidence.reason})"
+        result = (
+            "passed" if self.evidence.status == "passed" else f"failed ({self.evidence.reason})"
+        )
+        return f"finish check `{self.last.meta['command']}` {result}, last of {self.count} runs"
+
+    def to_json(self) -> dict[str, Any]:
+        return {"claim": self.claim.to_json(), "evidence": self.evidence.to_json()}
 
 
 class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
@@ -257,6 +300,10 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         workspace: Workspace,
         check: Sequence[str] | None = None,
         check_seconds: int = DEFAULT_WALL_SECONDS,
+        objective: str = "",
+        check_revision: str | None = None,
+        check_inputs: Mapping[str, str] | None = None,
+        runner_ref: str | None = None,
         guidance: GuidanceInbox | None = None,
         usage: UsageMeter | None = None,
         decision_budget_limit: Callable[[], tuple[str, str] | None] | None = None,
@@ -269,6 +316,10 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         self._workspace = workspace
         self._check = tuple(check) if check else None
         self._check_seconds = check_seconds
+        self._objective = objective or mandate.brief_digest
+        self._inputs = tuple((check_inputs or {}).items())
+        self._checker_id = json.dumps([self._check, runner_ref, check_revision])
+        self._checks: dict[str, list[StepRecord]] = {}
         self._guidance = guidance or GuidanceInbox()
         self._meter = usage
         self.decision_budget_limit = decision_budget_limit
@@ -359,68 +410,130 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         as a new attempt."""
         return self._store.set_step_state(step.id, "pending")
 
+    def prerequisite_version(self, run: RunRecord, producer: StepRecord, /) -> str | None:
+        """Only certify an input whose current bytes match the completed operation."""
+        if producer.type not in ("write_file", "read_file"):
+            return None
+        refs = producer.output_refs or {}
+        path = producer.arguments.get("path")
+        size = refs.get("bytes")
+        if not isinstance(path, str) or type(size) is not int or size < 0:
+            return None
+        expected = refs.get("sha256")
+        if producer.type == "read_file" and (
+            not expected or refs.get("coverage", "complete") != "complete"
+        ):
+            return None
+        try:
+            data, actual = self._workspace.read(path, size)
+        except (WorkspaceError, OSError):
+            return None
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        if producer.type == "write_file":
+            expected = (
+                "sha256:" + hashlib.sha256(producer.arguments["content"].encode()).hexdigest()
+            )
+        return digest if actual == size and digest == expected else None
+
+    def claim(self, subject: str | None = None) -> VerificationClaim:
+        return VerificationClaim(
+            "objective",
+            "finish",
+            self._objective,
+            self._mandate.brief_digest,
+            self._checker_id,
+            subject or workspace_digest(self._workspace),
+            self._inputs,
+        )
+
+    def _check_rows(self, run: RunRecord) -> list[StepRecord]:
+        # The reference store updates rows in place. Rebuild once after opening a
+        # journal, then track the checks we queue without rescanning all actions.
+        if run.id not in self._checks:
+            self._checks[run.id] = [
+                step
+                for step in self._store.get_steps(run.id)
+                if step.origin == ORIGIN_CHECK and step.type == FINISH_CHECK
+            ]
+        return self._checks[run.id]
+
+    def progress(self, run: RunRecord, view: WorkspaceView | None) -> tuple[VerificationFact, ...]:
+        if not self._check_rows(run):
+            return ()
+        result = self.evaluation(run, view.fingerprint if view else "unknown")
+        refs = (result.last.output_refs or {}) if result.last else {}
+        return (VerificationFact(result.claim, result.evidence, refs.get(OBSERVATION_REF)),)
+
+    def evaluation(self, run: RunRecord, subject: str | None = None) -> CheckEvaluation:
+        claim = self.claim(subject)
+        current = claim.digest
+        last: StepRecord | None = None
+        completed = 0
+        consecutive = 0
+        for step in self._check_rows(run):
+            if step.status not in _SETTLED:
+                continue
+            if (
+                step.meta.get("claim_digest") != current
+                or step.meta.get("claim") != claim.to_json()
+                or step.meta.get("command") != check_line(self._check or ())
+            ):
+                consecutive = 0
+                continue
+            last = step
+            if step.status == "completed":
+                completed += 1
+                consecutive += 1
+        raw = None
+        if last is not None and last.status == "completed":
+            code = (last.output_refs or {}).get("exit_code")
+            if type(code) is int:
+                raw = VerificationEvidence(
+                    current, "passed" if code == 0 else "failed", last.id, f"exit code {code}"
+                )
+        return CheckEvaluation(claim, evaluate(claim, raw), last, consecutive, completed)
+
     def verify_finish(self, run: RunRecord, decision: Decision[StepRecord], /) -> FinishVerdict:
         self.summary = decision.reason
+        self.verified = False
         if self._check is None:
-            self.verified = False
             return FinishVerdict(True, "accepted without a check: no finish check is configured")
-        digest = workspace_digest(self._workspace)
-        checks = [
-            step
-            for step in self._store.get_steps(run.id)
-            if step.origin == ORIGIN_CHECK and step.status in _SETTLED
-        ]
-        last = checks[-1] if checks else None
-        if (
-            last is not None
-            and last.status != "completed"
-            and last.decision_id == decision.decision_id
-            and last.meta.get("workspace") == digest
-        ):
-            # Settle this finish without re-queuing the same refusal forever. It supplies no
-            # executed check result for a later finish and spends none of the execution cap.
+        result = self.evaluation(run)
+        last = result.last
+        if result.evidence.status == "passed":
+            self.verified = True
+            return FinishVerdict(True, f"the finish check passed: {check_line(self._check)}")
+        own = last is not None and last.decision_id == decision.decision_id
+        if last is not None and own and result.evidence.status == "unverified":
             return FinishVerdict(
                 False,
                 f"the finish check did not return a result ({last.status}); resolve the refusal before finishing",
             )
-        checks = [step for step in checks if step.status == "completed"]
-        last = checks[-1] if checks else None
-        exit_code = (last.output_refs or {}).get("exit_code") if last is not None else None
-        on_this_content = last is not None and last.meta.get("workspace") == digest
-        passed = on_this_content and last is not None and last.status == "completed"
-        passed = passed and exit_code == 0
-        # A check that passed on the content as it is verifies any later finish. A check that
-        # did not pass is the verdict only for the finish it was queued for: a later finish
-        # runs it again, since what it checks may lie outside the workspace, but at most
-        # ``MAX_CHECK_RUNS`` times in a row on the same content (the unbounded digest); after
-        # that a finish on that content is rejected on the last result without running it, so a
-        # finish that alternates with other actions cannot re-run a failing check without end.
-        own = on_this_content and last is not None and last.decision_id == decision.decision_id
-        in_a_row = 0
-        for step in reversed(checks):
-            if step.meta.get("workspace") != digest:
-                break
-            in_a_row += 1
-        spent = in_a_row >= MAX_CHECK_RUNS
-        if not (passed or own or spent):
-            self._store.add_step(
+        # A refusal does not consume an invocation. Retry a failed check on a new finish
+        # only within the existing per-content allowance.
+        spent = result.consecutive >= MAX_CHECK_RUNS
+        if not own and not spent:
+            queued = self._store.add_step(
                 run.id,
                 FINISH_CHECK,
                 {},
                 title="Finish check",
                 origin=ORIGIN_CHECK,
                 decision_id=decision.decision_id,
-                meta={"workspace": digest},
+                meta={
+                    "workspace": result.claim.subject_id,
+                    "command": check_line(self._check),
+                    "claim_digest": result.claim.digest,
+                    "claim": result.claim.to_json(),
+                },
             )
+            self._check_rows(run).append(queued)
             return FinishVerdict(
                 False, "verification queued: the finish check runs first", deferred=True
             )
-        if passed:
-            self.verified = True
-            return FinishVerdict(True, f"the finish check passed: {check_line(self._check)}")
         assert last is not None
         again = (
-            f"; it has failed {in_a_row} times in a row on this content and runs again only "
+            f"; it has failed {result.consecutive} times in a row on this content and runs again only "
             "after the workspace changes"
             if spent and not own
             else ""
@@ -428,5 +541,5 @@ class ReferenceHost(BaseObjectiveHost[RunRecord, StepRecord]):
         return FinishVerdict(
             False,
             f"the finish check failed on this workspace ({check_line(self._check)}: "
-            f"{last.status}, exit code {exit_code}){again}; fix it before finishing",
+            f"{last.status}, {result.evidence.reason}){again}; fix it before finishing",
         )

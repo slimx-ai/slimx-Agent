@@ -18,7 +18,7 @@ import json
 import os
 import shlex
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -39,13 +39,14 @@ from slimx_agent.native.ports import CheckpointStore, ObservationReader
 from slimx_agent.native.render import arguments_text
 from slimx_agent.objective import PAUSE_INTERRUPTED, LeaseLost
 from slimx_agent.reference.host import (
-    FINISH_CHECK,
+    CheckEvaluation,
     ReferenceHost,
     StoreSink,
     finish_check_pack,
     workspace_fingerprint,
     workspace_view,
 )
+from slimx_agent.reference.reservations import StrictBudget
 from slimx_agent.reference.state import (
     DEFAULT_CALL_SECONDS,
     DeadlineModel,
@@ -129,6 +130,7 @@ class RunOutcome:
     # What happened, rendered from the run's records (not from the model's summary).
     evidence: tuple[str, ...] = ()
     state_dir: str | None = None
+    verification: CheckEvaluation | None = None
 
     @property
     def resumable(self) -> bool:
@@ -143,6 +145,7 @@ class RunOutcome:
             "detail": self.detail,
             "summary": self.summary,
             "verified": self.verified,
+            "verification": self.verification.to_json() if self.verification else None,
             "resumable": self.resumable,
             "asked": [vars(item) for item in self.asked],
             "actions": self.actions,
@@ -301,12 +304,15 @@ def run_objective(
     mandate: Mandate | None = None,
     runner: command_pack.CommandRunner | None = None,
     check: Sequence[str] | str | None = None,
+    check_revision: str | None = None,
+    check_inputs: Mapping[str, str] | None = None,
     state_dir: str | os.PathLike[str] | None = None,
     resume: bool = False,
     settings: StrategySettings | None = None,
     record_prompts: bool = False,
     guidance: GuidanceInbox | None = None,
     max_model_calls: int | None = None,
+    strict_budget: StrictBudget | None = None,
     started_by: str = "run_objective",
     announce: Callable[[str], None] | None = None,
     call_seconds: float = DEFAULT_CALL_SECONDS,
@@ -334,6 +340,10 @@ def run_objective(
     recorded as ``agent.mandate.revised``. ``started_by`` names who resumed the run, on
     ``agent.run.resumed``.
 
+    Supply the same ``strict_budget`` at creation and resume to enforce a shared
+    pre-send cap in addition to the mandate. Legacy token and cost checks alone
+    are advisory and may be exceeded by the final call.
+
     ``mandate``: what the run may do (default :func:`reference_mandate`; on resume, the stored
     one, and a given mandate replaces it as a member's revision). ``runner`` enables
     ``run_command``; ``check`` (one command, run through the runner) verifies a finish.
@@ -344,6 +354,8 @@ def run_objective(
     if not objective:
         raise ValueError("an objective is required")
     root = Workspace(workspace)
+    if strict_budget is not None and _within(strict_budget.path, root.root):
+        raise ValueError("the strict budget ledger must be outside the workspace")
     state = _open_state(state_dir, root.root)
     try:
         return _run(
@@ -354,11 +366,14 @@ def run_objective(
             mandate=mandate,
             runner=runner,
             check=check,
+            check_revision=check_revision,
+            check_inputs=check_inputs,
             resume=resume,
             settings=settings,
             record_prompts=record_prompts,
             guidance=guidance,
             max_model_calls=max_model_calls,
+            strict_budget=strict_budget,
             started_by=started_by,
             announce=announce,
             call_seconds=call_seconds,
@@ -377,11 +392,14 @@ def _run(
     mandate: Mandate | None,
     runner: command_pack.CommandRunner | None,
     check: Sequence[str] | str | None,
+    check_revision: str | None,
+    check_inputs: Mapping[str, str] | None,
     resume: bool,
     settings: StrategySettings | None,
     record_prompts: bool,
     guidance: GuidanceInbox | None,
     max_model_calls: int | None,
+    strict_budget: StrictBudget | None,
     started_by: str,
     announce: Callable[[str], None] | None,
     call_seconds: float,
@@ -402,15 +420,28 @@ def _run(
         stored, notice = settle_config(state.directory, state.store, existing[0].id)
         if notice:
             notices.append(notice)
+        if stored.get("strict_budget_id") != (strict_budget.id if strict_budget else None):
+            raise ValueError("resume requires the original strict budget")
         if stored.get("objective") != objective:
             raise ValueError("the objective differs from the run being resumed")
         if check is None and stored.get("check"):
             check = list(stored["check"])
+        if (
+            stored.get("check_inputs")
+            and check_inputs is None
+            or stored.get("check_revision")
+            and check_revision is None
+        ):
+            raise ValueError("supply the current checker revision and external inputs on resume")
     elif existing:
         raise ValueError(
             f"a run already exists in {state.directory} (status {existing[0].status}); "
             "resume it or use another state directory"
         )
+    if check_revision is not None and (
+        not isinstance(check_revision, str) or not check_revision.strip()
+    ):
+        raise ValueError("expected a nonempty check revision")
     check_argv = _check_argv(check)
     if check_argv is not None and runner is None:
         raise ValueError("the finish check runs as a command: it needs a command runner")
@@ -466,6 +497,12 @@ def _run(
         "runner": reference,
         "runner_isolated": isolated,
     }
+    if strict_budget is not None:
+        config["strict_budget_id"] = strict_budget.id
+    if check_inputs is not None:
+        config["check_inputs"] = dict(check_inputs)
+    if check_revision is not None:
+        config["check_revision"] = check_revision
     # The journal alone explains the run, and is its record: who created or resumed it, under
     # which mandate and runner (with what the runner attests now), what a member changed (a
     # raised budget included), and the whole stored configuration with its digest. A change is
@@ -530,6 +567,7 @@ def _run(
                     runner,
                     check_argv,
                     state.observations,
+                    claim_for=lambda: host.claim(),
                     remaining=remaining,
                     repeats=repeats,
                     mandate_for=mandate_for,
@@ -562,9 +600,14 @@ def _run(
         max_tokens=mandate.budgets.max_tokens,
         max_cost=mandate.budgets.max_cost,
         max_calls=max_model_calls,
+        strict_budget=strict_budget,
+        owner=run.id,
         usage_lost=(
             f"the usage record is missing but the journal shows {decided} decisions already made"
-            if usage_path is not None and decided and not usage_path.exists()
+            if strict_budget is None
+            and usage_path is not None
+            and decided
+            and not usage_path.exists()
             else ""
         ),
     )
@@ -578,6 +621,7 @@ def _run(
         settings=settings,
         check=check_argv,
         workspace=lambda: workspace_view(root),
+        verification=lambda run, view: host.progress(run, view) if check_argv else (),
     )
     host = ReferenceHost(
         state.store,
@@ -585,11 +629,20 @@ def _run(
         state.observations,
         workspace=root,
         check=check_argv,
+        objective=objective,
+        runner_ref=reference,
+        check_revision=check_revision,
+        check_inputs=check_inputs,
         guidance=guidance or state.guidance,
         usage=meter,
         decision_budget_limit=port.budget_limit,
         interrupted=lambda: bool(getattr(runner, "interrupted", False)),
     )
+    advisory = ""
+    if strict_budget is None and (
+        mandate.budgets.max_tokens is not None or mandate.budgets.max_cost is not None
+    ):
+        advisory = "Token and cost limits are advisory. A final call may cross a limit."
     if announce is not None:
         withheld = host.available_actions(run)
         announce(
@@ -597,9 +650,12 @@ def _run(
                 mandate_for(run),
                 [d for d in catalog.descriptors if not withheld.get(d.name)],
                 run_grants=policies.granted_tools(run),
-                # The meter stops a run whose model does not report what a usage budget
-                # needs, so both usage budgets hold here.
                 enforced_budgets=("tokens", "cost"),
+            )
+            + (
+                "\n" + strict_budget.summary()
+                if strict_budget
+                else ("\n" + advisory if advisory else "")
             )
         )
     try:
@@ -611,7 +667,17 @@ def _run(
             _record_interrupt(state.store, run.id)
         raise
     outcome = _outcome(state, final, host)
-    evidence = (*notices, *_evidence(state, final, root, meter, check_argv))
+    proof = host.evaluation(final) if check_argv is not None else None
+    outcome = replace(
+        outcome,
+        verification=proof,
+        verified=outcome.verified and proof is not None and proof.evidence.status == "passed",
+    )
+    evidence = (*notices, *_evidence(state, final, root, meter, proof))
+    if strict_budget is not None:
+        evidence += (strict_budget.summary(),)
+    elif advisory:
+        evidence += (advisory,)
     if outcome.resumable:
         evidence += (_budget_left(outcome, mandate.budgets, meter, max_model_calls),)
     return replace(outcome, evidence=evidence)
@@ -636,6 +702,7 @@ def _budget_left(
         f"{of(outcome.decisions, budgets.max_decisions)}, model calls "
         f"{of(meter.calls, max_calls)}{abandoned}, tokens "
         f"{of(meter.tokens if meter.tokens is not None else ('unknown' if meter.calls else 0), budgets.max_tokens)}; "
+        f"cost {of(meter.cost if meter.cost is not None else ('unknown' if meter.calls else 0), budgets.max_cost)}; "
         f"wall time is {budgets.max_wall_seconds} s per execution"
     )
 
@@ -645,7 +712,7 @@ def _evidence(
     run: RunRecord,
     root: Workspace,
     meter: UsageMeter,
-    check: Sequence[str] | None,
+    proof: CheckEvaluation | None,
 ) -> tuple[str, ...]:
     """What the run did, from its own records: files changed with their sizes now, the finish
     check and its result, actions refused or waiting, and the budget used."""
@@ -669,11 +736,8 @@ def _evidence(
         lines.append(f"{path}: {how}" + (f" ({size} bytes now)" if size is not None else ""))
     if not changed:
         lines.append("no file was changed")
-    checks = [step for step in steps if step.type == FINISH_CHECK and step.status == "completed"]
-    if check is not None and checks:
-        exit_code = (checks[-1].output_refs or {}).get("exit_code")
-        result = "passed" if exit_code == 0 else f"failed (exit code {exit_code})"
-        lines.append(f"finish check `{shlex.join(check)}` {result}, last of {len(checks)} runs")
+    if proof is not None:
+        lines.append(proof.summary())
     refused = [step for step in steps if step.status == "skipped"]
     if refused:
         lines.append(f"{len(refused)} action(s) refused or superseded")

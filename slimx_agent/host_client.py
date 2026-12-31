@@ -259,6 +259,8 @@ class HostClient:
         # A fresh mapping each time, so neither httpx nor an injected test/client adapter can
         # mutate the wrapper's immutable-by-convention request context.
         kwargs["headers"] = {**self._request_headers, PROTOCOL_HEADER: str(PROTOCOL_VERSION)}
+        if path.endswith("/decide"):
+            kwargs["headers"]["X-SlimX-Agent-Dependencies"] = "1"
         try:
             response = self._client.request(method, f"{_BASE_PATH}{path}", **kwargs)
         except Exception as exc:
@@ -290,6 +292,22 @@ class HostClient:
     def get_steps(self, run_id: HostId) -> list[dict[str, Any]]:
         data = self._request("GET", f"/runs/{_segment(run_id)}/steps")
         return _expect_object_list(data, "step list")
+
+    def read_plan(self, run_id: HostId) -> dict[str, Any]:
+        return _expect_object(
+            self._request("GET", f"/runs/{_segment(run_id)}/plan-window"), "plan window"
+        )
+
+    def complete_plan(self, run_id: HostId, revision: str) -> bool:
+        data = _expect_object(
+            self._request(
+                "POST", f"/runs/{_segment(run_id)}/plan-completion", json={"revision": revision}
+            ),
+            "plan completion",
+        )
+        if set(data) != {"completed"} or type(data["completed"]) is not bool:
+            raise HostProtocolError("invalid plan completion acknowledgement")
+        return bool(data["completed"])
 
     def get_step(self, step_id: HostId) -> dict[str, Any] | None:
         data = self._request("GET", f"/steps/{_segment(step_id)}", allow_404=True)

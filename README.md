@@ -66,8 +66,59 @@ is about and whether the change is clear (`resolve`), and which sources fit one 
 substitutes another version. The host lists the sources a member may use and counts the real
 request (`fits`). Every `assemble` asks the host again, so a revoked source, and anything
 remembered from it, stays out of the next call. Resolving grants nothing: writes, spending and
-dispatch stay with the host and its mandate. Requests are read in English only; a host that knows
-the operation passes it.
+dispatch stay with the host and its mandate. The reader recognizes a limited set of explicit
+English, Arabic and German forms. A caller that knows the operation can supply it. An answer-only
+caller stays read-only. A reply is bound to the exact question, request and selected versions.
+
+For a selected page and “Make it bigger.” the change question has these outcomes.
+
+| Reply | Decision | Version use |
+| --- | --- | --- |
+| Answer option, “No, only explain it.” or “لا تعدّل، فقط اشرح” | Answer | Evidence |
+| “Enlarge the title font.” | Edit | Working copy |
+| A change option with “No, only explain it.” or an unclear reply | Ask again | Evidence |
+
+The original words stay in the request. Quoted examples confer no permission. A prohibition on
+the change takes precedence, while a separate restriction such as leaving the footer alone stays
+with an affirmative title change. For example, with Snake selected, adding "Do not edit Snake"
+or "No changes allowed" keeps the version read-only. Excluding a different version never selects
+it for editing. The reader checks each named version in an exclusion such as “Do not edit
+Pong or Snake.” A selected or displayed version cannot override a correction to a target
+answer. A pending correction in memory can only prompt a fresh choice on the same request,
+including after a reload or version change. The host still checks access at use.
+
+## Follow one report from proposal to verification
+
+Run `python -m examples.evidence_report` from a checkout. The
+[offline example](examples/evidence_report.py) uses a scripted model, a temporary
+workspace and a host-owned check. It makes no provider or network calls.
+
+1. Review the proposed total. When repair removes its only source, the host withholds approval.
+2. Run the corrected proposal. A failed read blocks its dependent report. Independent notes
+   still succeed. The host rejects a finish with an unresolved condition.
+3. Restore the input and resume the same journal. The report now passes the current check
+   and the example prints `Verified report 43`. A saved file alone would not meet this test.
+
+Use [proposal review](docs/planner.md#reviewing-repairs-before-approval) before approving
+a plan. Keep the accepted condition, source versions, checker identity and current bytes
+together. A model acknowledgement can remove a repeated observation from the next prompt.
+It cannot erase a failed host check. Reuse a verdict only for the same claim and inputs.
+See the [dependency and recovery contract](docs/service-contract.md#objective-mode-protocol-2).
+
+### Size, scope and spending
+
+| Boundary | What the host can rely on |
+| --- | --- |
+| Reply space | `minimum_reply_tokens(mode)` can measure a complete minimal reply. `request_fits` checks the assembled request and its output reservation. The engine can shrink a preferred allowance within the model ceiling. An impossible request stops before a send. |
+| Action batches | Preserve the complete ordered membership and dependency edges. Reject malformed or incomplete records. Independent rows may run when a prerequisite fails elsewhere. |
+| Reads and searches | Use `start_line` or the returned `continuation` to read more, even inside a line. Each request reopens and checks the file. A stale continuation fails. A partial page has no whole-file digest. A search can skip an oversized or inaccessible file or omit hits. Treat partial zero matches as inconclusive. |
+| Ordinary reference run | Actions, calls, decisions and reported usage accumulate across resumes. The wall clock restarts with each execution. Ordinary token and cost thresholds can be crossed by the last call. |
+| Strict programmatic run | Pass the same `StrictBudget` to `run_objective` on creation and resume. Use a private POSIX ledger outside the workspace. Its `reserve_for(request)` must bound the entire chargeable attempt and each attempt must pass through the port. Share that ledger across related runs. Unknown charges stay reserved until the host reconciles them using the durable attempt ID. |
+
+The [reference ledger](slimx_agent/reference/reservations.py) exposes `snapshot()` and
+`reconcile(attempt_id, usage)`. An estimate that can understate actual usage or an adapter
+that retries privately cannot enforce a strict ceiling. The [tests](tests/test_strict_budget.py)
+cover interrupted calls and repeated reconciliation.
 
 ## One engine, two placements
 
@@ -153,8 +204,12 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
   that invocation (nothing appended, no added environment, from the workspace root). The check
   executes the workspace's tests, which the agent may have written: protect them when that
   matters. Without `--check` a finish is accepted on the model's word, and the outcome says so;
-  the model's own summary is always labelled as its claim, apart from what the run's records
-  show.
+  `verified` is false and `verification` is null. For example, a saved report can have a failed
+  total check. Its bytes remain available, the host defers completion and the JSON
+  `verification.evidence` names the failed check step. A passing check covers only its
+  accepted condition. Hosts with several conditions should evaluate each separately using
+  [VerificationClaim and evaluate](slimx_agent/verification.py). A prior journal without a
+  claim identity remains readable but cannot supply verification credit.
 - **Stops are resumable.** The run is kept in a state directory (default under
   `$XDG_STATE_HOME/slimx-agent/`). It exits 0 when completed, 3 when paused or waiting for a
   member, 2 for a usage or setup error. `slimx-agent run --workspace ./demo --resume` (with the
@@ -405,9 +460,10 @@ slimx-agent run --workspace ./demo --provider openai --model <model> \
     more than 60 results at one stop) are dropped and only counted.
   - A command that changes the workspace with an identical report and output on every run
     counts as no progress on its repeats.
-  - A finish check that passed is not run again when only something outside the workspace
-    changed; one that failed runs at most three times in a row on the same content, so a fix
-    outside the workspace after that is seen only once the workspace changes.
+  - The host cannot detect undeclared external changes. For programmatic runs supply
+    `check_revision` and `check_inputs={"fixture": digest}` with current identities on every
+    invocation. Changing either invalidates prior credit, even when the command and workspace
+    bytes stay identical. An interrupted, uncertain command still needs reconciliation.
   - `identical` and `different` speak for the output as captured; when only part of either
     output was captured (a runner's or the package's cap), the comparison says it was not
     compared in full (`unknown`).

@@ -2236,7 +2236,8 @@ def test_partial_or_mismatched_batch_is_never_published():
     assert decider.contexts[-1].iteration == 2
 
 
-def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held():
+@pytest.mark.parametrize("signature", [{"signature": "same"}, {}])
+def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held(signature):
     store, host, decider = _setup([("finish",)])
     store.steps.extend(
         [Step("legacy", "model_call"), Step("repeat", "model_call"), Step("orphan", "model_call")]
@@ -2252,7 +2253,7 @@ def test_legacy_repeat_reconciles_but_an_unattributed_proposal_stays_held():
             "kind": ACT,
             "action_ids": ["repeat"],
             "repeated": True,
-            "signature": "same",
+            **signature,
             "action_digests": [action_digest("model_call", {})],
         },
     )
@@ -2302,3 +2303,531 @@ def test_unpublished_actions_never_swallow_host_checks_or_create_false_refusals(
     assert [s.status for s in store.steps] == ["skipped", "completed"]
     assert store.types().count(contracts.STEP_SKIPPED) == 1
     assert contracts.MANDATE_REFUSED not in store.types()
+
+
+@pytest.mark.parametrize("count", [64, 65])
+def test_complete_batch_membership_is_independent_of_guidance_page_size(count):
+    actions = [("model_call", {"n": i}) for i in range(count)]
+    store, host, decider = _setup([("act", actions), ("finish",)])
+    host.mandate_value = _mandate(budgets=Budgets(max_actions=count + 1))
+    _drive(store, host, decider)
+    assert store.run.status == "completed"
+    assert len(host.admitted) == count
+    published = store.payloads(contracts.DECISION_MADE)[0]
+    assert published["action_ids"] == [str(s.id) for s in store.steps]
+    assert len(published["action_digests"]) == count
+
+
+@pytest.mark.parametrize("order", [(1, 0), (0, 0), (0,)])
+def test_incomplete_or_reordered_batch_has_no_effects(order):
+    store, host, decider = _setup([])
+
+    def wrong(context):
+        store.steps.extend([Step("a", "model_call"), Step("b", "model_call")])
+        return Decision(ACT, "d1", tuple(store.steps[i] for i in order))
+
+    decider.script = [wrong]
+    _drive(store, host, decider)
+    assert _paused_on(store)["reason_code"] == "unpersisted_actions"
+    assert not host.admitted and not store.payloads(contracts.DECISION_MADE)
+
+
+def _with_prerequisite(store, *, strip=False, gated=False):
+    def propose(context):
+        rows = [
+            Step(key, "write_file", arguments={"path": f"src/{key}", "content": key})
+            for key in ["evidence", "report", "other"]
+        ]
+        if gated:
+            rows[0] = Step("evidence", "run_command", arguments={"argv": ["pytest"]})
+        for row, required in zip(rows, [[], ["evidence"], []], strict=True):
+            row.requires_v1 = required if not strip else []
+        store.steps.extend(rows)
+        return Decision(ACT, "d1", tuple(rows), dependencies_v1=((), ("evidence",), ()))
+
+    return propose
+
+
+@pytest.mark.parametrize(
+    "outcome", ["failed", "success", "changed", "unknown", "stripped", "crash"]
+)
+def test_requirement_survives_failure_replay_and_prior_approval(outcome):
+    store, host, decider = _setup([])
+    host.prerequisite_version = lambda run, producer: None if outcome == "changed" else "v1"
+    decider.script = [_with_prerequisite(store, strip=outcome == "stripped"), ("finish",)]
+    calls = []
+
+    def write(ctx, run, step, profile):
+        calls.append(step.id)
+        if step.id == "evidence":
+            if outcome in ("failed", "crash"):
+                raise StepExecutionError("could not write")
+            if outcome == "unknown":
+                raise StepOutcomeUnknown("lost receipt")
+        return {"version": "v1"}
+
+    registry = _registry(write_file=write)
+    if outcome == "crash":
+        settle = store.set_step_state
+
+        def lose_after_skip(key, status, **kwargs):
+            if key == "report" and status == "skipped":
+                raise LeaseLost()
+            return settle(key, status, **kwargs)
+
+        store.set_step_state = lose_after_skip
+        with pytest.raises(LeaseLost):
+            _drive(store, host, decider, registry)
+        store.set_step_state = settle
+        store.get_step("report").status = "approved"
+    _drive(store, host, decider, registry)
+    if outcome == "stripped":
+        assert not calls and store.run.status == "paused"
+    elif outcome == "unknown":
+        assert calls == ["evidence"] and store.run.status == "paused"
+    elif outcome == "success":
+        assert calls == ["evidence", "report", "other"]
+    else:
+        assert calls == ["evidence", "other"]
+        assert store.get_step("report").status == "skipped"
+        assert store.types().count(contracts.STEP_SKIPPED) == 1
+        assert contracts.MANDATE_REFUSED not in store.types()
+        assert store.payloads(contracts.STEP_SKIPPED)[0]["reason_code"] == "prerequisite_unmet"
+        assert decider.contexts[-1].observations[1].reason_code == "prerequisite_unmet"
+
+
+@pytest.mark.parametrize(
+    "cut", ["strip_row", "strip_event", "revoke", "change_at_admit", "refused"]
+)
+def test_changed_proof_never_authorizes_a_consumer(cut):
+    store, host, decider = _setup([])
+    host.prerequisite_version = lambda run, producer: "v1"
+    decider.script = [_with_prerequisite(store, gated=True), ("finish",)]
+    calls = []
+
+    def write(ctx, run, step, profile):
+        calls.append(step.id)
+        return {"version": "v1"}
+
+    registry = _registry(write_file=write, run_command=write)
+    if cut == "refused":
+        store.run.allowed_tools_json = []
+    if cut == "change_at_admit":
+        versions = iter(["v1", "v2"])
+        host.prerequisite_version = lambda run, producer: next(versions)
+    else:
+        original = store.append_event
+
+        def cut_after_publish(run_id, kind, **kw):
+            event = original(run_id, kind, **kw)
+            if kind == contracts.DECISION_MADE:
+                raise LeaseLost()
+            return event
+
+        store.append_event = cut_after_publish
+        with pytest.raises(LeaseLost):
+            _drive(store, host, decider, registry)
+        store.append_event = original
+        if cut == "strip_row":
+            store.steps[1].requires_v1 = []
+        if cut == "strip_event":
+            store.payloads(contracts.DECISION_MADE)[0]["dependencies_v1"] = [[], [], []]
+        if cut == "revoke":
+            store.run.allowed_tools_json = []
+    _drive(store, host, decider, registry)
+    if cut == "change_at_admit":
+        assert calls == ["evidence", "other"]
+    elif cut.startswith("strip"):
+        assert not calls and store.run.status == "paused"
+    else:
+        assert calls == ["other"]
+        assert store.steps[0].status == store.steps[1].status == "skipped"
+        assert store.payloads(contracts.STEP_SKIPPED)[-1]["reason_code"] == "prerequisite_unmet"
+
+
+@pytest.mark.parametrize("change", ["grant", "requires"])
+def test_a_dependency_is_rechecked_after_the_producer_settles(change):
+    store, host, decider = _setup([])
+    host.prerequisite_version = lambda run, producer: "v1"
+    decider.script = [_with_prerequisite(store, gated=True), ("finish",)]
+    calls = []
+
+    def produce(ctx, run, step, profile):
+        if change == "grant":
+            run.allowed_tools_json = []
+        else:
+            store.steps[1].requires_v1 = []
+        calls.append(step.id)
+        return {"version": "v1"}
+
+    def consume(ctx, run, step, profile):
+        calls.append(step.id)
+
+    _drive(store, host, decider, _registry(run_command=produce, write_file=consume))
+    if change == "grant":
+        assert calls == ["evidence", "other"] and store.steps[1].status == "skipped"
+    else:
+        assert calls == ["evidence"] and store.run.status == "paused"
+
+
+def _cut_after_publication(store, host, decider):
+    append = store.append_event
+
+    def cut(run_id, kind, **kwargs):
+        event = append(run_id, kind, **kwargs)
+        if kind == contracts.DECISION_MADE:
+            raise LeaseLost()
+        return event
+
+    store.append_event = cut
+    with pytest.raises(LeaseLost):
+        _drive(store, host, decider)
+    store.append_event = append
+    assert not host.admitted
+    return store.payloads(contracts.DECISION_MADE)[0]
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "none",
+        "missing_middle",
+        "missing_all",
+        "swapped",
+        "duplicate_row",
+        "extra_row",
+        "short_digests",
+        "long_digests",
+        "wrong_digest",
+        "non_string_digest",
+        "duplicate_id",
+        "unhashable_id",
+        "short_types",
+        "wrong_type",
+        "lost_signature",
+        "wrong_edge",
+        "lost_edge",
+        "changed_last",
+        "short_ids",
+    ],
+)
+def test_interrupted_publication_must_match_the_whole_persisted_batch(cut):
+    store, host, decider = _setup([])
+    host.prerequisite_version = lambda run, producer: "v1"
+    decider.script = [_with_prerequisite(store), ("finish",)]
+    payload = _cut_after_publication(store, host, decider)
+    if cut == "missing_middle":
+        store.steps.pop(1)
+    if cut == "missing_all":
+        store.steps.clear()
+    if cut == "swapped":
+        store.steps[:2] = reversed(store.steps[:2])
+    if cut == "duplicate_row":
+        store.steps.insert(1, store.steps[0])
+    if cut == "extra_row":
+        store.steps.append(Step("extra", "model_call"))
+    if cut == "short_digests":
+        payload["action_digests"].pop()
+    if cut == "long_digests":
+        payload["action_digests"].append("extra")
+    if cut == "wrong_digest":
+        payload["action_digests"][2] = "changed"
+    if cut == "non_string_digest":
+        payload["action_digests"][2] = None
+    if cut == "duplicate_id":
+        payload["action_ids"][2] = "report"
+    if cut == "unhashable_id":
+        payload["action_ids"][2] = []
+    if cut == "short_types":
+        payload["action_types"].pop()
+    if cut == "wrong_type":
+        payload["action_types"][2] = "read_file"
+    if cut == "lost_signature":
+        del payload["signature"]
+    if cut == "wrong_edge":
+        payload["dependencies_v1"][2] = ["evidence"]
+    if cut == "lost_edge":
+        store.steps[1].requires_v1 = []
+    if cut == "changed_last":
+        store.steps[2].arguments["content"] = "wrong bytes"
+    if cut == "short_ids":
+        payload["action_ids"].pop()
+    _drive(store, host, decider)
+    if cut == "none":
+        assert [step for step, _ in host.admitted] == ["evidence", "report", "other"]
+        assert store.run.status == "completed" and host.finish_calls == 1
+    else:
+        assert not host.admitted and not host.finish_calls and len(decider.contexts) == 1
+        assert contracts.STEP_STARTED not in store.types()
+        assert _paused_on(store)["reason_code"] == "decider_failed"
+        assert store.run.status == "paused"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy",
+        "superseded",
+        "completed",
+        "reopened",
+        "drift",
+        "swap",
+        "missing",
+        "duplicate_journal",
+        "missing_signature",
+    ],
+)
+def test_plain_batches_recover_without_replaying_settled_or_superseded_work(case):
+    store, host, decider = _setup(
+        [("act", [("model_call", {"n": i}) for i in range(3)]), ("finish",)]
+    )
+    payload = _cut_after_publication(store, host, decider)
+    assert "dependencies_v1" not in payload
+    if case == "legacy":
+        store.events.pop(0)
+        del payload["attempt_id"], payload["action_types"]
+    if case == "superseded":
+        store.append_event(
+            "r",
+            contracts.STEP_SKIPPED,
+            step_id="a1",
+            payload={"reason_code": "superseded_by_guidance"},
+        )
+        store.steps.pop(0)
+    if case in ("completed", "reopened"):
+        store.append_event(
+            "r", contracts.STEP_COMPLETED, step_id="a1", payload={"type": "model_call"}
+        )
+        if case == "completed":
+            store.steps[0].status = "completed"
+    if case == "drift":
+        store.steps[2].arguments = {"n": 7}
+    if case == "swap":
+        store.steps[:2] = reversed(store.steps[:2])
+    if case == "missing":
+        store.steps.pop()
+    if case == "missing_signature":
+        del payload["signature"]
+    if case == "duplicate_journal":
+        store.append_event("r", contracts.DECISION_MADE, payload={**payload, "attempt_id": ""})
+    _drive(store, host, decider)
+    if case in ("legacy", "superseded", "completed"):
+        expected = ["a1", "a2", "a3"] if case == "legacy" else ["a2", "a3"]
+        assert [key for key, _ in host.admitted] == expected
+        assert host.finish_calls == 1 and store.run.status == "completed"
+    else:
+        assert not host.admitted and not host.finish_calls and store.run.status == "paused"
+
+
+@pytest.mark.parametrize(
+    "cut", ["after_preflight", "reverify", "settled_drift", "archived", "repair", "finish_drift"]
+)
+def test_recovery_rechecks_a_fresh_snapshot_before_dispatch_and_completion(cut):
+    store, host, decider = _setup(
+        [("act", [("model_call", {"n": 1}), ("model_call", {"n": 2})]), ("finish",)]
+    )
+    payload = _cut_after_publication(store, host, decider)
+    if cut == "after_preflight":
+        read = store.get_steps
+
+        def lose_after_read(run_id):
+            snapshot = read(run_id)
+            store.steps.clear()
+            return snapshot
+
+        store.get_steps = lose_after_read
+    if cut == "reverify":
+        payload["reverified"] = True
+    if cut in ("settled_drift", "archived"):
+        store.append_event(
+            "r", contracts.STEP_COMPLETED, step_id="a1", payload={"type": "model_call"}
+        )
+        if cut == "archived":
+            store.steps.pop(0)
+        else:
+            store.steps[0].status = "completed"
+            store.steps[0].arguments = {"n": 9}
+    if cut == "repair":
+        missing = store.steps.pop(0)
+        _drive(store, host, decider)
+        assert not host.admitted and store.run.status == "paused"
+        store.steps.insert(0, missing)
+        store.run.status = "planned"
+    if cut == "finish_drift":
+
+        def verify(run, decision):
+            store.steps.reverse()
+            return FinishVerdict(True)
+
+        host.verify_finish = verify
+    _drive(store, host, decider)
+    if cut in ("repair", "archived"):
+        expected = ["a1", "a2"] if cut == "repair" else ["a2"]
+        assert [key for key, _ in host.admitted] == expected
+        assert store.run.status == "completed"
+    else:
+        if cut != "finish_drift":
+            assert not host.admitted and not host.finish_calls
+        assert store.run.status == "paused" and contracts.RUN_COMPLETED not in store.types()
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "unchanged",
+        "protected_at_proposal",
+        "path",
+        "edges",
+        "detached",
+        "consumer_id",
+        "producer",
+        "grant",
+        "policy",
+        "mandate",
+        "version_callback",
+        "start_callback",
+        "late_lease",
+        "late_version",
+        "late_reference",
+        "late_approval",
+        "late_host_error",
+    ],
+)
+def test_dispatch_binds_consumer_and_producer_after_admission(cut):
+    store, host, decider = _setup([])
+    propose = _with_prerequisite(store)
+
+    def create(context):
+        decision = propose(context)
+        if cut == "grant":
+            store.steps[1].type = "run_command"
+            store.steps[1].arguments = {"argv": ["pytest"]}
+        if cut == "protected_at_proposal":
+            store.steps[1].arguments["path"] = "tests/report"
+        return decision
+
+    decider.script = [create, ("finish",)]
+    calls = []
+
+    def invoke(ctx, run, step, profile):
+        calls.append((step.id, step.arguments.get("path", "command")))
+        return {"version": "v1"}
+
+    def version(run, producer):
+        if store.steps[1].status == "running":
+            if cut == "late_version":
+                return "v2"
+            if cut == "late_host_error":
+                raise RuntimeError("no receipt")
+        if cut == "version_callback" and any(key == "report" for key, _ in host.admitted):
+            store.steps[1].arguments["path"] = "tests/report"
+        return "v1"
+
+    host.prerequisite_version = version
+    original = host.admit
+
+    def admit(run, row, verdict):
+        original(run, row, verdict)
+        if row.id != "report":
+            return
+        if cut == "path":
+            row.arguments["path"] = "tests/report"
+        if cut == "edges":
+            row.requires_v1 = []
+        if cut == "detached":
+            from copy import deepcopy
+
+            store.steps[1] = deepcopy(row)
+            store.steps[1].arguments["path"] = "tests/report"
+        if cut == "consumer_id":
+            row.id = "other"
+        if cut == "producer":
+            store.steps[0].arguments["content"] = "different"
+        if cut == "grant":
+            run.allowed_tools_json = []
+        if cut == "policy":
+            run.approval_policy = "manual"
+        if cut == "mandate":
+            host.mandate_value = _mandate(auto_level=EffectLevel.L0)
+
+    host.admit = admit
+    append = store.append_event
+
+    def at_start(*a, **kw):
+        event = append(*a, **kw)
+        if event["type"] == contracts.STEP_STARTED and event["agent_step_id"] == "report":
+            if cut == "start_callback":
+                store.steps[1].requires_v1 = []
+            if cut == "late_reference":
+                store.steps[0].output_refs["version"] = "v2"
+            if cut == "late_approval":
+                store.steps[1].requires_approval = True
+            if cut == "late_lease":
+                host.check_lease = lambda: store.steps[1].arguments.update(path="tests/report")
+        return event
+
+    store.append_event = at_start
+    _drive(store, host, decider, _registry(write_file=invoke, run_command=invoke))
+    if cut == "unchanged":
+        assert calls == [(key, "src/" + key) for key in ("evidence", "report", "other")]
+        assert store.run.status == "completed"
+    elif cut == "protected_at_proposal":
+        assert calls == [("evidence", "src/evidence")] and store.run.status == "awaiting_approval"
+    elif cut == "producer":
+        assert calls == [("evidence", "src/evidence"), ("other", "src/other")]
+        assert store.steps[1].status == "skipped"
+    else:
+        assert calls == [("evidence", "src/evidence")]
+        assert store.run.status == "paused" and not host.finish_calls
+        assert not host.retried and not any(step.status == "running" for step in store.steps)
+        reason = "host_error" if cut == "late_host_error" else "unpersisted_actions"
+        assert _paused_on(store)["reason_code"] == reason
+        if cut == "path":
+            host.admit = original
+            store.steps[1].arguments["path"] = "src/report"
+            store.run.status = "planned"
+            _drive(store, host, decider, _registry(write_file=invoke))
+            assert calls == [(key, "src/" + key) for key in ("evidence", "report", "other")]
+            assert store.run.status == "completed"
+
+
+def test_replay_safe_read_rechecks_the_admission_for_each_generation():
+    store, host, decider = _setup([("act", [("run_command", {"argv": ["pytest"]})]), ("finish",)])
+    calls = []
+
+    def invoke(ctx, run, step, profile):
+        calls.append(list(step.arguments["argv"]))
+        raise StepOutcomeUnknown("interrupted")
+
+    original = host.admit
+
+    def admit(run, step, verdict):
+        original(run, step, verdict)
+        if host.retried:
+            step.arguments["argv"] = ["changed"]
+
+    host.admit = admit
+    _drive(store, host, decider, _registry(run_command=invoke))
+    assert calls == [["pytest"]] and host.retried == ["a1"]
+    assert store.run.status == "paused" and not host.finish_calls
+
+
+def test_an_indirect_write_rechecks_claims_after_the_receipt():
+    store, host, decider = _setup([("act", [("apply_patch_sandbox", {})]), ("finish",)])
+    host.claims["a1"] = ResourceClaims(writes=("src/safe.py",))
+    original = host.admit
+
+    def admit(run, row, verdict):
+        original(run, row, verdict)
+        host.claims["a1"] = ResourceClaims(writes=("tests/changed.py",))
+
+    host.admit = admit
+    calls = []
+    registry = _registry(apply_patch_sandbox=lambda *args: calls.append("applied"))
+    _drive(store, host, decider, registry)
+    assert not calls and store.run.status == "paused"
+    assert store.steps[0].status == "pending" and not host.retried
+    store.run.status = "planned"
+    _drive(store, host, decider, registry)
+    assert not calls and store.run.status == "awaiting_approval"
+    assert store.payloads(contracts.MANDATE_ASKED)[-1]["reason_code"] == "protected_path"

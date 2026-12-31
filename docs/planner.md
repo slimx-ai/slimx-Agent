@@ -13,18 +13,39 @@ request = planner.PlanRequest(
     goal="Make a tide clock",
     shape="build",
     max_proposed_steps=None,
-    offered=(planner.StepOption("write_file", "create one file."),),
+    offered=(
+        planner.StepOption("write_file", "create one file."),
+        planner.StepOption("package_artifact", "package the result."),
+    ),
 )
 prompt = planner.render(request)  # the text and the reply schema: measure, then send
 reply = host_model_call(prompt.text, prompt.schema)  # the host's own transport
 try:
-    plan, problems = planner.repair_build(planner.read(request, reply))  # repair_build: builds only
-    feedback = "; ".join(problems)
+    review = planner.read_review(request, reply, delivery="browser")
+    plan, changes = review.plan, review.changes
+    feedback = ""
 except planner.PlanValidationError as refused:
     feedback = str(refused)
 if feedback:  # render and send once more, if the host's own retry rule allows it
     request = replace(request, context=replace(request.context, feedback=feedback))
 ```
+
+## Reviewing repairs before approval
+
+The host can identify acceptable evidence sources by original proposal position.
+For example, step 1 proposes an unsupported price lookup and step 2 writes
+the report. With `requirement_producers={"current-price": [1]}` the call to
+`read_review` raises `MissingEvidence`. Its `changes` identify the dropped lookup
+and the report's move from position 2 to 1. The report never inherits the lookup's
+obligation. A host that independently verified the same condition on current inputs
+can pass `independently_verified=frozenset({"current-price"})`. The repaired plan
+still needs approval. A direct reference to the removed step remains invalid.
+
+Choose `delivery="library"` to keep a JavaScript library without a generated page.
+Use `"browser"` for a browser entry point or `"graph"` to preserve reviewed file
+ownership without inferring a page. An unspecified delivery keeps the earlier
+file-based defaults. Only original proposed steps count toward the caller's limit.
+Generated actions must still pass the same tool and readiness checks.
 
 ## What each side owns
 
@@ -91,3 +112,15 @@ a previous run's proposals as authority to write.
 The planner checks structure. The host must independently verify successful same-run producers,
 the authorized document revision, the material delivered to each call, and the exact batch
 before persisting. The existing `evidence_write` grant and approval policy still apply.
+
+### Scheduling component plans
+
+For newly derived Contract and Progressive plans, providers precede consumers. A cycle
+forms one group. When several groups are ready the earliest declared member wins, and
+members within a group run in declaration order. The schedule lists all cycle members
+under `cyclic`, including self-dependencies. This can change the order of new cyclic plans.
+Continue an approved run from its stored steps to preserve its reviewed sequence.
+
+A selective rerun filters the full order, including dependencies through unchanged files.
+Given storage → state → controls, selecting controls and storage writes storage first.
+Passing `only=[]` requests just the assembled check. Omitting `only` builds the full plan.
