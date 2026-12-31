@@ -694,6 +694,37 @@ def _positive_references(plain: str) -> str:
     return " ".join([*kept, plain[cursor:]])
 
 
+_FILE_NAME = r"[\w-]+(?:\.[\w-]+)+"
+_FILE_ORDER = re.compile(
+    rf"(?:add|insert) (?P<new>{_FILE_NAME})"
+    r"(?:(?: and|,) load (?:it|(?P=new)))? "
+    rf"(?:before|after) (?P<anchor>{_FILE_NAME})"
+)
+_FILE_LIST = re.compile(rf"{_FILE_NAME}(?:(?:, | (?:and|or) ){_FILE_NAME})*")
+
+
+def _ordering_anchor(plain: str) -> str | None:
+    """Identify a file used only for placement, never a requested write.
+
+    Resolve just an unambiguous addition with scoped file exclusions and optional
+    quantity constraints. Keep the veto on any other instruction or unclear scope.
+    """
+    anchor = None
+    for clause in _CLAUSE.finditer(plain):
+        words = " ".join(clause[1].split())
+        if veto := _VETO.search(words):
+            if not _FILE_LIST.fullmatch(words[veto.end() :].strip()):
+                return None
+            words = words[: veto.start()].rstrip(" ,")
+        if not words or re.fullmatch(r"(?:one|\d+) [\w-]+ only", words):
+            continue
+        order = _FILE_ORDER.fullmatch(_POLITE.sub("", words))
+        if anchor is not None or not order or order["new"] == order["anchor"]:
+            return None
+        anchor = order["anchor"]
+    return anchor
+
+
 def _protected(words: str, selected: SourceRef, sources: Sequence[Source]) -> bool:
     """Match the longest explicit identity, including a version qualifier when supplied.
 
@@ -772,7 +803,11 @@ def _vetoes_change(
                 return True
             if positive is None:
                 positive = _positive_references(plain)
-            if re.search(rf"(?<!\w){re.escape(subject)}(?!\w)", positive):
+            # "Load it after base.js" refers to base.js without editing it.
+            # This exception never overrides a protected source identity above.
+            if re.search(
+                rf"(?<!\w){re.escape(subject)}(?!\w)", positive
+            ) and subject != _ordering_anchor(plain):
                 return True
     return False
 
